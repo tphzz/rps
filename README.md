@@ -244,7 +244,7 @@ RPS Standalone Options:
      --filter arg                       Only scan plugins whose filename contains this string
   -l [ --limit ] arg (=0)               Maximum number of plugins to scan (0 = unlimited)
   -v [ --verbose ]                      Enable verbose scanner output (plugin debug logs)
-     --db arg (=rps-plugins.db)         Path to the output SQLite database file
+     --db arg                           Path to the output SQLite database file (overrides RPS_DB_PATH and platform default)
 ```
 
 ### Examples
@@ -343,7 +343,18 @@ RPS supports two scan modes via `--mode`:
 
 ## Database Schema
 
-Scan results are stored in a SQLite database (default: `rps-plugins.db`) with WAL journal mode for performance.
+Scan results are stored in a shared SQLite database with WAL journal mode and a 5-second `busy_timeout` for safe reuse across `rps-standalone`, `rps-server`, `vstscannermaster`, and all example clients.
+
+### Database Path Resolution Precedence
+
+All executables and clients resolve the database path in the following order:
+
+1. **Explicit `--db <path>` CLI argument** (highest priority; also `-db` in `vstscannermaster`)
+2. **`RPS_DB_PATH` environment variable** (if non-empty)
+3. **Platform-specific default user data directory** (parent directories are created automatically):
+   - **Windows**: `%LOCALAPPDATA%\rps\rps-plugins.db`
+   - **macOS**: `~/Library/Application Support/rps/rps-plugins.db`
+   - **Linux**: `$XDG_DATA_HOME/rps/rps-plugins.db` (fallback: `~/.local/share/rps/rps-plugins.db`)
 
 | Table | Purpose |
 |---|---|
@@ -371,6 +382,7 @@ vstscannermaster -prefPath <dir> [options]
   -rescan               Force full rescan (default: incremental)
   -timeout <secs>       Per-plugin timeout in seconds (default: 120)
   -recheckPath <path>   Rescan a single plugin path
+  --db <path>           Path to the SQLite database file (overrides RPS_DB_PATH and platform default)
   --scanner-bin <path>  Path to the scanner binary
   -j [ --jobs ] <N>     Parallel scanner workers (default: 6)
   -v [ --verbose ]      Verbose output
@@ -391,7 +403,8 @@ vstscannermaster -prefPath ./VST3Cache -licenceLevel 25000 -progress -rescan
 | `vst3allowlist.xml`    | User-managed allow list (created empty, preserved on subsequent runs) |
 | `cacheVersion`         | Cache format version                                                  |
 | `vstscannermaster.log` | Scan log with summary statistics                                      |
-| `rps-cache.db`         | Internal SQLite database (used for incremental scanning)              |
+
+`vstscannermaster` reads and writes the shared RPS SQLite database (resolved via `--db` > `RPS_DB_PATH` > platform default) so VST3 scan results are shared with `rps-standalone`, `rps-server`, and all clients.
 
 ## gRPC Server
 
@@ -403,7 +416,7 @@ vstscannermaster -prefPath ./VST3Cache -licenceLevel 25000 -progress -rescan
 RPS Server Options:
   -h [ --help ]                    Produce help message
   -p [ --port ] arg (=50051)       gRPC listen port
-     --db arg (=rps-plugins.db)    Path to the SQLite database file
+     --db arg                      Path to the SQLite database file (overrides RPS_DB_PATH and platform default)
   -b [ --scanner-bin ] arg         Path to the scanner binary
 ```
 
@@ -436,7 +449,7 @@ Only one scan at a time is allowed. `StartScan` returns `ALREADY_EXISTS` if a sc
 ### Starting the Server
 
 ```bash
-# Start with defaults (port 50051, rps-plugins.db)
+# Start with defaults (port 50051, shared platform default database or RPS_DB_PATH)
 ./rps-server
 
 # Custom options

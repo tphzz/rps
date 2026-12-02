@@ -1,4 +1,5 @@
 add_library(rps-core STATIC 
+    src/AppPaths.cpp
     src/PluginDiscovery.cpp
     src/FormatTraits.cpp
     src/LoggingInit.cpp

@@ -117,7 +117,7 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 ### 3.1 Project Structure
 
 #### Libraries
-- `libs/rps-core/`: Format traits, registry, filesystem discovery logic, logging (`initLogging`), and CPU topology discovery (`CpuTopology.hpp/.cpp`).
+- `libs/rps-core/`: Format traits, registry, filesystem discovery logic, shared database path resolution (`AppPaths.hpp/.cpp`: `--db` > `RPS_DB_PATH` > platform user data dir), logging (`initLogging`), and CPU topology discovery (`CpuTopology.hpp/.cpp`).
 - `libs/rps-ipc/`: Shared IPC transport layer (engine ↔ scanner/host). Provides two transport implementations:
   - `Connection.hpp/.cpp` (`MessageQueueConnection`): Boost.Interprocess message queues with Protobuf serialization. Used by the scanner path.
   - `StdioPipeConnection.hpp/.cpp`: Length-prefixed Protobuf over stdin/stdout pipes. Used by the pluginhost path.

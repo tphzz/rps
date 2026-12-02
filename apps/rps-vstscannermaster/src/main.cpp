@@ -29,6 +29,7 @@
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+#include <rps/core/AppPaths.hpp>
 #include <rps/engine/ScanEngine.hpp>
 #include <rps/engine/ScanObserver.hpp>
 #include <rps/engine/db/DatabaseManager.hpp>
@@ -364,120 +365,127 @@ struct Vst3PluginInfo {
 // ---------------------------------------------------------------------------
 // Read successful VST3 plugins + classes from DB
 // ---------------------------------------------------------------------------
-static std::vector<Vst3PluginInfo> readPluginsFromDb(const std::string& dbPath) {
+static std::vector<Vst3PluginInfo> readPluginsFromDb(const fs::path& dbPath) {
     std::vector<Vst3PluginInfo> plugins;
-
-    sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
-        std::cerr << "Failed to open database: " << dbPath << std::endl;
+    if (!fs::exists(dbPath)) {
         return plugins;
     }
 
-    // Read successful VST3 plugins
-    sqlite3_stmt* stmt = nullptr;
-    const std::string selectPlugins = R"(
-        SELECT id, path, vendor, url, factory_email, factory_flags
-        FROM plugins
-        WHERE format = 'vst3' AND status = 'SUCCESS'
-        ORDER BY path
-    )";
+    try {
+        rps::engine::db::DatabaseManager dbMgr(dbPath);
+        sqlite3* db = dbMgr.rawDb();
 
-    if (sqlite3_prepare_v2(db, selectPlugins.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            Vst3PluginInfo info;
-            info.pluginId = sqlite3_column_int64(stmt, 0);
-            info.path = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-            info.vendor = sqlite3_column_text(stmt, 2) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)) : "";
-            info.url = sqlite3_column_text(stmt, 3) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) : "";
-            info.email = sqlite3_column_text(stmt, 4) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4)) : "";
-            info.flags = sqlite3_column_int(stmt, 5);
-            plugins.push_back(info);
-        }
-        sqlite3_finalize(stmt);
-    }
+        // Read successful VST3 plugins
+        sqlite3_stmt* stmt = nullptr;
+        const std::string selectPlugins = R"(
+            SELECT id, path, vendor, url, factory_email, factory_flags
+            FROM plugins
+            WHERE format = 'vst3' AND status = 'SUCCESS'
+            ORDER BY path
+        )";
 
-    // Read classes for each plugin
-    const std::string selectClasses = R"(
-        SELECT id, class_index, name, uid, category, class_category,
-               cardinality, class_flags, sub_categories, sdk_version, vendor, version
-        FROM vst3_classes
-        WHERE plugin_id = ?
-        ORDER BY class_index
-    )";
-
-    // Resolve compat UIDs by matching new_uid to the class's CID.
-    // The Plugin Compatibility Class declares compat entries with (new_uid, old_uid),
-    // but Steinberg's XML puts them under the Audio Module Class whose CID matches new_uid.
-    const std::string selectCompat = R"(
-        SELECT old_uid FROM vst3_compat_uids
-        WHERE class_id IN (SELECT id FROM vst3_classes WHERE plugin_id = ?)
-          AND new_uid = ?
-    )";
-
-    for (auto& plugin : plugins) {
-        if (sqlite3_prepare_v2(db, selectClasses.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(stmt, 1, plugin.pluginId);
+        if (sqlite3_prepare_v2(db, selectPlugins.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
             while (sqlite3_step(stmt) == SQLITE_ROW) {
-                Vst3ClassInfo cls;
-                cls.dbId = sqlite3_column_int64(stmt, 0);
-                cls.classIndex = sqlite3_column_int(stmt, 1);
-                cls.name = sqlite3_column_text(stmt, 2) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)) : "";
-                cls.uid = sqlite3_column_text(stmt, 3) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) : "";
-                cls.category = sqlite3_column_text(stmt, 4) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4)) : "";
-                cls.classCategory = sqlite3_column_text(stmt, 5) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5)) : "";
-                cls.cardinality = sqlite3_column_int64(stmt, 6);
-                cls.classFlags = sqlite3_column_int64(stmt, 7);
-                cls.subCategories = sqlite3_column_text(stmt, 8) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 8)) : "";
-                cls.sdkVersion = sqlite3_column_text(stmt, 9) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9)) : "";
-                cls.vendor = sqlite3_column_text(stmt, 10) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 10)) : "";
-                cls.version = sqlite3_column_text(stmt, 11) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 11)) : "";
-                plugin.classes.push_back(cls);
+                Vst3PluginInfo info;
+                info.pluginId = sqlite3_column_int64(stmt, 0);
+                info.path = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                info.vendor = sqlite3_column_text(stmt, 2) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)) : "";
+                info.url = sqlite3_column_text(stmt, 3) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) : "";
+                info.email = sqlite3_column_text(stmt, 4) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4)) : "";
+                info.flags = sqlite3_column_int(stmt, 5);
+                plugins.push_back(info);
             }
             sqlite3_finalize(stmt);
         }
 
-        // Read compat UIDs for each class — match by CID (new_uid) not by class_id
-        for (auto& cls : plugin.classes) {
-            if (sqlite3_prepare_v2(db, selectCompat.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+        // Read classes for each plugin
+        const std::string selectClasses = R"(
+            SELECT id, class_index, name, uid, category, class_category,
+                   cardinality, class_flags, sub_categories, sdk_version, vendor, version
+            FROM vst3_classes
+            WHERE plugin_id = ?
+            ORDER BY class_index
+        )";
+
+        // Resolve compat UIDs by matching new_uid to the class's CID.
+        // The Plugin Compatibility Class declares compat entries with (new_uid, old_uid),
+        // but Steinberg's XML puts them under the Audio Module Class whose CID matches new_uid.
+        const std::string selectCompat = R"(
+            SELECT old_uid FROM vst3_compat_uids
+            WHERE class_id IN (SELECT id FROM vst3_classes WHERE plugin_id = ?)
+              AND new_uid = ?
+        )";
+
+        for (auto& plugin : plugins) {
+            if (sqlite3_prepare_v2(db, selectClasses.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
                 sqlite3_bind_int64(stmt, 1, plugin.pluginId);
-                sqlite3_bind_text(stmt, 2, cls.uid.c_str(), -1, SQLITE_TRANSIENT);
                 while (sqlite3_step(stmt) == SQLITE_ROW) {
-                    if (sqlite3_column_text(stmt, 0))
-                        cls.compatUids.push_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)));
+                    Vst3ClassInfo cls;
+                    cls.dbId = sqlite3_column_int64(stmt, 0);
+                    cls.classIndex = sqlite3_column_int(stmt, 1);
+                    cls.name = sqlite3_column_text(stmt, 2) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)) : "";
+                    cls.uid = sqlite3_column_text(stmt, 3) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)) : "";
+                    cls.category = sqlite3_column_text(stmt, 4) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4)) : "";
+                    cls.classCategory = sqlite3_column_text(stmt, 5) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5)) : "";
+                    cls.cardinality = sqlite3_column_int64(stmt, 6);
+                    cls.classFlags = sqlite3_column_int64(stmt, 7);
+                    cls.subCategories = sqlite3_column_text(stmt, 8) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 8)) : "";
+                    cls.sdkVersion = sqlite3_column_text(stmt, 9) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9)) : "";
+                    cls.vendor = sqlite3_column_text(stmt, 10) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 10)) : "";
+                    cls.version = sqlite3_column_text(stmt, 11) ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 11)) : "";
+                    plugin.classes.push_back(cls);
                 }
                 sqlite3_finalize(stmt);
             }
-        }
 
+            // Read compat UIDs for each class — match by CID (new_uid) not by class_id
+            for (auto& cls : plugin.classes) {
+                if (sqlite3_prepare_v2(db, selectCompat.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+                    sqlite3_bind_int64(stmt, 1, plugin.pluginId);
+                    sqlite3_bind_text(stmt, 2, cls.uid.c_str(), -1, SQLITE_TRANSIENT);
+                    while (sqlite3_step(stmt) == SQLITE_ROW) {
+                        if (sqlite3_column_text(stmt, 0))
+                            cls.compatUids.push_back(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0)));
+                    }
+                    sqlite3_finalize(stmt);
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to read database " << dbPath.string() << ": " << e.what() << std::endl;
     }
 
-    sqlite3_close(db);
     return plugins;
 }
 
 // ---------------------------------------------------------------------------
 // Read blocked plugin paths from DB
 // ---------------------------------------------------------------------------
-static std::vector<std::string> readBlockedFromDb(const std::string& dbPath) {
+static std::vector<std::string> readBlockedFromDb(const fs::path& dbPath) {
     std::vector<std::string> paths;
-
-    sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) return paths;
-
-    sqlite3_stmt* stmt = nullptr;
-    const std::string sql = "SELECT path FROM plugins_blocked WHERE format = 'vst3' ORDER BY path";
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            if (sqlite3_column_text(stmt, 0)) {
-                std::string p = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-                for (auto& c : p) { if (c == '\\') c = '/'; }
-                paths.push_back(p);
-            }
-        }
-        sqlite3_finalize(stmt);
+    if (!fs::exists(dbPath)) {
+        return paths;
     }
 
-    sqlite3_close(db);
+    try {
+        rps::engine::db::DatabaseManager dbMgr(dbPath);
+        sqlite3* db = dbMgr.rawDb();
+
+        sqlite3_stmt* stmt = nullptr;
+        const std::string sql = "SELECT path FROM plugins_blocked WHERE format = 'vst3' ORDER BY path";
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                if (sqlite3_column_text(stmt, 0)) {
+                    std::string p = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+                    for (auto& c : p) { if (c == '\\') c = '/'; }
+                    paths.push_back(p);
+                }
+            }
+            sqlite3_finalize(stmt);
+        }
+    } catch (const std::exception&) {
+    }
+
     return paths;
 }
 
@@ -586,23 +594,29 @@ static void writeCacheVersion(const fs::path& outputPath) {
 // ---------------------------------------------------------------------------
 // Read cached plugin names from DB (path -> name) for CACHED display
 // ---------------------------------------------------------------------------
-static std::map<std::string, std::string> readCachedPluginNames(const std::string& dbPath) {
+static std::map<std::string, std::string> readCachedPluginNames(const fs::path& dbPath) {
     std::map<std::string, std::string> names;
-    sqlite3* db = nullptr;
-    if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) return names;
-
-    sqlite3_stmt* stmt = nullptr;
-    const std::string sql = "SELECT path, name FROM plugins WHERE format = 'vst3' AND status = 'SUCCESS'";
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
-        while (sqlite3_step(stmt) == SQLITE_ROW) {
-            auto* path = sqlite3_column_text(stmt, 0);
-            auto* name = sqlite3_column_text(stmt, 1);
-            if (path && name)
-                names[reinterpret_cast<const char*>(path)] = reinterpret_cast<const char*>(name);
-        }
-        sqlite3_finalize(stmt);
+    if (!fs::exists(dbPath)) {
+        return names;
     }
-    sqlite3_close(db);
+
+    try {
+        rps::engine::db::DatabaseManager dbMgr(dbPath);
+        sqlite3* db = dbMgr.rawDb();
+
+        sqlite3_stmt* stmt = nullptr;
+        const std::string sql = "SELECT path, name FROM plugins WHERE format = 'vst3' AND status = 'SUCCESS'";
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                auto* path = sqlite3_column_text(stmt, 0);
+                auto* name = sqlite3_column_text(stmt, 1);
+                if (path && name)
+                    names[reinterpret_cast<const char*>(path)] = reinterpret_cast<const char*>(name);
+            }
+            sqlite3_finalize(stmt);
+        }
+    } catch (const std::exception&) {
+    }
     return names;
 }
 
@@ -615,6 +629,10 @@ int main(int argc, char* argv[]) {
     // We configure it to accept both single and double dash.
     namespace po = boost::program_options;
 
+    const std::string dbHelp =
+        "Path to the SQLite database file (overrides RPS_DB_PATH; default: " +
+        rps::core::defaultDatabasePath().string() + ")";
+
     po::options_description desc("vstscannermaster options");
     desc.add_options()
         ("help,h", "Show help")
@@ -626,6 +644,7 @@ int main(int argc, char* argv[]) {
         ("rescan", "Force full rescan")
         ("timeout", po::value<int>()->default_value(120), "Per-plugin timeout in seconds")
         ("recheckPath", po::value<std::string>(), "Rescan a single plugin path")
+        ("db", po::value<std::string>(), dbHelp.c_str())
         ("scanner-bin", po::value<std::string>()->default_value(
 #ifdef _WIN32
             "rps-pluginscanner.exe"
@@ -676,7 +695,8 @@ int main(int argc, char* argv[]) {
         fs::create_directories(outputDir);
     }
 
-    fs::path dbPath = outputDir / "rps-cache.db";
+    const std::string cliDb = vm.count("db") ? vm["db"].as<std::string>() : "";
+    const fs::path dbPath = rps::core::resolveDatabasePath(cliDb);
     fs::path logPath = outputDir / "vstscannermaster.log";
 
     // Open the log file early so the observer can write to it
@@ -758,7 +778,7 @@ int main(int argc, char* argv[]) {
         auto cache = tmpDb.loadPluginCache({"vst3"});
         auto skippedCache = tmpDb.loadSkippedCache({"vst3"});
         auto blockedCache = tmpDb.loadBlockedCache({"vst3"});
-        auto nameMap = readCachedPluginNames(dbPath.string());
+        auto nameMap = readCachedPluginNames(dbPath);
 
         for (const auto& p : allDiscovered) {
             std::string pathStr = p.string();
@@ -837,8 +857,8 @@ int main(int argc, char* argv[]) {
     // --- Phase 3: Write cache files ---
     out << "Updating cache files" << std::endl;
 
-    auto plugins = readPluginsFromDb(dbPath.string());
-    auto blockedFromDb = readBlockedFromDb(dbPath.string());
+    auto plugins = readPluginsFromDb(dbPath);
+    auto blockedFromDb = readBlockedFromDb(dbPath);
 
     // Merge observer's blocked paths with DB blocked paths
     auto& observerBlocked = observer.blockedPaths();

@@ -45,6 +45,12 @@ You can skip rebuilding after the first run:
 .\run-client.ps1 -SkipBuild
 ```
 
+You can also pass optional client flags (`--db <path>`, `--port <port>`, `--host <host>`). Without `--db`, the auto-spawned `rps-server` resolves `RPS_DB_PATH` or the platform default database path:
+
+```powershell
+.\run-client.ps1 -SkipBuild --db custom-plugins.db
+```
+
 ### Optional (all platforms)
 
 You can still use Maven exec:

@@ -1,5 +1,7 @@
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ClientArgs
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,4 +33,4 @@ $javaArgs = @(
     "rps.client.RpsClientMain"
 )
 
-& java @javaArgs
+& java @javaArgs @ClientArgs

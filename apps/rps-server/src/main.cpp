@@ -1,4 +1,5 @@
 #include <rps/server/RpsServiceImpl.hpp>
+#include <rps/core/AppPaths.hpp>
 #include <rps/core/LoggingInit.hpp>
 #include <grpcpp/grpcpp.h>
 #include <spdlog/spdlog.h>
@@ -45,11 +46,15 @@ int main(int argc, char* argv[]) {
     namespace po = boost::program_options;
     namespace fs = boost::filesystem;
 
+    const std::string dbHelp =
+        "Path to the SQLite database file (overrides RPS_DB_PATH; default: " +
+        rps::core::defaultDatabasePath().string() + ")";
+
     po::options_description desc("RPS Server Options");
     desc.add_options()
         ("help,h", "Produce help message")
         ("port,p", po::value<int>()->default_value(50051), "gRPC listen port")
-        ("db", po::value<std::string>()->default_value("rps-plugins.db"), "Path to the SQLite database file")
+        ("db", po::value<std::string>(), dbHelp.c_str())
         ("scanner-bin,b", po::value<std::string>()->default_value(
 #ifdef _WIN32
             "rps-pluginscanner.exe"
@@ -130,7 +135,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::string dbPath = vm["db"].as<std::string>();
+    const std::string cliDb = vm.count("db") ? vm["db"].as<std::string>() : "";
+    const std::string dbPath = rps::core::resolveDatabasePath(cliDb).string();
     int port = vm["port"].as<int>();
     std::string serverAddress = "0.0.0.0:" + std::to_string(port);
 

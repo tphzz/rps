@@ -28,7 +28,7 @@ class ServerManager:
         self,
         server_bin: str = "rps-server",
         port: int = 50051,
-        db: str = "rps-plugins.db",
+        db: str | None = None,
     ):
         self.server_bin = server_bin
         self.port = port
@@ -68,8 +68,9 @@ class ServerManager:
         cmd = [
             self.server_bin,
             "--port", str(self.port),
-            "--db", self.db,
         ]
+        if self.db:
+            cmd.extend(["--db", self.db])
         self._process = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,

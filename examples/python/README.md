@@ -63,7 +63,7 @@ uv run python -m rps_client scan --help
 | `--server HOST:PORT` | Connect to existing server (skip auto-spawn) |
 | `--server-bin PATH` | Path to `rps-server` binary |
 | `--port PORT` | Server port (default: 50051) |
-| `--db PATH` | Database file (default: rps-plugins.db) |
+| `--db PATH` | Database file (overrides `RPS_DB_PATH` and platform default) |
 
 ### Scan options
 

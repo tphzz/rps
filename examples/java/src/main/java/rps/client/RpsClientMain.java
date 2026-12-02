@@ -33,7 +33,28 @@ public class RpsClientMain {
     public static void main(String[] args) {
         String host = "127.0.0.1";
         int port = 50051;
-        String dbPath = "rps-plugins.db";
+        String dbPath = null;
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
+            if ("--help".equals(arg) || "-h".equals(arg)) {
+                System.out.println("Usage: RpsClientMain [--host <host>] [--port <port>] [--db <path>]");
+                System.out.println("  --db <path>  Database file path (overrides RPS_DB_PATH and platform default)");
+                return;
+            } else if ("--db".equals(arg) && i + 1 < args.length) {
+                dbPath = args[++i];
+            } else if (arg.startsWith("--db=")) {
+                dbPath = arg.substring("--db=".length());
+            } else if ("--port".equals(arg) && i + 1 < args.length) {
+                port = Integer.parseInt(args[++i]);
+            } else if (arg.startsWith("--port=")) {
+                port = Integer.parseInt(arg.substring("--port=".length()));
+            } else if ("--host".equals(arg) && i + 1 < args.length) {
+                host = args[++i];
+            } else if (arg.startsWith("--host=")) {
+                host = arg.substring("--host=".length());
+            }
+        }
 
         try {
             // Attempt to build a system terminal, fallback to dumb if needed
@@ -64,7 +85,9 @@ public class RpsClientMain {
 
             try (RpsClient client = new RpsClient(host, port)) {
                 GetStatusResponse status = client.getStatus();
-                terminal.writer().println("Server status: " + status.getState() + ", Uptime: " + status.getUptimeMs() + "ms");
+                terminal.writer().println("Server status: " + status.getState()
+                        + ", Uptime: " + status.getUptimeMs() + "ms"
+                        + ", DB: " + status.getDbPath());
 
                 Iterator<ScanEvent> events = client.startScan(
                         Collections.emptyList(), "", "incremental", "all", "", 

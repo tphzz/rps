@@ -13,7 +13,7 @@ from rps_client.tui import run_tui
 @click.option("--server", default=None, help="Connect to an already-running server (e.g. localhost:50051)")
 @click.option("--server-bin", default=None, help="Path to rps-server binary (auto-detected if not set)")
 @click.option("--port", default=50051, type=int, help="Server port (default: 50051)")
-@click.option("--db", default="rps-plugins.db", help="Database file path")
+@click.option("--db", default=None, help="Database file path (overrides RPS_DB_PATH and platform default)")
 @click.pass_context
 def cli(ctx, server, server_bin, port, db):
     """RPS Plugin Scanner - Python TUI Client"""

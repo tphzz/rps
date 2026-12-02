@@ -296,6 +296,8 @@ Client → StartScan RPC → ScanEngine.runScan()
                     └───────────────────┘
 ```
 
+All executables (`rps-standalone`, `rps-server`, `vstscannermaster`) and example clients share a single SQLite database resolved via `rps::core::resolveDatabasePath()` with strict precedence: `--db` CLI override > `RPS_DB_PATH` environment variable > platform default (`%LOCALAPPDATA%\rps\rps-plugins.db` on Windows, `~/Library/Application Support/rps/rps-plugins.db` on macOS, `$XDG_DATA_HOME/rps/rps-plugins.db` or `~/.local/share/rps/rps-plugins.db` on Linux). `DatabaseManager` automatically creates missing parent directories and enables WAL mode with a 5-second `busy_timeout`.
+
 ### 6.2 Crash Isolation & Watchdog
 
 1. Engine spawns a worker via `boost::process` with the target plugin path.

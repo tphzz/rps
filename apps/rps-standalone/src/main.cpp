@@ -20,6 +20,7 @@
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+#include <rps/core/AppPaths.hpp>
 #include <rps/engine/ScanEngine.hpp>
 #include <rps/engine/ConsoleScanObserver.hpp>
 
@@ -33,6 +34,10 @@ static void signalHandler(int /*sig*/) {
 int main(int argc, char* argv[]) {
     namespace po = boost::program_options;
     
+    const std::string dbHelp =
+        "Path to the output SQLite database file (overrides RPS_DB_PATH; default: " +
+        rps::core::defaultDatabasePath().string() + ")";
+
     po::options_description desc("RPS Standalone Options");
     desc.add_options()
         ("help,h", "Produce help message")
@@ -52,7 +57,7 @@ int main(int argc, char* argv[]) {
         ("limit,l", po::value<size_t>()->default_value(0), "Maximum number of plugins to scan (0 = unlimited)")
         ("verbose,v", "Enable verbose scanner output (plugin debug logs)")
         ("retries,r", po::value<size_t>()->default_value(3), "Number of retries for failed plugins (0 = no retries)")
-        ("db", po::value<std::string>()->default_value("rps-plugins.db"), "Path to the output SQLite database file")
+        ("db", po::value<std::string>(), dbHelp.c_str())
         ("mode,m", po::value<std::string>()->default_value("incremental"), "Scan mode: 'full' (rescan everything) or 'incremental' (skip unchanged)");
         
     po::variables_map vm;
@@ -92,7 +97,8 @@ int main(int argc, char* argv[]) {
     config.verbose = vm.count("verbose") > 0;
     config.formats = vm["formats"].as<std::string>();
     config.scannerBin = vm["scanner-bin"].as<std::string>();
-    config.dbPath = vm["db"].as<std::string>();
+    const std::string cliDb = vm.count("db") ? vm["db"].as<std::string>() : "";
+    config.dbPath = rps::core::resolveDatabasePath(cliDb).string();
     config.mode = vm["mode"].as<std::string>();
     config.timeoutMs = vm["timeout"].as<int>();
     config.jobs = vm["jobs"].as<size_t>();

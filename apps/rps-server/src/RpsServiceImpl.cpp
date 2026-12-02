@@ -1,5 +1,6 @@
 #include <rps/server/RpsServiceImpl.hpp>
 #include <rps/server/GrpcScanObserver.hpp>
+#include <rps/core/AppPaths.hpp>
 #include <rps/engine/db/DatabaseManager.hpp>
 #include <rps/audio/IAudioDevice.hpp>
 #include <rps/coordinator/GraphNode.hpp>
@@ -33,7 +34,7 @@ namespace rps::server {
 
 RpsServiceImpl::RpsServiceImpl(const std::string& dbPath, const std::string& scannerBin)
     : m_guiManager(boost::filesystem::path(scannerBin).parent_path().string())
-    , m_dbPath(dbPath)
+    , m_dbPath(rps::core::resolveDatabasePath(dbPath).string())
     , m_scannerBin(scannerBin)
     , m_startTime(std::chrono::steady_clock::now()) {
     // Resolve the pluginhost binary path for graph execution

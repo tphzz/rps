@@ -1,5 +1,6 @@
 #include <rps/engine/ScanEngine.hpp>
 #include <rps/engine/db/DatabaseManager.hpp>
+#include <rps/core/AppPaths.hpp>
 #include <rps/core/PluginDiscovery.hpp>
 #include <rps/core/FormatTraits.hpp>
 #include <boost/filesystem.hpp>
@@ -140,7 +141,8 @@ ScanSummary ScanEngine::runScan(const ScanConfig& config, ScanObserver* observer
     }
 
     // --- Database setup ---
-    db::DatabaseManager db(config.dbPath);
+    const auto resolvedDbPath = rps::core::resolveDatabasePath(config.dbPath);
+    db::DatabaseManager db(resolvedDbPath);
     db.initializeSchema();
 
     // --- Collect format names ---

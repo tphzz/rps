@@ -42,8 +42,10 @@ public class ServerManager implements AutoCloseable {
         cmd.add(binPath);
         cmd.add("--port");
         cmd.add(String.valueOf(port));
-        cmd.add("--db");
-        cmd.add(dbPath);
+        if (dbPath != null && !dbPath.isEmpty()) {
+            cmd.add("--db");
+            cmd.add(dbPath);
+        }
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectError(ProcessBuilder.Redirect.DISCARD);

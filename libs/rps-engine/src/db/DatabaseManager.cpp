@@ -3,6 +3,13 @@
 #include <iostream>
 #include <stdexcept>
 #include <sstream>
+#include <string_view>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4100)
@@ -61,9 +68,53 @@ private:
 
 } // namespace
 
+namespace {
+
+std::string pathToUtf8(const boost::filesystem::path& p) {
+#ifdef _WIN32
+    const std::wstring wide = p.wstring();
+    if (wide.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                     nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return p.string();
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                        out.data(), needed, nullptr, nullptr);
+    return out;
+#else
+    return p.string();
+#endif
+}
+
+bool isSpecialSqlitePath(std::string_view utf8Path) {
+    return utf8Path.empty() || utf8Path == ":memory:" || utf8Path.starts_with("file:");
+}
+
+} // namespace
+
 DatabaseManager::DatabaseManager(const boost::filesystem::path& dbPath) {
-    if (sqlite3_open(dbPath.string().c_str(), &m_db) != SQLITE_OK) {
-        throw std::runtime_error("Failed to open SQLite database: " + std::string(sqlite3_errmsg(m_db)));
+    const std::string utf8Path = pathToUtf8(dbPath);
+    if (!isSpecialSqlitePath(utf8Path)) {
+        const auto parentDir = dbPath.parent_path();
+        if (!parentDir.empty()) {
+            boost::system::error_code ec;
+            boost::filesystem::create_directories(parentDir, ec);
+            if (ec) {
+                throw std::runtime_error("Failed to create database directory '" +
+                                         pathToUtf8(parentDir) + "': " + ec.message());
+            }
+        }
+    }
+
+    if (sqlite3_open(utf8Path.c_str(), &m_db) != SQLITE_OK) {
+        std::string errMsg = m_db ? sqlite3_errmsg(m_db) : "out of memory";
+        if (m_db) {
+            sqlite3_close(m_db);
+            m_db = nullptr;
+        }
+        throw std::runtime_error("Failed to open SQLite database '" + utf8Path + "': " + errMsg);
     }
     // Retry on SQLITE_BUSY for up to 5 seconds instead of failing immediately.
     // Multiple worker threads and external processes may write concurrently.
