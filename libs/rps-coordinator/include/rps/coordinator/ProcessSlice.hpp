@@ -61,7 +61,11 @@ public:
     const std::string& sliceId() const { return m_sliceId; }
     void setSliceId(const std::string& id) { m_sliceId = id; }
 
+    /// Return recent stderr lines captured from the child process (for crash diagnostics).
+    std::string recentStderrSummary() const;
+
 private:
+    void stopStderrDrainer();
     void cleanup();
 
     struct Impl;  // PIMPL — hides boost::process::v1::child

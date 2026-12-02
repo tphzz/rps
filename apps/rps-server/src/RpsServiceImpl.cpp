@@ -511,6 +511,12 @@ grpc::Status RpsServiceImpl::StreamAudio(
         const uint64_t totalBlocks = blocksWritten.load(std::memory_order_relaxed);
         spdlog::info("StreamAudio (graph mode) ended for: {} ({} blocks)", graphId, totalBlocks);
         if (workerFailed.load(std::memory_order_relaxed)) {
+            auto diag = m_coordinator.getSliceDiagnostics(graphId);
+            if (!diag.empty()) {
+                spdlog::error("StreamAudio(graph): slice diagnostics for '{}': {}", graphId, diag);
+                return grpc::Status(grpc::StatusCode::INTERNAL,
+                                    "Graph worker process exited unexpectedly: " + diag);
+            }
             return grpc::Status(grpc::StatusCode::INTERNAL,
                                 "Graph worker process exited unexpectedly");
         }

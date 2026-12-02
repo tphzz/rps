@@ -175,4 +175,68 @@ TEST(GraphSlicer_CrashIsolation_SinglePlugin_OneSlice) {
     auto g = makeSimpleChain();
     auto result = sliceGraph(g, SlicingStrategy::CrashIsolation);
     ASSERT_TRUE(result.isSingleSlice());
+    ASSERT_FALSE(result.hasSliceCycle());
+}
+
+// ---------------------------------------------------------------------------
+// Determinism, prefix-scoped bridge names, and slice-DAG cycle detection
+// ---------------------------------------------------------------------------
+
+TEST(GraphSlicer_Deterministic_Diamond_Acyclic) {
+    auto g = makeDiamond();
+    auto r1 = sliceGraph(g, SlicingStrategy::CrashIsolation, "g0_a1b2c3");
+    auto r2 = sliceGraph(g, SlicingStrategy::CrashIsolation, "g0_a1b2c3");
+
+    ASSERT_EQ(r1.slices.size(), static_cast<size_t>(2));
+    ASSERT_FALSE(r1.hasSliceCycle());
+    ASSERT_EQ(r1.bridges.size(), r2.bridges.size());
+    ASSERT_TRUE(r1.bridges.size() >= 2);
+
+    for (size_t i = 0; i < r1.bridges.size(); ++i) {
+        ASSERT_EQ(r1.bridges[i].sourceSlice, r2.bridges[i].sourceSlice);
+        ASSERT_EQ(r1.bridges[i].destSlice, r2.bridges[i].destSlice);
+        ASSERT_EQ(r1.bridges[i].shmName, r2.bridges[i].shmName);
+        ASSERT_TRUE(r1.bridges[i].shmName.starts_with("g0_a1b2c3_b"));
+        // Bridges on a diamond must flow strictly forward (no slice cycles)
+        ASSERT_TRUE(r1.bridges[i].sourceSlice < r1.bridges[i].destSlice);
+    }
+}
+
+TEST(GraphSlicer_BridgePrefix_NoCollisions) {
+    auto g = makeTwoPluginChain("sliceA", "sliceB");
+    auto r1 = sliceGraph(g, SlicingStrategy::Default, "g0_111111");
+    auto r2 = sliceGraph(g, SlicingStrategy::Default, "g1_222222");
+
+    ASSERT_EQ(r1.bridges.size(), static_cast<size_t>(1));
+    ASSERT_EQ(r2.bridges.size(), static_cast<size_t>(1));
+    ASSERT_TRUE(r1.bridges[0].shmName != r2.bridges[0].shmName);
+    ASSERT_TRUE(r1.bridges[0].shmName.starts_with("g0_111111_b"));
+    ASSERT_TRUE(r2.bridges[0].shmName.starts_with("g1_222222_b"));
+}
+
+TEST(GraphSlicer_CyclicSliceHints_Detected) {
+    // in -> plugA(hint="A") -> plugB(hint="B") -> plugC(hint="A") -> out
+    // Forces Slice A -> Slice B -> Slice A, which is a cycle between slices.
+    Graph g({48000, 128});
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    g.addNode(createInputNode("in", {stereo, ""}));
+    auto pa = createPluginNode("plugA", {"/path/a.vst3", "vst3"}, stereo);
+    pa.sliceHint = "A";
+    g.addNode(std::move(pa));
+    auto pb = createPluginNode("plugB", {"/path/b.vst3", "vst3"}, stereo);
+    pb.sliceHint = "B";
+    g.addNode(std::move(pb));
+    auto pc = createPluginNode("plugC", {"/path/c.vst3", "vst3"}, stereo);
+    pc.sliceHint = "A";
+    g.addNode(std::move(pc));
+    g.addNode(createOutputNode("out", {stereo, ""}));
+
+    g.addEdge("in", 0, "plugA", 0);
+    g.addEdge("plugA", 0, "plugB", 0);
+    g.addEdge("plugB", 0, "plugC", 0);
+    g.addEdge("plugC", 0, "out", 0);
+
+    auto result = sliceGraph(g, SlicingStrategy::Default, "g0_cyc");
+    ASSERT_EQ(result.slices.size(), static_cast<size_t>(2));
+    ASSERT_TRUE(result.hasSliceCycle());
 }

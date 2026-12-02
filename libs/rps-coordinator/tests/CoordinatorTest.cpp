@@ -2,6 +2,8 @@
 #include <rps/coordinator/Coordinator.hpp>
 #include <rps/coordinator/GraphNode.hpp>
 #include <rps/coordinator/GraphSerializer.hpp>
+#include <rps/coordinator/ProcessSlice.hpp>
+#include <rps/audio/SharedAudioRing.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -10,6 +12,34 @@
 #include <vector>
 
 using namespace rps::coordinator;
+
+namespace {
+
+std::filesystem::path findHostBinary() {
+    namespace fs = std::filesystem;
+    const std::string hostName =
+#ifdef _WIN32
+        "rps-pluginhost.exe";
+#else
+        "rps-pluginhost";
+#endif
+    const std::vector<fs::path> candidates = {
+        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / hostName,
+        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / "Release" / hostName,
+        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / "Debug" / hostName,
+        fs::current_path() / "apps" / "rps-pluginhost" / hostName,
+    };
+
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) {
+            return fs::canonical(c, ec);
+        }
+    }
+    return {};
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Create / Destroy lifecycle
@@ -191,28 +221,7 @@ TEST(Coordinator_PluginGraphRequiresHostBinary) {
 // ---------------------------------------------------------------------------
 
 TEST(Coordinator_SingleSliceOutOfProcess_GainGraph) {
-    namespace fs = std::filesystem;
-    const std::string hostName =
-#ifdef _WIN32
-        "rps-pluginhost.exe";
-#else
-        "rps-pluginhost";
-#endif
-    const std::vector<fs::path> candidates = {
-        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / hostName,
-        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / "Release" / hostName,
-        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / "Debug" / hostName,
-        fs::current_path() / "apps" / "rps-pluginhost" / hostName,
-    };
-
-    fs::path hostBin;
-    for (const auto& c : candidates) {
-        std::error_code ec;
-        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) {
-            hostBin = fs::canonical(c, ec);
-            break;
-        }
-    }
+    auto hostBin = findHostBinary();
     if (hostBin.empty()) {
         std::cout << "  [SKIP] rps-pluginhost binary not found for out-of-process test\n";
         return;
@@ -266,4 +275,191 @@ TEST(Coordinator_SingleSliceOutOfProcess_GainGraph) {
     ASSERT_EQ(coord.getGraphInfo(gId).state, GraphState::Inactive);
     ASSERT_TRUE(coord.getAudioRing(gId) == nullptr);
     ASSERT_FALSE(coord.isGraphRunning(gId));
+}
+
+// ---------------------------------------------------------------------------
+// Cyclic slice hints must be rejected cleanly before spawning workers
+// ---------------------------------------------------------------------------
+
+TEST(Coordinator_RejectsCyclicSliceHints) {
+    Coordinator coord;
+    auto gId = coord.createGraph({48000, 128});
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    auto pa = createPluginNode("plugA", {"/path/a.vst3", "vst3"}, stereo);
+    pa.sliceHint = "A";
+    coord.addNode(gId, std::move(pa));
+    auto pb = createPluginNode("plugB", {"/path/b.vst3", "vst3"}, stereo);
+    pb.sliceHint = "B";
+    coord.addNode(gId, std::move(pb));
+    auto pc = createPluginNode("plugC", {"/path/c.vst3", "vst3"}, stereo);
+    pc.sliceHint = "A";
+    coord.addNode(gId, std::move(pc));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
+
+    coord.connectNodes(gId, "in", 0, "plugA", 0);
+    coord.connectNodes(gId, "plugA", 0, "plugB", 0);
+    coord.connectNodes(gId, "plugB", 0, "plugC", 0);
+    coord.connectNodes(gId, "plugC", 0, "out", 0);
+
+    ASSERT_THROWS(coord.activateGraph(gId, SlicingStrategy::Default));
+    ASSERT_EQ(coord.getGraphInfo(gId).state, GraphState::Inactive);
+    ASSERT_FALSE(coord.isGraphRunning(gId));
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-process multi-slice execution across 2 rps-pluginhost workers
+// (linear chain & diamond topology via SendNode/ReceiveNode SHM bridges)
+// ---------------------------------------------------------------------------
+
+TEST(Coordinator_MultiSliceOutOfProcess_LinearBridge) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::cout << "  [SKIP] rps-pluginhost binary not found for multi-slice test\n";
+        return;
+    }
+
+    constexpr uint32_t kSampleRate = 48000;
+    constexpr uint32_t kBlockSize = 128;
+    constexpr uint32_t kChannels = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kChannels};
+
+    const std::string ioName = "t_lin_io";
+    const std::string brName = "t_lin_b0";
+    auto ioRing = rps::audio::SharedAudioRing::create(ioName, kSampleRate, kBlockSize, kChannels);
+    auto bridgeRing = rps::audio::SharedAudioRing::create(brName, kSampleRate, kBlockSize, kChannels);
+
+    // Slice 0: in -> gain0(0.5) -> __send_0
+    Graph slice0({kSampleRate, kBlockSize});
+    slice0.addNode(createInputNode("in", {stereo, ioName}));
+    slice0.addNode(createGainNode("gain0", {stereo, 0.5f, false, false}));
+    slice0.addNode(createSendNode("__send_0", {stereo, brName}));
+    slice0.addEdge("in", 0, "gain0", 0);
+    slice0.addEdge("gain0", 0, "__send_0", 0);
+
+    // Slice 1: __recv_0 -> gain1(0.5) -> out
+    Graph slice1({kSampleRate, kBlockSize});
+    slice1.addNode(createReceiveNode("__recv_0", {stereo, brName}));
+    slice1.addNode(createGainNode("gain1", {stereo, 0.5f, false, false}));
+    slice1.addNode(createOutputNode("out", {stereo, ioName}));
+    slice1.addEdge("__recv_0", 0, "gain1", 0);
+    slice1.addEdge("gain1", 0, "out", 0);
+
+    ProcessSlice ps0, ps1;
+    ps0.setSliceId("test_lin_0");
+    ps1.setSliceId("test_lin_1");
+    ASSERT_TRUE(ps0.launch(hostBin.string(), GraphSerializer::toJson(slice0), {}));
+    ASSERT_TRUE(ps1.launch(hostBin.string(), GraphSerializer::toJson(slice1), {}));
+
+    std::vector<float> inBlock(kBlockSize * kChannels, 0.8f);
+    std::vector<float> outBlock(kBlockSize * kChannels, 0.0f);
+
+    for (int b = 0; b < 4; ++b) {
+        ASSERT_TRUE(ioRing->writeInputBlock(inBlock.data()));
+        bool gotOutput = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ioRing->waitForOutput(std::chrono::milliseconds(50)) &&
+                ioRing->readOutputBlock(outBlock.data())) {
+                gotOutput = true;
+                break;
+            }
+            ASSERT_TRUE(ps0.isRunning());
+            ASSERT_TRUE(ps1.isRunning());
+        }
+        ASSERT_TRUE(gotOutput);
+        // 0.8 * 0.5 (slice 0) * 0.5 (slice 1) == 0.2
+        for (float sample : outBlock) {
+            ASSERT_NEAR(sample, 0.2f, 1e-5f);
+        }
+    }
+
+    ps0.terminate();
+    ps1.terminate();
+    ASSERT_FALSE(ps0.isRunning());
+    ASSERT_FALSE(ps1.isRunning());
+    ioRing.reset();
+    bridgeRing.reset();
+    rps::audio::SharedAudioRing::remove(ioName);
+    rps::audio::SharedAudioRing::remove(brName);
+}
+
+TEST(Coordinator_MultiSliceOutOfProcess_DiamondTwoBridges) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::cout << "  [SKIP] rps-pluginhost binary not found for multi-slice diamond test\n";
+        return;
+    }
+
+    constexpr uint32_t kSampleRate = 48000;
+    constexpr uint32_t kBlockSize = 128;
+    constexpr uint32_t kChannels = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kChannels};
+
+    const std::string ioName = "t_dia_io";
+    const std::string b0Name = "t_dia_b0";
+    const std::string b1Name = "t_dia_b1";
+    auto ioRing = rps::audio::SharedAudioRing::create(ioName, kSampleRate, kBlockSize, kChannels);
+    auto b0Ring = rps::audio::SharedAudioRing::create(b0Name, kSampleRate, kBlockSize, kChannels);
+    auto b1Ring = rps::audio::SharedAudioRing::create(b1Name, kSampleRate, kBlockSize, kChannels);
+
+    // Slice 0: in -> gainA(0.5) -> __send_0 (b0), AND in -> __send_1 (b1)
+    Graph slice0({kSampleRate, kBlockSize});
+    slice0.addNode(createInputNode("in", {stereo, ioName}));
+    slice0.addNode(createGainNode("gainA", {stereo, 0.5f, false, false}));
+    slice0.addNode(createSendNode("__send_0", {stereo, b0Name}));
+    slice0.addNode(createSendNode("__send_1", {stereo, b1Name}));
+    slice0.addEdge("in", 0, "gainA", 0);
+    slice0.addEdge("gainA", 0, "__send_0", 0);
+    slice0.addEdge("in", 0, "__send_1", 0);
+
+    // Slice 1: __recv_0 -> mixer:0, __recv_1 -> gainB(0.25) -> mixer:1, mixer -> out
+    Graph slice1({kSampleRate, kBlockSize});
+    slice1.addNode(createReceiveNode("__recv_0", {stereo, b0Name}));
+    slice1.addNode(createReceiveNode("__recv_1", {stereo, b1Name}));
+    slice1.addNode(createGainNode("gainB", {stereo, 0.25f, false, false}));
+    slice1.addNode(createMixerNode("mixer", {stereo, 2, {1.0f, 1.0f}}));
+    slice1.addNode(createOutputNode("out", {stereo, ioName}));
+    slice1.addEdge("__recv_0", 0, "mixer", 0);
+    slice1.addEdge("__recv_1", 0, "gainB", 0);
+    slice1.addEdge("gainB", 0, "mixer", 1);
+    slice1.addEdge("mixer", 0, "out", 0);
+
+    ProcessSlice ps0, ps1;
+    ps0.setSliceId("test_dia_0");
+    ps1.setSliceId("test_dia_1");
+    ASSERT_TRUE(ps0.launch(hostBin.string(), GraphSerializer::toJson(slice0), {}));
+    ASSERT_TRUE(ps1.launch(hostBin.string(), GraphSerializer::toJson(slice1), {}));
+
+    std::vector<float> inBlock(kBlockSize * kChannels, 0.8f);
+    std::vector<float> outBlock(kBlockSize * kChannels, 0.0f);
+
+    for (int b = 0; b < 4; ++b) {
+        ASSERT_TRUE(ioRing->writeInputBlock(inBlock.data()));
+        bool gotOutput = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ioRing->waitForOutput(std::chrono::milliseconds(50)) &&
+                ioRing->readOutputBlock(outBlock.data())) {
+                gotOutput = true;
+                break;
+            }
+            ASSERT_TRUE(ps0.isRunning());
+            ASSERT_TRUE(ps1.isRunning());
+        }
+        ASSERT_TRUE(gotOutput);
+        // 0.8 * 0.5 (branch A) + 0.8 * 0.25 (branch B) == 0.6
+        for (float sample : outBlock) {
+            ASSERT_NEAR(sample, 0.6f, 1e-5f);
+        }
+    }
+
+    ps0.terminate();
+    ps1.terminate();
+    ioRing.reset();
+    b0Ring.reset();
+    b1Ring.reset();
+    rps::audio::SharedAudioRing::remove(ioName);
+    rps::audio::SharedAudioRing::remove(b0Name);
+    rps::audio::SharedAudioRing::remove(b1Name);
 }

@@ -138,8 +138,8 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 - `libs/rps-coordinator/`: **Graph-based audio engine**:
   - `Graph.hpp/.cpp`: Graph model with typed nodes, edges, ports, channel layouts. Topological sort and wavefront computation.
   - `GraphExecutor.hpp/.cpp`: Parallel wavefront executor with generation-counter thread pool. Zero-allocation hot path via pre-computed O(1) buffer lookups.
-  - `Coordinator.hpp/.cpp` & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager. In `rps-server`, single-slice (`Performance`) activation spawns an isolated `rps-pluginhost` worker with a dedicated `SharedAudioRing` so plugins never execute in-process; graph-mode `StreamAudio` proxies blocks through that ring with worker-health monitoring.
-  - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Loads plugins with SEH protection, propagates plugin-reported latencies to `LatencyCalculator` and `SharedAudioRing`, pre-allocates all buffers, pins to P-cores, and runs the audio loop.
+  - `Coordinator.hpp/.cpp`, `GraphSlicer.hpp/.cpp`, & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager and deterministic multi-process slicer. Supports `Performance` (single isolated `rps-pluginhost` worker), `Default` (`sliceHint`-grouped slices), and `CrashIsolation` (one process per `PluginNode`) strategies, rejecting cyclic slice assignments before spawn. Creates a shared external I/O `SharedAudioRing` plus per-boundary `SendNode`/`ReceiveNode` bridge rings, captures child `stderr` diagnostics per slice, and proxies graph-mode `StreamAudio` transparently through the external ring with worker-health monitoring.
+  - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Loads plugins with SEH protection, propagates plugin-reported latencies to `LatencyCalculator` and external `Output` `SharedAudioRing` headers, opens all referenced external and bridge rings, pre-allocates all buffers, pins to P-cores, and runs a zero-allocation multi-endpoint audio loop.
   - `LatencyCalculator.hpp/.cpp`: Per-output latency tracking through the graph.
 
 #### Applications

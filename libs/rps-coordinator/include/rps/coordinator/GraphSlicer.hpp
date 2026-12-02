@@ -49,6 +49,9 @@ struct SliceResult {
 
     /// True if no slicing was needed (single slice = the original graph).
     bool isSingleSlice() const { return slices.size() <= 1 && bridges.empty(); }
+
+    /// Check whether the inter-slice bridge graph is acyclic (a valid slice DAG).
+    bool hasSliceCycle() const;
 };
 
 // ---------------------------------------------------------------------------
@@ -63,9 +66,13 @@ struct SliceResult {
 ///
 /// Each output subgraph independently passes Graph::validate().
 ///
-/// @param graph     The full, validated graph to partition.
-/// @param strategy  How to assign nodes to slices.
-/// @return          The slicing result with subgraphs and bridge descriptors.
-SliceResult sliceGraph(const Graph& graph, SlicingStrategy strategy);
+/// @param graph         The full, validated graph to partition.
+/// @param strategy      How to assign nodes to slices.
+/// @param bridgePrefix  Optional unique prefix for bridge SHM names (e.g. per-graph ID)
+///                      to avoid collisions across concurrent graphs. Empty uses "rps_bridge".
+/// @return              The slicing result with subgraphs and bridge descriptors.
+SliceResult sliceGraph(const Graph& graph,
+                       SlicingStrategy strategy,
+                       const std::string& bridgePrefix = "");
 
 } // namespace rps::coordinator

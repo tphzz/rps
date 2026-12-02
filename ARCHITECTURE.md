@@ -486,13 +486,11 @@ No `std::string` formatting, no `std::format`, no `std::vector` resize, no `new`
 4. Pre-allocate all scratch buffers (Phase 4 hardening).
 5. Populate graph node latencies from loaded plugins and compute cumulative latencies via `LatencyCalculator` (publishing max output latency to `SharedAudioRing`).
 6. Prepare the `GraphExecutor` (computes wavefronts, creates thread pool if needed).
-7. Open `SharedAudioRing` from `--audio-shm` (created by `Coordinator` during single-slice graph activation, so `rps-server` never executes plugins in-process).
-8. Enter the audio loop:
-   - Read interleaved input from shared memory.
-   - Deinterleave into pre-allocated input buffer.
+7. Open all unique `SharedAudioRing`s referenced by the slice's `InputNode`, `OutputNode`, `SendNode`, `ReceiveNode`, and `SidechainInputNode` endpoints (falling back to `--audio-shm` for `InputNode`/`OutputNode` when no explicit node `shmName` is set).
+8. Enter the zero-allocation audio loop:
+   - Read interleaved input blocks in lockstep from all `Input`/`Receive`/`SidechainInput` rings and deinterleave into pre-allocated buffers.
    - Call `executor.processBlock()`.
-   - Interleave output into the ring-sized output buffer.
-   - Write to shared memory.
+   - Interleave and publish to all `Output` rings (`writeOutputBlock`) and inter-slice `Send` bridge rings (`writeInputBlock`).
 
 ### 8.5 Latency Calculation
 
@@ -570,27 +568,27 @@ Integration with the audio engine:
 
 ---
 
-## 11. Multi-Process Slicing & Coordination (Phase 7 — Planned)
+## 11. Multi-Process Slicing & Coordination
 
 ### 11.1 Why Slice?
 
-A single `rps-pluginhost` process hosts an entire subgraph. But some graphs are too large or contain plugins from different vendors that shouldn't share a process (for crash isolation):
+A single `rps-pluginhost` process can host an entire subgraph (`Performance` strategy). When stronger fault isolation or explicit process boundaries are required, RPS splits a graph across multiple worker processes:
 
-| Strategy | Rationale |
-|----------|-----------|
-| **Vendor isolation** | A crash in Vendor A's plugin shouldn't kill Vendor B's plugin |
-| **Crash-critical paths** | Master bus plugins in one process, experimental effects in another |
-| **Performance** | Distribute CPU-heavy plugins across processes (and thus across cores) |
+| Strategy | Behavior |
+|----------|----------|
+| **`Performance`** | Entire graph runs in a single crash-isolated `rps-pluginhost` process (minimal IPC hops). |
+| **`Default`** | Groups `PluginNode`s by their `sliceHint` (defaulting to a shared main slice when unset). |
+| **`CrashIsolation`** | Places every `PluginNode` in its own dedicated `rps-pluginhost` process. |
 
 ### 11.2 Architecture
 
-The **Coordinator** library (linked into `rps-server`) manages slicing:
+The **Coordinator** library (linked into `rps-server`) orchestrates slicing end-to-end:
 
-1. Client submits a complete graph via gRPC.
-2. Coordinator runs the slicing algorithm, splitting the graph into subgraphs.
-3. Each subgraph becomes a `ProcessSlice` — a spawned `rps-pluginhost` process.
-4. At slice boundaries, the coordinator inserts `SendNode`/`ReceiveNode` pairs connected by new `SharedAudioRing` segments.
-5. The coordinator coordinates activation order and monitors process health.
+1. Client submits a complete graph via gRPC (`CreateGraph`, `AddNode`, `ConnectNodes`, `ActivateGraph`).
+2. `GraphSlicer` partitions nodes in deterministic topological order, placing non-plugin nodes to keep the resulting slice graph strictly acyclic, and inserts `SendNode`/`ReceiveNode` pairs at cross-slice edges with compact, activation-scoped SHM names (staying within POSIX `sem_open` name limits). Cyclic user `sliceHint` assignments are detected via `SliceResult::hasSliceCycle()` and rejected before spawning workers.
+3. `Coordinator` creates one external I/O `SharedAudioRing` (stamped onto `InputNode`s and `OutputNode`s across slices) plus one unidirectional `SharedAudioRing` per inter-slice `ShmBridge`.
+4. Each subgraph becomes a `ProcessSlice` — a spawned `rps-pluginhost --graph-file ... --slice-id ...` worker process whose `stderr` is drained into `spdlog` and a bounded diagnostic buffer.
+5. `RpsServiceImpl::StreamAudio` writes external input blocks to the external ring's input half and reads processed output blocks from its output half transparently for both single-slice and multi-slice graphs, surfacing per-slice crash diagnostics if any worker exits unexpectedly.
 
 This is transparent to the client — they see a unified graph. Slicing is an internal orchestration concern.
 

@@ -23,6 +23,45 @@
 
 namespace rps::coordinator {
 
+namespace {
+
+/// Build a compact, collision-resistant SHM prefix so POSIX semaphore names
+/// ("/rps-audio-<prefix>_io-output", "/rps-audio-<prefix>_b0-output") stay
+/// within macOS's 31-character PSEMNAMLEN limit.
+std::string makeCompactShmPrefix(const std::string& graphId) {
+    auto u = boost::uuids::random_generator()();
+    uint32_t rand24 = (static_cast<uint32_t>(u.data[0]) << 16)
+                    | (static_cast<uint32_t>(u.data[1]) << 8)
+                    | static_cast<uint32_t>(u.data[2]);
+    std::string shortId = graphId;
+    if (shortId.starts_with("graph_")) {
+        shortId = "g" + shortId.substr(6);
+    } else if (shortId.size() > 4) {
+        shortId.resize(4);
+    }
+    return std::format("{}_{:06x}", shortId, rand24);
+}
+
+/// Stamp the external I/O SHM name onto Input/Output nodes that have no explicit shmName.
+void stampExternalIoShm(Graph& slice, const std::string& ioShmName) {
+    std::vector<std::string> ids;
+    ids.reserve(slice.nodeCount());
+    for (const auto& [id, _] : slice.nodes()) {
+        ids.push_back(id);
+    }
+    for (const auto& id : ids) {
+        auto* node = slice.findNodeMut(id);
+        if (!node) continue;
+        if (node->type == NodeType::Input && node->inputConfig && node->inputConfig->shmName.empty()) {
+            node->inputConfig->shmName = ioShmName;
+        } else if (node->type == NodeType::Output && node->outputConfig && node->outputConfig->shmName.empty()) {
+            node->outputConfig->shmName = ioShmName;
+        }
+    }
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -203,53 +242,65 @@ void Coordinator::activateGraph(const std::string& graphId,
 
     mg.strategy = strategy;
 
-    // Slice the graph
-    mg.sliceResult = sliceGraph(mg.graph, strategy);
+    // Generate compact unique SHM prefix for this activation
+    const auto shmPrefix = makeCompactShmPrefix(graphId);
+
+    // Slice the graph with prefix-scoped bridge names
+    mg.sliceResult = sliceGraph(mg.graph, strategy, shmPrefix);
+    if (mg.sliceResult.hasSliceCycle()) {
+        mg.sliceResult = {};
+        throw std::runtime_error(
+            "Graph slicing produced a cycle between slices; check sliceHint assignments");
+    }
+
+    // Inspect graph-wide plugin presence and external I/O channel counts
+    bool hasPlugins = false;
+    uint32_t inChannels = 0;
+    uint32_t outChannels = 0;
+    for (const auto& [_, node] : mg.graph.nodes()) {
+        if (node.type == NodeType::Plugin) {
+            hasPlugins = true;
+        } else if (node.type == NodeType::Input && inChannels == 0 && !node.outputPorts.empty()) {
+            inChannels = node.outputPorts[0].layout.effectiveChannelCount();
+        } else if (node.type == NodeType::Output && outChannels == 0 && !node.inputPorts.empty()) {
+            outChannels = node.inputPorts[0].layout.effectiveChannelCount();
+        }
+    }
+    uint32_t ringChannels = std::max(inChannels, outChannels);
+    if (ringChannels == 0) ringChannels = 2;
+
+    const auto& config = mg.graph.config();
 
     if (mg.sliceResult.isSingleSlice()) {
-        bool hasPlugins = false;
-        uint32_t inChannels = 0;
-        uint32_t outChannels = 0;
-        for (const auto& [_, node] : mg.graph.nodes()) {
-            if (node.type == NodeType::Plugin) {
-                hasPlugins = true;
-            } else if (node.type == NodeType::Input && inChannels == 0 && !node.outputPorts.empty()) {
-                inChannels = node.outputPorts[0].layout.effectiveChannelCount();
-            } else if (node.type == NodeType::Output && outChannels == 0 && !node.inputPorts.empty()) {
-                outChannels = node.inputPorts[0].layout.effectiveChannelCount();
-            }
-        }
-
         if (!m_hostBinaryPath.empty() && !pluginCallback) {
             // Crash-isolated out-of-process single-slice mode: spawn rps-pluginhost
-            const auto& config = mg.graph.config();
-            uint32_t ringChannels = std::max(inChannels, outChannels);
-            if (ringChannels == 0) ringChannels = 2;
-
-            auto uuidStr = boost::uuids::to_string(boost::uuids::random_generator()());
-            auto shmName = std::format("rps_graph_{}_{}", graphId, uuidStr);
+            const auto ioShmName = std::format("{}_io", shmPrefix);
 
             spdlog::info("Coordinator: activating graph '{}' out-of-process (single slice, shm='{}', {}ch)",
-                         graphId, shmName, ringChannels);
+                         graphId, ioShmName, ringChannels);
 
             try {
                 mg.audioRing = rps::audio::SharedAudioRing::create(
-                    shmName, config.sampleRate, config.blockSize, ringChannels);
-                mg.audioShmName = shmName;
+                    ioShmName, config.sampleRate, config.blockSize, ringChannels);
+                mg.audioShmName = ioShmName;
             } catch (const std::exception& e) {
+                teardownManagedGraph(mg);
                 throw std::runtime_error(std::format(
                     "Failed to create shared memory audio ring '{}' for graph '{}': {}",
-                    shmName, graphId, e.what()));
+                    ioShmName, graphId, e.what()));
             }
 
-            auto graphJson = GraphSerializer::toJson(mg.graph);
+            stampExternalIoShm(mg.sliceResult.slices[0], ioShmName);
+            auto graphJson = GraphSerializer::toJson(mg.sliceResult.slices[0]);
             ProcessSlice ps;
             ps.setSliceId(std::format("{}_0", graphId));
-            if (!ps.launch(m_hostBinaryPath, graphJson, {shmName})) {
-                mg.audioRing.reset();
-                rps::audio::SharedAudioRing::remove(shmName);
-                mg.audioShmName.clear();
-                mg.sliceResult = {};
+            if (!ps.launch(m_hostBinaryPath, graphJson, {ioShmName})) {
+                auto diag = ps.recentStderrSummary();
+                teardownManagedGraph(mg);
+                if (!diag.empty()) {
+                    throw std::runtime_error(std::format(
+                        "Failed to launch rps-pluginhost for graph '{}': {}", graphId, diag));
+                }
                 throw std::runtime_error(std::format(
                     "Failed to launch rps-pluginhost for graph '{}'", graphId));
             }
@@ -266,23 +317,40 @@ void Coordinator::activateGraph(const std::string& graphId,
             mg.executor->prepare(mg.graph, std::move(pluginCallback));
         }
     } else {
-        // Multi-slice mode: spawn rps-pluginhost processes
+        // Multi-slice mode: spawn rps-pluginhost processes with SHM bridges + external I/O ring
         spdlog::info("Coordinator: graph '{}' sliced into {} subgraphs with {} bridges",
                      graphId, mg.sliceResult.slices.size(), mg.sliceResult.bridges.size());
 
         if (m_hostBinaryPath.empty()) {
+            mg.sliceResult = {};
             throw std::runtime_error(
                 "Cannot activate multi-slice graph: host binary path not set. "
                 "Call setHostBinaryPath() first.");
         }
 
+        // Create external audio I/O ring (InputNode slice reads inputRing; OutputNode slice writes outputRing)
+        const auto ioShmName = std::format("{}_io", shmPrefix);
+        try {
+            mg.audioRing = rps::audio::SharedAudioRing::create(
+                ioShmName, config.sampleRate, config.blockSize, ringChannels);
+            mg.audioShmName = ioShmName;
+        } catch (const std::exception& e) {
+            teardownManagedGraph(mg);
+            throw std::runtime_error(std::format(
+                "Failed to create external audio ring '{}' for graph '{}': {}",
+                ioShmName, graphId, e.what()));
+        }
+
+        // Stamp external I/O SHM name onto Input/Output nodes across all slices before serializing
+        for (auto& slice : mg.sliceResult.slices) {
+            stampExternalIoShm(slice, ioShmName);
+        }
+
         // Create SharedAudioRing bridges for inter-slice communication
-        const auto& config = mg.graph.config();
         for (const auto& bridge : mg.sliceResult.bridges) {
-            // Determine channel count from the Send node in the source slice
             uint32_t channelCount = 2; // default to stereo
             const auto& sourceSlice = mg.sliceResult.slices[bridge.sourceSlice];
-            auto* sendNode = sourceSlice.findNode(bridge.sendNodeId);
+            const auto* sendNode = sourceSlice.findNode(bridge.sendNodeId);
             if (sendNode && sendNode->sendConfig) {
                 channelCount = sendNode->sendConfig->layout.effectiveChannelCount();
                 if (channelCount == 0) channelCount = 2;
@@ -298,8 +366,7 @@ void Coordinator::activateGraph(const std::string& graphId,
             } catch (const std::exception& e) {
                 spdlog::error("  Failed to create bridge '{}': {}",
                               bridge.shmName, e.what());
-                // Clean up already-created bridges and abort
-                mg.bridges.clear();
+                teardownManagedGraph(mg);
                 throw std::runtime_error(std::format(
                     "Failed to create shared memory bridge '{}': {}",
                     bridge.shmName, e.what()));
@@ -312,27 +379,19 @@ void Coordinator::activateGraph(const std::string& graphId,
             spdlog::info("  Slice {}: {} nodes, {} edges",
                          i, slice.nodeCount(), slice.edges().size());
 
-            // Serialize the subgraph to JSON
+            // Serialize the subgraph to JSON (every Input/Output/Send/Receive node carries its shmName)
             auto sliceJson = GraphSerializer::toJson(slice);
-
-            // Collect SHM names referenced by this slice's Send/Receive nodes
-            std::vector<std::string> sliceShmNames;
-            for (const auto& bridge : mg.sliceResult.bridges) {
-                if (bridge.sourceSlice == i || bridge.destSlice == i) {
-                    sliceShmNames.push_back(bridge.shmName);
-                }
-            }
 
             ProcessSlice ps;
             ps.setSliceId(std::format("{}_{}", graphId, i));
-            if (!ps.launch(m_hostBinaryPath, sliceJson, sliceShmNames)) {
-                spdlog::error("  Failed to launch slice {}", i);
-                // Terminate already-spawned slices and abort
-                for (auto& s : mg.slices) {
-                    s.terminate();
+            if (!ps.launch(m_hostBinaryPath, sliceJson, {})) {
+                auto diag = ps.recentStderrSummary();
+                spdlog::error("  Failed to launch slice {}: {}", i, diag);
+                teardownManagedGraph(mg);
+                if (!diag.empty()) {
+                    throw std::runtime_error(std::format(
+                        "Failed to launch process for slice {}: {}", i, diag));
                 }
-                mg.slices.clear();
-                mg.bridges.clear();
                 throw std::runtime_error(std::format(
                     "Failed to launch process for slice {}", i));
             }
@@ -340,8 +399,8 @@ void Coordinator::activateGraph(const std::string& graphId,
             mg.slices.push_back(std::move(ps));
         }
 
-        spdlog::info("Coordinator: {} slices spawned for graph '{}'",
-                     mg.slices.size(), graphId);
+        spdlog::info("Coordinator: {} slices spawned for graph '{}' (io='{}')",
+                     mg.slices.size(), graphId, ioShmName);
     }
 
     mg.state = GraphState::Active;
@@ -470,6 +529,26 @@ bool Coordinator::isGraphRunning(const std::string& graphId) const {
         return true;
     }
     return it->second.executor != nullptr;
+}
+
+std::string Coordinator::getSliceDiagnostics(const std::string& graphId) const {
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it == m_graphs.end()) {
+        return {};
+    }
+    std::string summary;
+    for (const auto& slice : it->second.slices) {
+        if (!slice.isRunning()) {
+            if (!summary.empty()) summary += "; ";
+            summary += std::format("slice '{}' stopped", slice.sliceId());
+            auto err = slice.recentStderrSummary();
+            if (!err.empty()) {
+                summary += std::format(" (stderr: {})", err);
+            }
+        }
+    }
+    return summary;
 }
 
 } // namespace rps::coordinator

@@ -138,6 +138,9 @@ public:
     /// Check whether a graph is active and all of its worker slices (if any) are still running.
     bool isGraphRunning(const std::string& graphId) const;
 
+    /// Return diagnostic summary (slice IDs and recent stderr) for any non-running slices.
+    std::string getSliceDiagnostics(const std::string& graphId) const;
+
 private:
     struct ManagedGraph {
         Graph                       graph;

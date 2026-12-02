@@ -52,6 +52,16 @@ static size_t computeSegmentSize(uint32_t blockSize, uint32_t numChannels, uint3
 
 SharedAudioRing::~SharedAudioRing() {
     closeEvents();
+    m_header = nullptr;
+    m_inputRing = nullptr;
+    m_outputRing = nullptr;
+    m_region.reset();
+    m_shm.reset();
+#ifndef _WIN32
+    if (m_isCreator && !m_name.empty()) {
+        bip::shared_memory_object::remove(m_name.c_str());
+    }
+#endif
 }
 
 std::unique_ptr<SharedAudioRing> SharedAudioRing::create(
@@ -317,16 +327,24 @@ bool SharedAudioRing::waitForInput(std::chrono::milliseconds timeout) {
     }
 #else
     if (m_inputSem != SEM_FAILED) {
+        // Drain stale semaphore posts accumulated while taking the lock-free fast path
+        while (sem_trywait(m_inputSem) == 0) {}
+        if (m_header->inputWritePos.load(std::memory_order_acquire)
+            > m_header->inputReadPos.load(std::memory_order_relaxed)) {
+            return true;
+        }
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += (timeout.count() % 1000) * 1'000'000;
         ts.tv_sec += timeout.count() / 1000 + ts.tv_nsec / 1'000'000'000;
         ts.tv_nsec %= 1'000'000'000;
-        if (sem_timedwait(m_inputSem, &ts) == 0) {
-            return m_header->inputWritePos.load(std::memory_order_acquire)
-                   > m_header->inputReadPos.load(std::memory_order_relaxed);
-        }
-        return false;
+        int rc = -1;
+        do {
+            rc = sem_timedwait(m_inputSem, &ts);
+        } while (rc == -1 && errno == EINTR);
+        (void)rc;
+        return m_header->inputWritePos.load(std::memory_order_acquire)
+               > m_header->inputReadPos.load(std::memory_order_relaxed);
     }
 #endif
 
@@ -361,16 +379,24 @@ bool SharedAudioRing::waitForOutput(std::chrono::milliseconds timeout) {
     }
 #else
     if (m_outputSem != SEM_FAILED) {
+        // Drain stale semaphore posts accumulated while taking the lock-free fast path
+        while (sem_trywait(m_outputSem) == 0) {}
+        if (m_header->outputWritePos.load(std::memory_order_acquire)
+            > m_header->outputReadPos.load(std::memory_order_relaxed)) {
+            return true;
+        }
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += (timeout.count() % 1000) * 1'000'000;
         ts.tv_sec += timeout.count() / 1000 + ts.tv_nsec / 1'000'000'000;
         ts.tv_nsec %= 1'000'000'000;
-        if (sem_timedwait(m_outputSem, &ts) == 0) {
-            return m_header->outputWritePos.load(std::memory_order_acquire)
-                   > m_header->outputReadPos.load(std::memory_order_relaxed);
-        }
-        return false;
+        int rc = -1;
+        do {
+            rc = sem_timedwait(m_outputSem, &ts);
+        } while (rc == -1 && errno == EINTR);
+        (void)rc;
+        return m_header->outputWritePos.load(std::memory_order_acquire)
+               > m_header->outputReadPos.load(std::memory_order_relaxed);
     }
 #endif
 

@@ -23,11 +23,14 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstring>
 #include <iostream>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -145,6 +148,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         ("graph", po::value<std::string>(), "Graph definition (JSON string)")
         ("graph-file", po::value<std::string>(), "Path to graph definition JSON file")
         ("audio-shm", po::value<std::string>(), "Shared memory segment name for main audio I/O")
+        ("slice-id", po::value<std::string>(), "Optional slice identifier for per-slice logging")
         ("validate-only", "Load graph and plugins, report status, then exit (no audio processing)")
         ("help,h", "Show help");
 
@@ -165,9 +169,21 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     const bool validateOnly = vm.count("validate-only") > 0;
 
     // Set up logging — honor RPS_PLUGINHOST_GRAPH_LOGGING if set, else RPS_PLUGINHOST_LOGGING
+    std::string logFilename = "rps-pluginhost.graph.log";
+    if (vm.count("slice-id")) {
+        std::string sid = vm["slice-id"].as<std::string>();
+        for (char& ch : sid) {
+            if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_' && ch != '-') {
+                ch = '_';
+            }
+        }
+        if (!sid.empty()) {
+            logFilename = "rps-pluginhost.graph." + sid + ".log";
+        }
+    }
     const char* logPrefix = std::getenv("RPS_PLUGINHOST_GRAPH_LOGGING")
         ? "PLUGINHOST_GRAPH" : "PLUGINHOST";
-    rps::core::initLogging(logPrefix, "rps-pluginhost.graph.log");
+    rps::core::initLogging(logPrefix, logFilename);
     if (spdlog::default_logger()->level() != spdlog::level::off) {
         spdlog::default_logger()->flush_on(spdlog::level::debug);
     }
@@ -444,68 +460,184 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     }, TRUE);
 #endif
 
-    // Open shared memory for main audio I/O
-    std::unique_ptr<rps::audio::SharedAudioRing> audioRing;
-    if (vm.count("audio-shm")) {
-        const auto shmName = vm["audio-shm"].as<std::string>();
-        report(spdlog::level::info, "Opening audio shared memory: {}", shmName);
-        try {
-            audioRing = rps::audio::SharedAudioRing::open(shmName);
-        } catch (const std::exception& e) {
-            report(spdlog::level::err, "Failed to open audio shared memory: {}", e.what());
-            return 1;
+    // Discover audio I/O and inter-slice bridge endpoints from the graph
+    // (falling back to --audio-shm for Input/Output nodes without explicit shmName)
+    const std::string fallbackShm = vm.count("audio-shm")
+        ? vm["audio-shm"].as<std::string>()
+        : std::string{};
+
+    struct InputEndpoint {
+        std::string nodeId;
+        std::string shmName;
+        rps::audio::SharedAudioRing* ring = nullptr;
+        uint32_t nodeChannels = 2;
+        uint32_t ringChannels = 2;
+        std::vector<float> interleaved;
+        AudioBuffer* buffer = nullptr;
+    };
+    struct OutputEndpoint {
+        std::string nodeId;
+        std::string shmName;
+        rps::audio::SharedAudioRing* ring = nullptr;
+        bool useOutputRing = true; // true = OutputNode (outputRing), false = SendNode (bridge inputRing)
+        uint32_t nodeChannels = 2;
+        uint32_t ringChannels = 2;
+        std::vector<float> interleaved;
+        AudioBuffer* buffer = nullptr;
+    };
+
+    std::vector<std::string> sortedNodeIds;
+    sortedNodeIds.reserve(graph.nodeCount());
+    for (const auto& [id, _] : graph.nodes()) {
+        sortedNodeIds.push_back(id);
+    }
+    std::sort(sortedNodeIds.begin(), sortedNodeIds.end());
+
+    std::vector<InputEndpoint> inputEndpoints;
+    std::vector<OutputEndpoint> outputEndpoints;
+
+    for (const auto& id : sortedNodeIds) {
+        const auto* node = graph.findNode(id);
+        if (!node) continue;
+
+        switch (node->type) {
+            case NodeType::Input: {
+                std::string shm = (node->inputConfig && !node->inputConfig->shmName.empty())
+                    ? node->inputConfig->shmName : fallbackShm;
+                if (!shm.empty()) {
+                    uint32_t ch = 2;
+                    if (!node->outputPorts.empty()) {
+                        uint32_t ec = node->outputPorts[0].layout.effectiveChannelCount();
+                        if (ec > 0) ch = ec;
+                    }
+                    inputEndpoints.push_back({id, std::move(shm), nullptr, ch, ch, {}, nullptr});
+                }
+                break;
+            }
+            case NodeType::Receive: {
+                std::string shm = node->receiveConfig ? node->receiveConfig->shmName : std::string{};
+                if (shm.empty()) {
+                    report(spdlog::level::err, "ReceiveNode '{}' has no shared memory bridge name", id);
+                    safeReleasePlugins(pluginHosts);
+                    return 1;
+                }
+                uint32_t ch = 2;
+                if (!node->outputPorts.empty()) {
+                    uint32_t ec = node->outputPorts[0].layout.effectiveChannelCount();
+                    if (ec > 0) ch = ec;
+                }
+                inputEndpoints.push_back({id, std::move(shm), nullptr, ch, ch, {}, nullptr});
+                break;
+            }
+            case NodeType::SidechainInput: {
+                std::string shm = node->sidechainInputConfig
+                    ? node->sidechainInputConfig->shmName : std::string{};
+                if (!shm.empty()) {
+                    uint32_t ch = 2;
+                    if (!node->outputPorts.empty()) {
+                        uint32_t ec = node->outputPorts[0].layout.effectiveChannelCount();
+                        if (ec > 0) ch = ec;
+                    }
+                    inputEndpoints.push_back({id, std::move(shm), nullptr, ch, ch, {}, nullptr});
+                }
+                break;
+            }
+            case NodeType::Output: {
+                std::string shm = (node->outputConfig && !node->outputConfig->shmName.empty())
+                    ? node->outputConfig->shmName : fallbackShm;
+                if (!shm.empty()) {
+                    uint32_t ch = 2;
+                    if (!node->inputPorts.empty()) {
+                        uint32_t ec = node->inputPorts[0].layout.effectiveChannelCount();
+                        if (ec > 0) ch = ec;
+                    }
+                    outputEndpoints.push_back({id, std::move(shm), nullptr, true, ch, ch, {}, nullptr});
+                }
+                break;
+            }
+            case NodeType::Send: {
+                std::string shm = node->sendConfig ? node->sendConfig->shmName : std::string{};
+                if (shm.empty()) {
+                    report(spdlog::level::err, "SendNode '{}' has no shared memory bridge name", id);
+                    safeReleasePlugins(pluginHosts);
+                    return 1;
+                }
+                uint32_t ch = 2;
+                if (!node->inputPorts.empty()) {
+                    uint32_t ec = node->inputPorts[0].layout.effectiveChannelCount();
+                    if (ec > 0) ch = ec;
+                }
+                outputEndpoints.push_back({id, std::move(shm), nullptr, false, ch, ch, {}, nullptr});
+                break;
+            }
+            default:
+                break;
         }
     }
 
+    // Open each unique SharedAudioRing once
+    std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>> rings;
+    auto openRing = [&](const std::string& shmName) -> rps::audio::SharedAudioRing* {
+        auto it = rings.find(shmName);
+        if (it != rings.end()) return it->second.get();
+
+        report(spdlog::level::info, "Opening audio shared memory: {}", shmName);
+        auto ring = rps::audio::SharedAudioRing::open(shmName);
+        if (ring->header().blockSize != graph.config().blockSize) {
+            throw std::runtime_error(fmt::format(
+                "SharedAudioRing '{}' blockSize ({}) does not match graph blockSize ({})",
+                shmName, ring->header().blockSize, graph.config().blockSize));
+        }
+        auto* raw = ring.get();
+        rings.emplace(shmName, std::move(ring));
+        return raw;
+    };
+
+    try {
+        for (auto& ep : inputEndpoints) {
+            ep.ring = openRing(ep.shmName);
+            ep.ringChannels = ep.ring->header().numChannels;
+        }
+        for (auto& ep : outputEndpoints) {
+            ep.ring = openRing(ep.shmName);
+            ep.ringChannels = ep.ring->header().numChannels;
+        }
+    } catch (const std::exception& e) {
+        report(spdlog::level::err, "Failed to open audio shared memory: {}", e.what());
+        safeReleasePlugins(pluginHosts);
+        return 1;
+    }
+
     // Audio processing loop
-    if (audioRing) {
-        const auto& hdr = audioRing->header();
-        const uint32_t ringChannels = hdr.numChannels;
-        const uint32_t blockSize = hdr.blockSize;
-
-        if (blockSize != graph.config().blockSize) {
-            report(spdlog::level::err,
-                   "SharedAudioRing blockSize ({}) does not match graph blockSize ({})",
-                   blockSize, graph.config().blockSize);
+    if (!inputEndpoints.empty() || !outputEndpoints.empty()) {
+        if (inputEndpoints.empty()) {
+            report(spdlog::level::err, "Graph slice has output/send endpoints but no input/receive endpoints");
             safeReleasePlugins(pluginHosts);
             return 1;
         }
 
-        // Publish computed max output latency into shared memory header
-        audioRing->headerMut().latencySamples = maxOutputLatency;
+        const uint32_t blockSize = graph.config().blockSize;
 
-        // Find input and output node IDs
-        std::string inputNodeId;
-        std::string outputNodeId;
-        for (const auto& [id, node] : graph.nodes()) {
-            if (node.type == NodeType::Input && inputNodeId.empty()) inputNodeId = id;
-            if (node.type == NodeType::Output && outputNodeId.empty()) outputNodeId = id;
-        }
-
-        if (inputNodeId.empty() || outputNodeId.empty()) {
-            report(spdlog::level::err, "Graph must have at least one InputNode and one OutputNode");
-            safeReleasePlugins(pluginHosts);
-            return 1;
-        }
-
-        // Determine actual graph input/output channel counts
-        uint32_t inChannels = ringChannels;
-        if (const auto* inNode = graph.findNode(inputNodeId);
-            inNode && !inNode->outputPorts.empty()) {
-            uint32_t ec = inNode->outputPorts[0].layout.effectiveChannelCount();
-            if (ec > 0) inChannels = ec;
-        }
-        uint32_t outChannels = ringChannels;
-        if (const auto* outNode = graph.findNode(outputNodeId);
-            outNode && !outNode->inputPorts.empty()) {
-            uint32_t ec = outNode->inputPorts[0].layout.effectiveChannelCount();
-            if (ec > 0) outChannels = ec;
+        // Publish computed max output latency into external Output ring headers
+        for (auto& ep : outputEndpoints) {
+            if (ep.useOutputRing && ep.ring) {
+                ep.ring->headerMut().latencySamples = maxOutputLatency;
+            }
         }
 
         report(spdlog::level::info,
-               "Starting audio processing loop ({}Hz, bs={}, ring={}ch, graph={}in/{}out)",
-               hdr.sampleRate, blockSize, ringChannels, inChannels, outChannels);
-        report(spdlog::level::info, "Audio I/O: input='{}', output='{}'", inputNodeId, outputNodeId);
+               "Starting audio processing loop ({}Hz, bs={}, {} in-endpoints, {} out-endpoints, {} unique rings)",
+               graph.config().sampleRate, blockSize,
+               inputEndpoints.size(), outputEndpoints.size(), rings.size());
+        for (const auto& ep : inputEndpoints) {
+            report(spdlog::level::info, "  IN  '{}' <- shm '{}' ({}ch ring -> {}ch node)",
+                   ep.nodeId, ep.shmName, ep.ringChannels, ep.nodeChannels);
+        }
+        for (const auto& ep : outputEndpoints) {
+            report(spdlog::level::info, "  OUT '{}' -> shm '{}' [{}] ({}ch node -> {}ch ring)",
+                   ep.nodeId, ep.shmName, ep.useOutputRing ? "output" : "bridge",
+                   ep.nodeChannels, ep.ringChannels);
+        }
 
         // Pin audio thread to P-cores and set real-time priority (Phase 6)
         {
@@ -523,65 +655,94 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
         report(spdlog::level::info, "Processing... (Ctrl+C to stop)");
 
-        // Pre-allocate I/O buffers and maps ONCE (Phase 4: zero allocations in hot path)
-        std::vector<float> inputInterleaved(ringChannels * blockSize, 0.0f);
-        std::vector<float> outputInterleaved(ringChannels * blockSize, 0.0f);
-
+        // Pre-allocate all I/O buffers and maps ONCE (Phase 4: zero allocations in hot path)
         std::unordered_map<std::string, AudioBuffer> inputs;
-        inputs.emplace(inputNodeId, AudioBuffer(inChannels, blockSize));
         std::unordered_map<std::string, AudioBuffer> outputs;
-        outputs.emplace(outputNodeId, AudioBuffer(outChannels, blockSize));
+        inputs.reserve(inputEndpoints.size());
+        outputs.reserve(outputEndpoints.size());
 
-        auto& inputBuf = inputs.at(inputNodeId);
-        auto& outputBuf = outputs.at(outputNodeId);
-        const uint32_t copyInChannels = std::min(inChannels, ringChannels);
-        const uint32_t copyOutChannels = std::min(outChannels, ringChannels);
+        for (auto& ep : inputEndpoints) {
+            ep.interleaved.assign(static_cast<size_t>(ep.ringChannels) * blockSize, 0.0f);
+            inputs.emplace(ep.nodeId, AudioBuffer(ep.nodeChannels, blockSize));
+        }
+        for (auto& ep : outputEndpoints) {
+            ep.interleaved.assign(static_cast<size_t>(ep.ringChannels) * blockSize, 0.0f);
+            outputs.emplace(ep.nodeId, AudioBuffer(ep.nodeChannels, blockSize));
+        }
+        // Bind stable pointers after all insertions complete (safe against rehash)
+        for (auto& ep : inputEndpoints) {
+            ep.buffer = &inputs.at(ep.nodeId);
+        }
+        for (auto& ep : outputEndpoints) {
+            ep.buffer = &outputs.at(ep.nodeId);
+        }
 
         while (!g_shutdown.load(std::memory_order_relaxed)) {
-            if (!audioRing->waitForInput(std::chrono::milliseconds(10))) continue;
-            if (!audioRing->readInputBlock(inputInterleaved.data())) continue;
+            bool allInputsRead = true;
+            for (auto& ep : inputEndpoints) {
+                bool gotBlock = false;
+                while (!g_shutdown.load(std::memory_order_relaxed)) {
+                    if (ep.ring->readInputBlock(ep.interleaved.data())) {
+                        gotBlock = true;
+                        break;
+                    }
+                    ep.ring->waitForInput(std::chrono::milliseconds(10));
+                }
+                if (!gotBlock) {
+                    allInputsRead = false;
+                    break;
+                }
 
-            // Deinterleave input into pre-allocated buffer
-            if (inChannels == ringChannels) {
-                inputBuf.deinterleaveFrom(inputInterleaved.data(), inChannels, blockSize);
-            } else {
-                inputBuf.clear();
-                for (uint32_t s = 0; s < blockSize; ++s) {
-                    for (uint32_t ch = 0; ch < copyInChannels; ++ch) {
-                        inputBuf.channel(ch)[s] = inputInterleaved[s * ringChannels + ch];
+                if (ep.nodeChannels == ep.ringChannels) {
+                    ep.buffer->deinterleaveFrom(ep.interleaved.data(), ep.nodeChannels, blockSize);
+                } else {
+                    ep.buffer->clear();
+                    const uint32_t copyCh = std::min(ep.nodeChannels, ep.ringChannels);
+                    for (uint32_t s = 0; s < blockSize; ++s) {
+                        for (uint32_t ch = 0; ch < copyCh; ++ch) {
+                            ep.buffer->channel(ch)[s] = ep.interleaved[s * ep.ringChannels + ch];
+                        }
                     }
                 }
             }
+            if (!allInputsRead) break;
 
-            // Clear output buffer for reuse
-            outputBuf.clear();
+            // Clear output buffers for reuse
+            for (auto& ep : outputEndpoints) {
+                ep.buffer->clear();
+            }
 
             // Process the graph
             executor.processBlock(inputs, outputs);
 
-            // Interleave output into ring-sized buffer (never overflows even if outChannels != ringChannels)
-            if (outChannels == ringChannels) {
-                outputBuf.interleaveTo(outputInterleaved.data());
-            } else {
-                std::fill(outputInterleaved.begin(), outputInterleaved.end(), 0.0f);
-                for (uint32_t s = 0; s < blockSize; ++s) {
-                    for (uint32_t ch = 0; ch < copyOutChannels; ++ch) {
-                        outputInterleaved[s * ringChannels + ch] = outputBuf.channel(ch)[s];
+            // Interleave and publish every output/bridge endpoint
+            for (auto& ep : outputEndpoints) {
+                if (ep.nodeChannels == ep.ringChannels) {
+                    ep.buffer->interleaveTo(ep.interleaved.data());
+                } else {
+                    std::fill(ep.interleaved.begin(), ep.interleaved.end(), 0.0f);
+                    const uint32_t copyCh = std::min(ep.nodeChannels, ep.ringChannels);
+                    for (uint32_t s = 0; s < blockSize; ++s) {
+                        for (uint32_t ch = 0; ch < copyCh; ++ch) {
+                            ep.interleaved[s * ep.ringChannels + ch] = ep.buffer->channel(ch)[s];
+                        }
                     }
                 }
-            }
 
-            // Write output
-            while (!g_shutdown.load(std::memory_order_relaxed)) {
-                if (audioRing->writeOutputBlock(outputInterleaved.data())) break;
-                std::this_thread::yield();
+                while (!g_shutdown.load(std::memory_order_relaxed)) {
+                    const bool written = ep.useOutputRing
+                        ? ep.ring->writeOutputBlock(ep.interleaved.data())
+                        : ep.ring->writeInputBlock(ep.interleaved.data());
+                    if (written) break;
+                    std::this_thread::yield();
+                }
             }
         }
 
         report(spdlog::level::info, "Audio processing loop ended");
     } else {
-        report(spdlog::level::warn, "No --audio-shm provided. Use --validate-only to test without audio, "
-               "or provide --audio-shm for live processing.");
+        report(spdlog::level::warn, "No audio rings configured (no --audio-shm or node shmName). "
+               "Use --validate-only to test without audio, or configure SHM rings for live processing.");
         report(spdlog::level::info, "Waiting for shutdown... (Ctrl+C to stop)");
         while (!g_shutdown.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
