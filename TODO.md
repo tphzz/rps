@@ -4,10 +4,9 @@ This document tracks identified architectural improvements and known bugs across
 
 ## 🔴 Critical Priority (Bugs & Stability)
 
-### 1. Fix `EXC_BAD_ACCESS` (Double-Free) in AudioUnit Scanner
+### ~~1. Fix `EXC_BAD_ACCESS` (Double-Free) in AudioUnit Scanner~~ ✅ DONE
 - **File:** `apps/rps-pluginscanner/src/scanners/AuScanner.mm`
-- **Description:** Around line 191, the code calls `CFRelease(paramInfo.cfNameString);`. Under CoreAudio's memory management rules (the "Get Rule"), the caller does not own this string reference. Releasing it causes an over-release, which can lead to hard crashes when scanning well-behaved Audio Units.
-- **Action:** Remove the `CFRelease` call.
+- **Status:** Fixed. `AuScanner.mm` now checks `kAudioUnitParameterFlag_HasCFNameString` before reading `cfNameString`, only calls `CFRelease` when `kAudioUnitParameterFlag_CFNameRelease` is set, and falls back to `paramInfo.name`.
 
 ## 🟠 High Priority (Architecture & Performance)
 

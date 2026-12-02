@@ -217,13 +217,20 @@ rps::ipc::ScanResult AuScanner::scan(const boost::filesystem::path& pluginPath, 
                         UInt32 infoSize = sizeof(paramInfo);
                         if (AudioUnitGetProperty(au, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, paramIDs[i], &paramInfo, &infoSize) == noErr) {
                             std::string paramName;
-                            if (paramInfo.cfNameString) {
+                            if ((paramInfo.flags & kAudioUnitParameterFlag_HasCFNameString) && paramInfo.cfNameString) {
                                 @try {
-                                    paramName = [(NSString*)paramInfo.cfNameString UTF8String];
+                                    const char* utf8 = [(NSString*)paramInfo.cfNameString UTF8String];
+                                    paramName = utf8 ? utf8 : ("Param " + std::to_string(paramIDs[i]));
                                 } @catch (...) {
                                     paramName = "Param " + std::to_string(paramIDs[i]);
                                 }
-                                CFRelease(paramInfo.cfNameString);
+                                // Per CoreAudio AudioUnitParameterInfo rules, only release cfNameString
+                                // when the plugin explicitly sets kAudioUnitParameterFlag_CFNameRelease.
+                                if (paramInfo.flags & kAudioUnitParameterFlag_CFNameRelease) {
+                                    CFRelease(paramInfo.cfNameString);
+                                }
+                            } else if (paramInfo.name[0] != '\0') {
+                                paramName = paramInfo.name;
                             } else {
                                 paramName = "Param " + std::to_string(paramIDs[i]);
                             }

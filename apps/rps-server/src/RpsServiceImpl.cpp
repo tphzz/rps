@@ -252,14 +252,14 @@ grpc::Status RpsServiceImpl::GetPluginState(grpc::ServerContext* /*context*/,
     auto pluginPath = request->plugin_path();
     spdlog::info("GetPluginState: path={}", pluginPath);
 
-    auto result = m_guiManager.getState(pluginPath);
+    std::string sessionFormat;
+    auto result = m_guiManager.getState(pluginPath, &sessionFormat);
     response->set_state_data(result.state_data());
     response->set_success(result.success());
     if (!result.error().empty()) {
         response->set_error(result.error());
     }
-    // TODO: set format from session info
-    response->set_format("clap");
+    response->set_format(sessionFormat);
 
     spdlog::info("GetPluginState: success={} size={}", result.success(), result.state_data().size());
     return grpc::Status::OK;

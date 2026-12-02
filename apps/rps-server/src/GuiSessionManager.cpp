@@ -154,6 +154,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
     // Register the session
     auto session = std::make_unique<Session>();
     session->pluginPath = pluginPath;
+    session->format = format;
     session->shmName = shmName;
     session->audioRing = std::move(audioRing);
     session->connection = std::move(connection);
@@ -281,6 +282,13 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
                 currentSession->pendingLoadPreset.reset();
                 spdlog::info("Fulfilled pendingLoadPreset");
             }
+        } else if (evt.has_preset_loaded()) {
+            rps::v1::PluginEvent event;
+            *event.mutable_preset_loaded() = evt.preset_loaded();
+            writer->Write(event);
+            spdlog::info("Sent PresetLoaded: {} ({})",
+                         evt.preset_loaded().preset_id(),
+                         evt.preset_loaded().preset_name());
         }
     }
 
@@ -365,7 +373,8 @@ void GuiSessionManager::closeAll() {
     m_sessions.clear();
 }
 
-rps::host::GetStateResult GuiSessionManager::getState(const std::string& pluginPath) {
+rps::host::GetStateResult GuiSessionManager::getState(const std::string& pluginPath,
+                                                      std::string* outFormat) {
     std::future<rps::host::GetStateResult> future;
 
     {
@@ -378,6 +387,9 @@ rps::host::GetStateResult GuiSessionManager::getState(const std::string& pluginP
             return errResp;
         }
         auto* session = it->second.get();
+        if (outFormat) {
+            *outFormat = session->format;
+        }
 
         // Install promise and get future (under session lock)
         {

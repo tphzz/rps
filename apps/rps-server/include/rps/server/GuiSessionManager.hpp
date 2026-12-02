@@ -67,7 +67,9 @@ public:
     void closeAll();
 
     /// Get the complete state of a running plugin as an opaque binary blob.
-    rps::host::GetStateResult getState(const std::string& pluginPath);
+    /// If outFormat is non-null, writes the session's plugin format (e.g. "vst3", "clap").
+    rps::host::GetStateResult getState(const std::string& pluginPath,
+                                       std::string* outFormat = nullptr);
 
     /// Set (restore) plugin state from a previously saved blob.
     rps::host::SetStateResult setState(const std::string& pluginPath,
@@ -84,6 +86,7 @@ public:
 private:
     struct Session {
         std::string pluginPath;
+        std::string format;   // Plugin format ("vst3", "clap", etc.)
         std::string shmName;  // Audio shared memory name (empty if no audio)
         std::unique_ptr<rps::audio::SharedAudioRing> audioRing;
         std::unique_ptr<rps::ipc::Connection> connection;

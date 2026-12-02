@@ -38,227 +38,273 @@
 namespace rps::scanner {
 
 // ---------------------------------------------------------------------------
-// CLAP Host Callbacks — implements the host side for GUI hosting
+// Per-instance CLAP host state and stateless extension callbacks
 // ---------------------------------------------------------------------------
-namespace {
 
-// Forward declaration — we retrieve ClapGuiHost* from clap_host::host_data
-ClapGuiHost* getHostFromClap(const clap_host* host) {
-    return static_cast<ClapGuiHost*>(host->host_data);
-}
+struct ClapGuiHost::HostState {
+    struct RegisteredTimer {
+        clap_id id;
+        uint32_t periodMs;
+        std::chrono::steady_clock::time_point nextFire;
+    };
+#ifdef __linux__
+    struct RegisteredFd {
+        int fd;
+        clap_posix_fd_flags_t flags;
+    };
+#endif
 
-// Host gui extension callbacks
-void hostGuiResizeHintsChanged(const clap_host*) {
-    spdlog::debug("hostGuiResizeHintsChanged called");
-}
+    clap_host_t host{};
+    std::atomic<std::thread::id> mainThreadId{};
+    std::atomic<std::thread::id> audioThreadId{};
 
-bool hostGuiRequestResize(const clap_host* host, uint32_t width, uint32_t height) {
-    spdlog::info("hostGuiRequestResize: {}x{}", width, height);
-    auto* self = getHostFromClap(host);
-    if (self) {
-        self->onPluginRequestResize(width, height);
+    std::mutex timerMutex;
+    std::vector<RegisteredTimer> timers;
+    clap_id nextTimerId = 1;
+
+#ifdef __linux__
+    std::mutex fdMutex;
+    std::vector<RegisteredFd> fds;
+#endif
+
+    std::atomic<bool> scheduleMainThreadCallback{false};
+    bool firstProcessCall = true;
+
+    // Pre-allocated per-port CLAP audio buffer descriptors (avoid RT allocations)
+    std::vector<clap_audio_buffer_t> clapInputs;
+    std::vector<clap_audio_buffer_t> clapOutputs;
+};
+
+struct ClapGuiHost::HostCallbacks {
+    static ClapGuiHost* getHost(const clap_host* host) {
+        return host ? static_cast<ClapGuiHost*>(host->host_data) : nullptr;
     }
-    return true;
-}
 
-bool hostGuiRequestShow(const clap_host*) {
-    spdlog::debug("hostGuiRequestShow called");
-    return true;
-}
-
-bool hostGuiRequestHide(const clap_host*) {
-    spdlog::debug("hostGuiRequestHide called");
-    return true;
-}
-
-void hostGuiClosed(const clap_host*, bool was_destroyed) {
-    spdlog::info("hostGuiClosed called (was_destroyed={})", was_destroyed);
-}
-
-static clap_host_gui_t s_hostGui = {
-    .resize_hints_changed = hostGuiResizeHintsChanged,
-    .request_resize = hostGuiRequestResize,
-    .request_show = hostGuiRequestShow,
-    .request_hide = hostGuiRequestHide,
-    .closed = hostGuiClosed,
-};
-
-// Thread-check extension — allows plugins to verify which thread they're on.
-// Main thread = the thread that created the plugin (event loop thread).
-// Audio thread = the thread that calls process() (SDL audio callback thread).
-std::atomic<std::thread::id> g_mainThreadId{};
-std::atomic<std::thread::id> g_audioThreadId{};
-
-bool hostIsMainThread(const clap_host* /*host*/) {
-    return std::this_thread::get_id() == g_mainThreadId.load(std::memory_order_relaxed);
-}
-
-bool hostIsAudioThread(const clap_host* /*host*/) {
-    auto audioId = g_audioThreadId.load(std::memory_order_relaxed);
-    if (audioId == std::thread::id{}) {
-        // Audio thread not yet identified — accept any non-main thread.
-        // This handles the case where start_processing() is called before
-        // the first process() call.
-        return !hostIsMainThread(nullptr);
+    // Host gui extension callbacks
+    static void guiResizeHintsChanged(const clap_host*) {
+        spdlog::debug("hostGuiResizeHintsChanged called");
     }
-    return std::this_thread::get_id() == audioId;
-}
 
-static clap_host_thread_check_t s_hostThreadCheck = {
-    .is_main_thread = hostIsMainThread,
-    .is_audio_thread = hostIsAudioThread,
-};
+    static bool guiRequestResize(const clap_host* host, uint32_t width, uint32_t height) {
+        spdlog::info("hostGuiRequestResize: {}x{}", width, height);
+        if (auto* self = getHost(host)) {
+            self->onPluginRequestResize(width, height);
+        }
+        return true;
+    }
 
-// ---------------------------------------------------------------------------
-// Host extension stubs — plugins cache pointers returned by get_extension()
-// during init() and may dereference them unconditionally in process().
-// Returning nullptr for these causes ACCESS_VIOLATION in FabFilter plugins.
-// ---------------------------------------------------------------------------
+    static bool guiRequestShow(const clap_host*) {
+        spdlog::debug("hostGuiRequestShow called");
+        return true;
+    }
 
-// clap.params host extension
-static clap_host_params_t s_hostParams = {
-    .rescan = [](const clap_host_t*, clap_param_rescan_flags) {},
-    .clear = [](const clap_host_t*, clap_id, clap_param_clear_flags) {},
-    .request_flush = [](const clap_host_t*) {},
-};
+    static bool guiRequestHide(const clap_host*) {
+        spdlog::debug("hostGuiRequestHide called");
+        return true;
+    }
 
-// clap.latency host extension
-static clap_host_latency_t s_hostLatency = {
-    .changed = [](const clap_host_t*) {},
-};
+    static void guiClosed(const clap_host*, bool was_destroyed) {
+        spdlog::info("hostGuiClosed called (was_destroyed={})", was_destroyed);
+    }
 
-// clap.state host extension
-static clap_host_state_t s_hostState = {
-    .mark_dirty = [](const clap_host_t*) {},
-};
+    // Thread-check extension
+    static bool isMainThread(const clap_host* host) {
+        auto* self = getHost(host);
+        if (!self) return false;
+        return std::this_thread::get_id() ==
+               self->m_hostState->mainThreadId.load(std::memory_order_relaxed);
+    }
 
-// ---------------------------------------------------------------------------
-// Timer support extension — Linux plugins use this for GUI repainting
-// ---------------------------------------------------------------------------
-struct RegisteredTimer {
-    clap_id id;
-    uint32_t periodMs;
-    std::chrono::steady_clock::time_point nextFire;
-};
-static std::mutex s_timerMutex;
-static std::vector<RegisteredTimer> s_timers;
-static clap_id s_nextTimerId = 1;
+    static bool isAudioThread(const clap_host* host) {
+        auto* self = getHost(host);
+        if (!self) return false;
+        auto audioId = self->m_hostState->audioThreadId.load(std::memory_order_relaxed);
+        if (audioId == std::thread::id{}) {
+            // Audio thread not yet identified — accept any non-main thread.
+            // Handles start_processing() called before the first process() call.
+            return !isMainThread(host);
+        }
+        return std::this_thread::get_id() == audioId;
+    }
 
-static clap_host_timer_support_t s_hostTimerSupport = {
-    .register_timer = [](const clap_host_t*, uint32_t period_ms, clap_id* timer_id) -> bool {
-        std::lock_guard lock(s_timerMutex);
-        *timer_id = s_nextTimerId++;
-        s_timers.push_back({*timer_id, period_ms,
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(period_ms)});
+    // Timer support extension — Linux plugins use this for GUI repainting
+    static bool registerTimer(const clap_host_t* host, uint32_t period_ms, clap_id* timer_id) {
+        auto* self = getHost(host);
+        if (!self || !timer_id) return false;
+        std::lock_guard lock(self->m_hostState->timerMutex);
+        *timer_id = self->m_hostState->nextTimerId++;
+        self->m_hostState->timers.push_back({
+            *timer_id,
+            period_ms,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(period_ms)
+        });
         spdlog::info("Timer registered: id={}, period={}ms", *timer_id, period_ms);
         return true;
-    },
-    .unregister_timer = [](const clap_host_t*, clap_id timer_id) -> bool {
-        std::lock_guard lock(s_timerMutex);
-        auto it = std::remove_if(s_timers.begin(), s_timers.end(),
-            [timer_id](const RegisteredTimer& t) { return t.id == timer_id; });
-        if (it != s_timers.end()) {
-            s_timers.erase(it, s_timers.end());
+    }
+
+    static bool unregisterTimer(const clap_host_t* host, clap_id timer_id) {
+        auto* self = getHost(host);
+        if (!self) return false;
+        std::lock_guard lock(self->m_hostState->timerMutex);
+        auto& timers = self->m_hostState->timers;
+        auto it = std::remove_if(timers.begin(), timers.end(),
+            [timer_id](const HostState::RegisteredTimer& t) { return t.id == timer_id; });
+        if (it != timers.end()) {
+            timers.erase(it, timers.end());
             spdlog::info("Timer unregistered: id={}", timer_id);
             return true;
         }
         return false;
-    },
-};
+    }
 
-// ---------------------------------------------------------------------------
-// POSIX fd support extension — Linux plugins use this for X11 event delivery
-// ---------------------------------------------------------------------------
 #ifdef __linux__
-struct RegisteredFd {
-    int fd;
-    clap_posix_fd_flags_t flags;
-};
-static std::mutex s_fdMutex;
-static std::vector<RegisteredFd> s_fds;
-
-static clap_host_posix_fd_support_t s_hostPosixFdSupport = {
-    .register_fd = [](const clap_host_t*, int fd, clap_posix_fd_flags_t flags) -> bool {
-        std::lock_guard lock(s_fdMutex);
-        s_fds.push_back({fd, flags});
+    // POSIX fd support extension — Linux plugins use this for X11 event delivery
+    static bool registerFd(const clap_host_t* host, int fd, clap_posix_fd_flags_t flags) {
+        auto* self = getHost(host);
+        if (!self) return false;
+        std::lock_guard lock(self->m_hostState->fdMutex);
+        self->m_hostState->fds.push_back({fd, flags});
         spdlog::info("POSIX fd registered: fd={}, flags=0x{:x}", fd, flags);
         return true;
-    },
-    .modify_fd = [](const clap_host_t*, int fd, clap_posix_fd_flags_t flags) -> bool {
-        std::lock_guard lock(s_fdMutex);
-        for (auto& entry : s_fds) {
+    }
+
+    static bool modifyFd(const clap_host_t* host, int fd, clap_posix_fd_flags_t flags) {
+        auto* self = getHost(host);
+        if (!self) return false;
+        std::lock_guard lock(self->m_hostState->fdMutex);
+        for (auto& entry : self->m_hostState->fds) {
             if (entry.fd == fd) {
                 entry.flags = flags;
                 return true;
             }
         }
         return false;
-    },
-    .unregister_fd = [](const clap_host_t*, int fd) -> bool {
-        std::lock_guard lock(s_fdMutex);
-        auto it = std::remove_if(s_fds.begin(), s_fds.end(),
-            [fd](const RegisteredFd& e) { return e.fd == fd; });
-        if (it != s_fds.end()) {
-            s_fds.erase(it, s_fds.end());
+    }
+
+    static bool unregisterFd(const clap_host_t* host, int fd) {
+        auto* self = getHost(host);
+        if (!self) return false;
+        std::lock_guard lock(self->m_hostState->fdMutex);
+        auto& fds = self->m_hostState->fds;
+        auto it = std::remove_if(fds.begin(), fds.end(),
+            [fd](const HostState::RegisteredFd& e) { return e.fd == fd; });
+        if (it != fds.end()) {
+            fds.erase(it, fds.end());
             spdlog::info("POSIX fd unregistered: fd={}", fd);
             return true;
         }
         return false;
-    },
-};
+    }
 #endif // __linux__
 
-// Core host callbacks
-const void* hostGetExtension(const clap_host* /*host*/, const char* extensionId) {
-    spdlog::debug("hostGetExtension: {}", extensionId);
-    if (strcmp(extensionId, CLAP_EXT_GUI) == 0) {
-        return &s_hostGui;
-    }
-    if (strcmp(extensionId, CLAP_EXT_THREAD_CHECK) == 0) {
-        return &s_hostThreadCheck;
-    }
-    if (strcmp(extensionId, CLAP_EXT_PARAMS) == 0) {
-        return &s_hostParams;
-    }
-    if (strcmp(extensionId, CLAP_EXT_LATENCY) == 0) {
-        return &s_hostLatency;
-    }
-    if (strcmp(extensionId, CLAP_EXT_STATE) == 0) {
-        return &s_hostState;
-    }
-    if (strcmp(extensionId, CLAP_EXT_TIMER_SUPPORT) == 0) {
-        return &s_hostTimerSupport;
-    }
+    // Immutable stateless extension vtables — all state is retrieved via host->host_data
+    static constexpr clap_host_gui_t kHostGui = {
+        .resize_hints_changed = guiResizeHintsChanged,
+        .request_resize = guiRequestResize,
+        .request_show = guiRequestShow,
+        .request_hide = guiRequestHide,
+        .closed = guiClosed,
+    };
+
+    static constexpr clap_host_thread_check_t kHostThreadCheck = {
+        .is_main_thread = isMainThread,
+        .is_audio_thread = isAudioThread,
+    };
+
+    // Host extension stubs — plugins cache pointers returned by get_extension()
+    // during init() and may dereference them unconditionally in process().
+    // Returning nullptr for these causes ACCESS_VIOLATION in FabFilter plugins.
+    static constexpr clap_host_params_t kHostParams = {
+        .rescan = [](const clap_host_t*, clap_param_rescan_flags) {},
+        .clear = [](const clap_host_t*, clap_id, clap_param_clear_flags) {},
+        .request_flush = [](const clap_host_t*) {},
+    };
+
+    static constexpr clap_host_latency_t kHostLatency = {
+        .changed = [](const clap_host_t*) {},
+    };
+
+    static constexpr clap_host_state_t kHostState = {
+        .mark_dirty = [](const clap_host_t*) {},
+    };
+
+    static constexpr clap_host_timer_support_t kHostTimerSupport = {
+        .register_timer = registerTimer,
+        .unregister_timer = unregisterTimer,
+    };
+
 #ifdef __linux__
-    if (strcmp(extensionId, CLAP_EXT_POSIX_FD_SUPPORT) == 0) {
-        return &s_hostPosixFdSupport;
-    }
+    static constexpr clap_host_posix_fd_support_t kHostPosixFdSupport = {
+        .register_fd = registerFd,
+        .modify_fd = modifyFd,
+        .unregister_fd = unregisterFd,
+    };
 #endif // __linux__
-    return nullptr;
-}
 
-void hostRequestRestart(const clap_host*) {
-    spdlog::debug("hostRequestRestart called");
-}
-void hostRequestProcess(const clap_host*) {
-    spdlog::debug("hostRequestProcess called");
-}
-static std::atomic<bool> s_scheduleMainThreadCallback{false};
+    static const void* getExtension(const clap_host* /*host*/, const char* extensionId) {
+        spdlog::debug("hostGetExtension: {}", extensionId);
+        if (strcmp(extensionId, CLAP_EXT_GUI) == 0) {
+            return &kHostGui;
+        }
+        if (strcmp(extensionId, CLAP_EXT_THREAD_CHECK) == 0) {
+            return &kHostThreadCheck;
+        }
+        if (strcmp(extensionId, CLAP_EXT_PARAMS) == 0) {
+            return &kHostParams;
+        }
+        if (strcmp(extensionId, CLAP_EXT_LATENCY) == 0) {
+            return &kHostLatency;
+        }
+        if (strcmp(extensionId, CLAP_EXT_STATE) == 0) {
+            return &kHostState;
+        }
+        if (strcmp(extensionId, CLAP_EXT_TIMER_SUPPORT) == 0) {
+            return &kHostTimerSupport;
+        }
+#ifdef __linux__
+        if (strcmp(extensionId, CLAP_EXT_POSIX_FD_SUPPORT) == 0) {
+            return &kHostPosixFdSupport;
+        }
+#endif // __linux__
+        return nullptr;
+    }
 
-void hostRequestCallback(const clap_host*) {
-    spdlog::debug("hostRequestCallback called — scheduling on_main_thread");
-    s_scheduleMainThreadCallback.store(true, std::memory_order_release);
-}
+    static void requestRestart(const clap_host*) {
+        spdlog::debug("hostRequestRestart called");
+    }
 
-} // anonymous namespace
+    static void requestProcess(const clap_host*) {
+        spdlog::debug("hostRequestProcess called");
+    }
+
+    static void requestCallback(const clap_host* host) {
+        spdlog::debug("hostRequestCallback called — scheduling on_main_thread");
+        if (auto* self = getHost(host)) {
+            self->m_hostState->scheduleMainThreadCallback.store(true, std::memory_order_release);
+        }
+    }
+};
 
 // ---------------------------------------------------------------------------
 // ClapGuiHost implementation
 // ---------------------------------------------------------------------------
 
-ClapGuiHost::ClapGuiHost() {
+ClapGuiHost::ClapGuiHost()
+    : m_hostState(std::make_unique<HostState>()) {
     // Register this thread as the "main thread" for CLAP thread-check
-    g_mainThreadId.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    m_hostState->mainThreadId.store(std::this_thread::get_id(), std::memory_order_relaxed);
+
+    auto& h = m_hostState->host;
+    h.clap_version = CLAP_VERSION;
+    h.name = "rps-pluginhost-clap";
+    h.vendor = "rps";
+    h.url = "";
+    h.version = "1.0.0";
+    h.get_extension = HostCallbacks::getExtension;
+    h.request_restart = HostCallbacks::requestRestart;
+    h.request_process = HostCallbacks::requestProcess;
+    h.request_callback = HostCallbacks::requestCallback;
+    h.host_data = this;
 }
 
 ClapGuiHost::~ClapGuiHost() {
@@ -387,6 +433,10 @@ std::optional<rps::gui::AudioBusLayout> ClapGuiHost::setupAudioProcessing(
         }
     }
 
+    m_hostState->clapInputs.resize(m_numInputPorts);
+    m_hostState->clapOutputs.resize(m_numOutputPorts);
+    m_hostState->firstProcessCall = true;
+    m_hostState->audioThreadId.store(std::thread::id{}, std::memory_order_relaxed);
     m_audioActive = true;
 
     spdlog::info("  Audio processing active: {} in → {} out, bs={}, sr={}, inPorts={}, outPorts={}",
@@ -403,10 +453,9 @@ bool ClapGuiHost::processAudioBlock(
     if (!m_audioActive || !m_plugin) return false;
 
     // Register the audio thread on first call (for clap.thread-check)
-    static bool firstCall = true;
     auto expected = std::thread::id{};
-    g_audioThreadId.compare_exchange_strong(expected, std::this_thread::get_id(),
-                                            std::memory_order_relaxed);
+    m_hostState->audioThreadId.compare_exchange_strong(expected, std::this_thread::get_id(),
+                                                       std::memory_order_relaxed);
 
     // Lazy start_processing() — MUST be called from the audio thread per CLAP spec.
     if (!m_processingStarted) {
@@ -418,7 +467,7 @@ bool ClapGuiHost::processAudioBlock(
         m_processingStarted = true;
     }
 
-    if (firstCall) {
+    if (m_hostState->firstProcessCall) {
         spdlog::info("processAudioBlock: first call in={} out={} bs={} ports={}/{}",
                      numInputChannels, numOutputChannels, numSamples,
                      m_numInputPorts, m_numOutputPorts);
@@ -438,7 +487,7 @@ bool ClapGuiHost::processAudioBlock(
     }
 
     // 2. Set up CLAP audio buffers for ALL ports (main + sidechain etc.)
-    std::vector<clap_audio_buffer_t> clapInputs(m_numInputPorts);
+    auto& clapInputs = m_hostState->clapInputs;
     // Port 0 = main input (from the interleaved input data)
     clapInputs[0] = {};
     clapInputs[0].data32 = m_inputPtrs.data();
@@ -456,7 +505,7 @@ bool ClapGuiHost::processAudioBlock(
         clapInputs[p].constant_mask = 0;
     }
 
-    std::vector<clap_audio_buffer_t> clapOutputs(m_numOutputPorts);
+    auto& clapOutputs = m_hostState->clapOutputs;
     clapOutputs[0] = {};
     clapOutputs[0].data32 = m_outputPtrs.data();
     clapOutputs[0].data64 = nullptr;
@@ -498,9 +547,9 @@ bool ClapGuiHost::processAudioBlock(
     // 5. Call plugin's process
     auto status = m_plugin->process(m_plugin, &process);
 
-    if (firstCall) {
+    if (m_hostState->firstProcessCall) {
         spdlog::info("  process() returned status={}", status);
-        firstCall = false;
+        m_hostState->firstProcessCall = false;
     }
 
     if (status == CLAP_PROCESS_ERROR) {
@@ -554,9 +603,12 @@ void ClapGuiHost::teardownAudioProcessing() {
 
     spdlog::info("ClapGuiHost::teardownAudioProcessing()");
 
-    if (m_plugin) {
+    if (m_plugin && m_processingStarted) {
         m_plugin->stop_processing(m_plugin);
-        // Note: deactivate is called in cleanup()
+        m_processingStarted = false;
+    }
+    if (m_plugin) {
+        m_plugin->deactivate(m_plugin);
     }
 
     m_audioActive = false;
@@ -564,6 +616,9 @@ void ClapGuiHost::teardownAudioProcessing() {
     m_outputChannelBuffers.clear();
     m_inputPtrs.clear();
     m_outputPtrs.clear();
+    m_hostState->clapInputs.clear();
+    m_hostState->clapOutputs.clear();
+    m_hostState->audioThreadId.store(std::thread::id{}, std::memory_order_relaxed);
 }
 
 void ClapGuiHost::destroyGui() {
@@ -586,7 +641,14 @@ void ClapGuiHost::cleanup() {
 
     if (m_plugin) {
         spdlog::debug("  deactivating and destroying plugin");
-        m_plugin->deactivate(m_plugin);
+        if (m_processingStarted) {
+            m_plugin->stop_processing(m_plugin);
+            m_processingStarted = false;
+        }
+        if (m_audioActive) {
+            m_plugin->deactivate(m_plugin);
+            m_audioActive = false;
+        }
         m_plugin->destroy(m_plugin);
         m_plugin = nullptr;
     }
@@ -610,16 +672,21 @@ void ClapGuiHost::cleanup() {
     // Clean up registered timers and fds — only on full plugin destruction.
     // Plugins register these during init/gui->create() and expect them to
     // persist across gui->destroy()/gui->create() cycles (GUI reopen).
-    {
-        std::lock_guard lock(s_timerMutex);
-        s_timers.clear();
-    }
+    if (m_hostState) {
+        {
+            std::lock_guard lock(m_hostState->timerMutex);
+            m_hostState->timers.clear();
+        }
 #ifdef __linux__
-    {
-        std::lock_guard lock(s_fdMutex);
-        s_fds.clear();
-    }
+        {
+            std::lock_guard lock(m_hostState->fdMutex);
+            m_hostState->fds.clear();
+        }
 #endif
+        m_hostState->scheduleMainThreadCallback.store(false, std::memory_order_relaxed);
+        m_hostState->audioThreadId.store(std::thread::id{}, std::memory_order_relaxed);
+        m_hostState->firstProcessCall = true;
+    }
 }
 
 void ClapGuiHost::onPluginRequestResize(uint32_t width, uint32_t height) {
@@ -716,23 +783,9 @@ void ClapGuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
     spdlog::info("  Plugin: '{}' (id: {}, vendor: {})", m_pluginName,
                  desc->id ? desc->id : "?", desc->vendor ? desc->vendor : "?");
 
-    // 4. Create the host
-    spdlog::info("  Step 4: Creating CLAP host...");
-    static clap_host_t s_host{};
-    s_host.clap_version = CLAP_VERSION;
-    s_host.name = "rps-pluginhost-clap";
-    s_host.vendor = "rps";
-    s_host.url = "";
-    s_host.version = "1.0.0";
-    s_host.get_extension = hostGetExtension;
-    s_host.request_restart = hostRequestRestart;
-    s_host.request_process = hostRequestProcess;
-    s_host.request_callback = hostRequestCallback;
-    s_host.host_data = this;
-
-    // 5. Create and init the plugin
-    spdlog::info("  Step 5: Creating plugin instance...");
-    m_plugin = factory->create_plugin(factory, &s_host, desc->id);
+    // 4. Create and init the plugin using this instance's clap_host_t
+    spdlog::info("  Step 4: Creating plugin instance...");
+    m_plugin = factory->create_plugin(factory, &m_hostState->host, desc->id);
     if (!m_plugin) {
         throw std::runtime_error("Failed to create CLAP plugin instance.");
     }
@@ -1010,9 +1063,9 @@ void ClapGuiHost::runEventLoop(
                  pluginFdExt != nullptr,
                  pluginFdExt ? (pluginFdExt->on_fd != nullptr) : false);
     {
-        std::lock_guard lock(s_fdMutex);
-        spdlog::info("Registered fds: {}", s_fds.size());
-        for (const auto& fd : s_fds) {
+        std::lock_guard lock(m_hostState->fdMutex);
+        spdlog::info("Registered fds: {}", m_hostState->fds.size());
+        for (const auto& fd : m_hostState->fds) {
             spdlog::info("  fd={}, flags=0x{:x}", fd.fd, fd.flags);
         }
     }
@@ -1043,10 +1096,10 @@ void ClapGuiHost::runEventLoop(
         // --- Fire registered POSIX fd callbacks ---
 #ifdef __linux__
         if (pluginFdExt && pluginFdExt->on_fd) {
-            std::vector<RegisteredFd> fdsCopy;
+            std::vector<HostState::RegisteredFd> fdsCopy;
             {
-                std::lock_guard lock(s_fdMutex);
-                fdsCopy = s_fds;
+                std::lock_guard lock(m_hostState->fdMutex);
+                fdsCopy = m_hostState->fds;
             }
             for (const auto& rfd : fdsCopy) {
                 pluginFdExt->on_fd(m_plugin, rfd.fd, CLAP_POSIX_FD_READ);
@@ -1057,17 +1110,23 @@ void ClapGuiHost::runEventLoop(
         // --- Fire registered timer callbacks ---
         if (pluginTimerExt && pluginTimerExt->on_timer) {
             auto now = std::chrono::steady_clock::now();
-            std::lock_guard lock(s_timerMutex);
-            for (auto& timer : s_timers) {
-                if (now >= timer.nextFire) {
-                    pluginTimerExt->on_timer(m_plugin, timer.id);
-                    timer.nextFire = now + std::chrono::milliseconds(timer.periodMs);
+            std::vector<clap_id> dueTimers;
+            {
+                std::lock_guard lock(m_hostState->timerMutex);
+                for (auto& timer : m_hostState->timers) {
+                    if (now >= timer.nextFire) {
+                        dueTimers.push_back(timer.id);
+                        timer.nextFire = now + std::chrono::milliseconds(timer.periodMs);
+                    }
                 }
+            }
+            for (clap_id id : dueTimers) {
+                pluginTimerExt->on_timer(m_plugin, id);
             }
         }
 
         // --- Honor plugin's request_callback → call on_main_thread ---
-        if (s_scheduleMainThreadCallback.exchange(false, std::memory_order_acq_rel)) {
+        if (m_hostState->scheduleMainThreadCallback.exchange(false, std::memory_order_acq_rel)) {
             if (m_plugin && m_plugin->on_main_thread) {
                 m_plugin->on_main_thread(m_plugin);
             }

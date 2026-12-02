@@ -19,6 +19,48 @@
 
 namespace rps::engine::db {
 
+namespace {
+
+/// RAII transaction guard: issues BEGIN TRANSACTION on construction and
+/// automatically issues ROLLBACK on scope exit unless commit() succeeds.
+class ScopedTransaction {
+public:
+    explicit ScopedTransaction(sqlite3* db) : m_db(db) {
+        exec("BEGIN TRANSACTION;");
+    }
+
+    ~ScopedTransaction() {
+        if (!m_committed && m_db) {
+            char* errMsg = nullptr;
+            sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, &errMsg);
+            if (errMsg) sqlite3_free(errMsg);
+        }
+    }
+
+    ScopedTransaction(const ScopedTransaction&) = delete;
+    ScopedTransaction& operator=(const ScopedTransaction&) = delete;
+
+    void commit() {
+        exec("COMMIT;");
+        m_committed = true;
+    }
+
+private:
+    void exec(const char* sql) {
+        char* errMsg = nullptr;
+        if (sqlite3_exec(m_db, sql, nullptr, nullptr, &errMsg) != SQLITE_OK) {
+            std::string errStr = errMsg ? errMsg : "Unknown SQLite error";
+            if (errMsg) sqlite3_free(errMsg);
+            throw std::runtime_error(std::string("SQLite transaction error: ") + errStr + " (Query: " + sql + ")");
+        }
+    }
+
+    sqlite3* m_db = nullptr;
+    bool m_committed = false;
+};
+
+} // namespace
+
 DatabaseManager::DatabaseManager(const boost::filesystem::path& dbPath) {
     if (sqlite3_open(dbPath.string().c_str(), &m_db) != SQLITE_OK) {
         throw std::runtime_error("Failed to open SQLite database: " + std::string(sqlite3_errmsg(m_db)));
@@ -26,6 +68,8 @@ DatabaseManager::DatabaseManager(const boost::filesystem::path& dbPath) {
     // Retry on SQLITE_BUSY for up to 5 seconds instead of failing immediately.
     // Multiple worker threads and external processes may write concurrently.
     sqlite3_busy_timeout(m_db, 5000);
+    // Enforce FOREIGN KEY constraints (including ON DELETE CASCADE) on this connection.
+    executeQuery("PRAGMA foreign_keys = ON;");
 }
 
 DatabaseManager::~DatabaseManager() {
@@ -325,8 +369,8 @@ void DatabaseManager::upsertPluginResult(const boost::filesystem::path& pluginPa
     // Wrap the entire operation in a single transaction. Without this, each
     // INSERT is an implicit transaction with its own fsync — 30-50s for a
     // plugin with thousands of parameters. With an explicit transaction,
-    // all writes share a single fsync at COMMIT.
-    executeQuery("BEGIN TRANSACTION;");
+    // all writes share a single fsync at COMMIT (or ROLLBACK on error).
+    ScopedTransaction txn(m_db);
 
     sqlite3_stmt* stmt = nullptr;
     
@@ -450,7 +494,7 @@ void DatabaseManager::upsertPluginResult(const boost::filesystem::path& pluginPa
         upsertAuPlugins(pluginId, result);
     }
 
-    executeQuery("COMMIT;");
+    txn.commit();
 }
 
 void DatabaseManager::upsertAaxPluginVariants(int64_t pluginId, const rps::ipc::ScanResult& result) {
@@ -713,7 +757,7 @@ void DatabaseManager::recordPluginFailure(const boost::filesystem::path& pluginP
                                            int64_t scanTimeMs, const std::string& fileMtime, const std::string& fileHash) {
     std::lock_guard<std::mutex> lock(m_dbMutex);
 
-    executeQuery("BEGIN TRANSACTION;");
+    ScopedTransaction txn(m_db);
     sqlite3_stmt* stmt = nullptr;
     
     const std::string upsertFailureSql = R"(
@@ -744,14 +788,14 @@ void DatabaseManager::recordPluginFailure(const boost::filesystem::path& pluginP
         std::cerr << "Failed to execute plugin failure update.\n";
     }
     sqlite3_finalize(stmt);
-    executeQuery("COMMIT;");
+    txn.commit();
 }
 
 void DatabaseManager::recordPluginSkip(const boost::filesystem::path& pluginPath, const std::string& format,
                                         const std::string& reason, const std::string& fileMtime) {
     std::lock_guard<std::mutex> lock(m_dbMutex);
 
-    executeQuery("BEGIN TRANSACTION;");
+    ScopedTransaction txn(m_db);
     sqlite3_stmt* stmt = nullptr;
 
     const std::string upsertSql = R"(
@@ -766,7 +810,6 @@ void DatabaseManager::recordPluginSkip(const boost::filesystem::path& pluginPath
 
     if (sqlite3_prepare_v2(m_db, upsertSql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         std::cerr << "Failed to prepare plugin skip statement.\n";
-        executeQuery("ROLLBACK;");
         return;
     }
 
@@ -780,7 +823,7 @@ void DatabaseManager::recordPluginSkip(const boost::filesystem::path& pluginPath
         std::cerr << "Failed to execute plugin skip upsert.\n";
     }
     sqlite3_finalize(stmt);
-    executeQuery("COMMIT;");
+    txn.commit();
 }
 
 std::map<std::string, std::string> DatabaseManager::loadSkippedCache(const std::vector<std::string>& formats) {
@@ -812,7 +855,7 @@ void DatabaseManager::recordPluginBlocked(const boost::filesystem::path& pluginP
                                            const std::string& reason, const std::string& fileMtime) {
     std::lock_guard<std::mutex> lock(m_dbMutex);
 
-    executeQuery("BEGIN TRANSACTION;");
+    ScopedTransaction txn(m_db);
     sqlite3_stmt* stmt = nullptr;
 
     const std::string upsertSql = R"(
@@ -827,7 +870,6 @@ void DatabaseManager::recordPluginBlocked(const boost::filesystem::path& pluginP
 
     if (sqlite3_prepare_v2(m_db, upsertSql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
         std::cerr << "Failed to prepare plugin blocked statement.\n";
-        executeQuery("ROLLBACK;");
         return;
     }
 
@@ -841,7 +883,7 @@ void DatabaseManager::recordPluginBlocked(const boost::filesystem::path& pluginP
         std::cerr << "Failed to execute plugin blocked upsert.\n";
     }
     sqlite3_finalize(stmt);
-    executeQuery("COMMIT;");
+    txn.commit();
 }
 
 std::map<std::string, std::string> DatabaseManager::loadBlockedCache(const std::vector<std::string>& formats) {
@@ -912,16 +954,17 @@ void DatabaseManager::clearPluginsByFormats(const std::vector<std::string>& form
         inClause += "'" + formats[i] + "'";
     }
 
-    executeQuery("BEGIN TRANSACTION;");
+    ScopedTransaction txn(m_db);
     // Delete child rows for matching plugins first (FK)
     executeQuery("DELETE FROM aax_plugins WHERE plugin_id IN (SELECT id FROM plugins WHERE format IN (" + inClause + "));");
+    executeQuery("DELETE FROM vst3_compat_uids WHERE class_id IN (SELECT id FROM vst3_classes WHERE plugin_id IN (SELECT id FROM plugins WHERE format IN (" + inClause + ")));");
     executeQuery("DELETE FROM vst3_classes WHERE plugin_id IN (SELECT id FROM plugins WHERE format IN (" + inClause + "));");
     executeQuery("DELETE FROM au_plugins WHERE plugin_id IN (SELECT id FROM plugins WHERE format IN (" + inClause + "));");
     executeQuery("DELETE FROM parameters WHERE plugin_id IN (SELECT id FROM plugins WHERE format IN (" + inClause + "));");
     executeQuery("DELETE FROM plugins WHERE format IN (" + inClause + ");");
     executeQuery("DELETE FROM plugins_skipped WHERE format IN (" + inClause + ");");
     executeQuery("DELETE FROM plugins_blocked WHERE format IN (" + inClause + ");");
-    executeQuery("COMMIT;");
+    txn.commit();
 }
 
 size_t DatabaseManager::removeStaleEntries(const std::set<std::string>& validPaths, const std::vector<std::string>& formats) {
@@ -972,6 +1015,7 @@ size_t DatabaseManager::removeStaleEntries(const std::set<std::string>& validPat
 
     // Prepare statements once, reuse in loop
     sqlite3_stmt* stmtDelAax = nullptr;
+    sqlite3_stmt* stmtDelVst3Compat = nullptr;
     sqlite3_stmt* stmtDelParams = nullptr;
     sqlite3_stmt* stmtDelPlugin = nullptr;
     sqlite3_stmt* stmtDelSkip = nullptr;
@@ -979,6 +1023,7 @@ size_t DatabaseManager::removeStaleEntries(const std::set<std::string>& validPat
     sqlite3_stmt* stmtDelVst3 = nullptr;
     sqlite3_stmt* stmtDelAu = nullptr;
     sqlite3_prepare_v2(m_db, "DELETE FROM aax_plugins WHERE plugin_id IN (SELECT id FROM plugins WHERE path = ?)", -1, &stmtDelAax, nullptr);
+    sqlite3_prepare_v2(m_db, "DELETE FROM vst3_compat_uids WHERE class_id IN (SELECT id FROM vst3_classes WHERE plugin_id IN (SELECT id FROM plugins WHERE path = ?))", -1, &stmtDelVst3Compat, nullptr);
     sqlite3_prepare_v2(m_db, "DELETE FROM vst3_classes WHERE plugin_id IN (SELECT id FROM plugins WHERE path = ?)", -1, &stmtDelVst3, nullptr);
     sqlite3_prepare_v2(m_db, "DELETE FROM au_plugins WHERE plugin_id IN (SELECT id FROM plugins WHERE path = ?)", -1, &stmtDelAu, nullptr);
     sqlite3_prepare_v2(m_db, "DELETE FROM parameters WHERE plugin_id IN (SELECT id FROM plugins WHERE path = ?)", -1, &stmtDelParams, nullptr);
@@ -994,32 +1039,36 @@ size_t DatabaseManager::removeStaleEntries(const std::set<std::string>& validPat
         }
     };
 
-    executeQuery("BEGIN TRANSACTION;");
-    for (const auto& p : dbPaths) {
-        if (validPaths.find(p) == validPaths.end()) {
-            deleteByPath(stmtDelAax, p);
-            deleteByPath(stmtDelVst3, p);
-            deleteByPath(stmtDelAu, p);
-            deleteByPath(stmtDelParams, p);
-            deleteByPath(stmtDelPlugin, p);
-            removed++;
+    {
+        ScopedTransaction txn(m_db);
+        for (const auto& p : dbPaths) {
+            if (validPaths.find(p) == validPaths.end()) {
+                deleteByPath(stmtDelAax, p);
+                deleteByPath(stmtDelVst3Compat, p);
+                deleteByPath(stmtDelVst3, p);
+                deleteByPath(stmtDelAu, p);
+                deleteByPath(stmtDelParams, p);
+                deleteByPath(stmtDelPlugin, p);
+                removed++;
+            }
         }
-    }
-    for (const auto& p : dbSkippedPaths) {
-        if (validPaths.find(p) == validPaths.end()) {
-            deleteByPath(stmtDelSkip, p);
-            removed++;
+        for (const auto& p : dbSkippedPaths) {
+            if (validPaths.find(p) == validPaths.end()) {
+                deleteByPath(stmtDelSkip, p);
+                removed++;
+            }
         }
-    }
-    for (const auto& p : dbBlockedPaths) {
-        if (validPaths.find(p) == validPaths.end()) {
-            deleteByPath(stmtDelBlock, p);
-            removed++;
+        for (const auto& p : dbBlockedPaths) {
+            if (validPaths.find(p) == validPaths.end()) {
+                deleteByPath(stmtDelBlock, p);
+                removed++;
+            }
         }
+        txn.commit();
     }
-    executeQuery("COMMIT;");
 
     if (stmtDelAax) sqlite3_finalize(stmtDelAax);
+    if (stmtDelVst3Compat) sqlite3_finalize(stmtDelVst3Compat);
     if (stmtDelVst3) sqlite3_finalize(stmtDelVst3);
     if (stmtDelAu) sqlite3_finalize(stmtDelAu);
     if (stmtDelParams) sqlite3_finalize(stmtDelParams);

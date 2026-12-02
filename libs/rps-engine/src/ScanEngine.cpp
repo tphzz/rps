@@ -230,9 +230,15 @@ ScanSummary ScanEngine::runScan(const ScanConfig& config, ScanObserver* observer
 #elif defined(__APPLE__) && defined(__x86_64__)
     nativeArch = "x86_64";
 #elif defined(_WIN32)
-    nativeArch = "x86_64"; // Assuming Windows is x86_64 for now
+#if defined(_M_ARM64) || defined(__aarch64__)
+    nativeArch = "arm64";
 #else
-    nativeArch = "x86_64"; // Defaulting to x86_64 for Linux/others
+    nativeArch = "x86_64";
+#endif
+#elif defined(__aarch64__)
+    nativeArch = "arm64";
+#else
+    nativeArch = "x86_64";
 #endif
 
     for (size_t i = 0; i < pluginsToScan.size(); ++i) {

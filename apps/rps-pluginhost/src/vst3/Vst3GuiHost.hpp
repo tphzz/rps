@@ -25,15 +25,9 @@
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "public.sdk/source/vst/hosting/module.h"
 
+#include <memory>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
 
 namespace rps::scanner {
 
@@ -43,6 +37,11 @@ class Vst3GuiHost : public rps::gui::IPluginGuiHost {
 public:
     Vst3GuiHost();
     ~Vst3GuiHost() override;
+
+    Vst3GuiHost(const Vst3GuiHost&) = delete;
+    Vst3GuiHost& operator=(const Vst3GuiHost&) = delete;
+    Vst3GuiHost(Vst3GuiHost&&) = delete;
+    Vst3GuiHost& operator=(Vst3GuiHost&&) = delete;
 
     OpenResult open(const boost::filesystem::path& pluginPath) override;
     void loadPlugin(const boost::filesystem::path& pluginPath) override;
@@ -83,6 +82,11 @@ public:
     void onPluginRequestResize(Steinberg::ViewRect* newSize);
 
 private:
+    struct HostState;
+
+    // Per-instance VST3 host state (declared first so it outlives COM pointers)
+    std::unique_ptr<HostState> m_hostState;
+
     // VST3 plugin state
     VST3::Hosting::Module::Ptr m_module;
     Steinberg::IPtr<Steinberg::Vst::IComponent> m_component;
@@ -138,9 +142,6 @@ private:
     std::vector<std::vector<float*>> m_extraOutputBusPtrs;
 
     void cleanup();
-
-    // IPlugFrame + IRunLoop (Linux) — opaque pointer to Vst3PlugFrame (defined in .cpp)
-    void* m_plugFramePtr = nullptr;
 };
 
 } // namespace rps::scanner

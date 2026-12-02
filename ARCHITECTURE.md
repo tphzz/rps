@@ -159,8 +159,7 @@ rps/
 │   ├── rps-proto/             # Generated Protobuf/gRPC stubs
 │   ├── rps-gui/               # Shared GUI hosting (IPluginGuiHost, SdlWindow)
 │   ├── rps-audio/             # Shared memory audio transport (SharedAudioRing)
-│   ├── rps-coordinator/       # Graph model, executor, graph worker, serialization
-│   └── rps-host/              # Host abstraction layer
+│   └── rps-coordinator/       # Graph model, executor, graph worker, serialization
 ├── proto/
 │   ├── rps.proto              # gRPC service + client messages
 │   ├── scanner.proto          # Scanner IPC messages

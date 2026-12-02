@@ -3,6 +3,7 @@
 #include <rps/gui/IPluginGuiHost.hpp>
 #include <rps/gui/SdlWindow.hpp>
 
+#include <memory>
 #include <vector>
 
 // Forward declarations
@@ -24,6 +25,11 @@ class ClapGuiHost : public rps::gui::IPluginGuiHost {
 public:
     ClapGuiHost();
     ~ClapGuiHost() override;
+
+    ClapGuiHost(const ClapGuiHost&) = delete;
+    ClapGuiHost& operator=(const ClapGuiHost&) = delete;
+    ClapGuiHost(ClapGuiHost&&) = delete;
+    ClapGuiHost& operator=(ClapGuiHost&&) = delete;
 
     OpenResult open(const boost::filesystem::path& pluginPath) override;
     void loadPlugin(const boost::filesystem::path& pluginPath) override;
@@ -58,6 +64,12 @@ public:
     void onPluginRequestResize(uint32_t width, uint32_t height);
 
 private:
+    struct HostState;
+    struct HostCallbacks;
+
+    // Per-instance CLAP host state (declared first so it outlives m_plugin)
+    std::unique_ptr<HostState> m_hostState;
+
     // CLAP plugin state
     void* m_libHandle = nullptr;
     const clap_plugin_entry* m_entry = nullptr;

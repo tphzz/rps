@@ -312,9 +312,13 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
         std::unique_ptr<rps::ipc::MessageQueueConnection> connection;
         std::string rosettaFile;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+        // Only Apple Silicon Rosetta fallback workers bypass Boost.Interprocess MQ
         if (job.architecture == "x86_64") {
             rosettaFile = (fs::temp_directory_path() / ("rps_rosetta_" + uuidStr + ".bin")).string();
-        } else {
+        } else
+#endif
+        {
             connection = rps::ipc::MessageQueueConnection::createServer(ipcId);
         }
 
@@ -527,7 +531,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                         m_db->upsertPluginResult(job.pluginPath, res, elapsedMs, fileMtime, fileHash, job.architecture);
                         auto dbMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - dbT0).count();
-                        {
+                        if (job.verbose) {
                             std::cerr << "[Worker #" << workerId << " DBG] DB upsert: "
                                       << dbMs << "ms (" << res.parameters.size() << " params)\n";
                         }
@@ -677,7 +681,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
         try {
             auto cleanupT0 = std::chrono::steady_clock::now();
             auto logCleanup = [&](const char* step) {
-                {
+                if (job.verbose) {
                     auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - cleanupT0).count();
                     std::cerr << "[Worker #" << workerId << " DBG] cleanup: " << step

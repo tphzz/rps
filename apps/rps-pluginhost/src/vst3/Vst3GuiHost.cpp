@@ -156,30 +156,27 @@ private:
 // IComponentHandler — forwards parameter edits from GUI to audio thread
 // ---------------------------------------------------------------------------
 
-/// Thread-safe queue for parameter changes (GUI thread → audio thread).
+/// Thread-safe SPSC queue for parameter changes (GUI thread → audio thread).
 struct PendingParamChange {
     Steinberg::Vst::ParamID id;
     Steinberg::Vst::ParamValue value;
 };
 
-static constexpr size_t kParamQueueCapacity = 1024;
-static std::array<PendingParamChange, kParamQueueCapacity> s_paramQueue;
-static std::atomic<size_t> s_paramQueueHead{0}; // written by GUI thread
-static std::atomic<size_t> s_paramQueueTail{0}; // read by audio thread
-
 class Vst3ComponentHandler : public U::ImplementsNonDestroyable<U::Directly<IComponentHandler>> {
 public:
+    static constexpr size_t kParamQueueCapacity = 1024;
+
     tresult PLUGIN_API beginEdit(ParamID id) override {
         spdlog::debug("beginEdit({})", id);
         return kResultOk;
     }
     tresult PLUGIN_API performEdit(ParamID id, ParamValue value) override {
         // Enqueue for the audio thread to pick up
-        size_t head = s_paramQueueHead.load(std::memory_order_relaxed);
+        size_t head = m_paramQueueHead.load(std::memory_order_relaxed);
         size_t next = (head + 1) % kParamQueueCapacity;
-        if (next != s_paramQueueTail.load(std::memory_order_acquire)) {
-            s_paramQueue[head] = {id, value};
-            s_paramQueueHead.store(next, std::memory_order_release);
+        if (next != m_paramQueueTail.load(std::memory_order_acquire)) {
+            m_paramQueue[head] = {id, value};
+            m_paramQueueHead.store(next, std::memory_order_release);
         } else {
             spdlog::warn("Parameter queue full, dropping performEdit({}, {})", id, value);
         }
@@ -193,6 +190,26 @@ public:
         spdlog::debug("restartComponent({})", flags);
         return kResultOk;
     }
+
+    void drainChanges(Steinberg::Vst::ParameterChanges& inputParamChanges) {
+        size_t tail = m_paramQueueTail.load(std::memory_order_relaxed);
+        size_t head = m_paramQueueHead.load(std::memory_order_acquire);
+        while (tail != head) {
+            const auto& pc = m_paramQueue[tail];
+            int32 index = 0;
+            auto* queue = inputParamChanges.addParameterData(pc.id, index);
+            if (queue) {
+                queue->addPoint(0, pc.value, index);
+            }
+            tail = (tail + 1) % kParamQueueCapacity;
+        }
+        m_paramQueueTail.store(tail, std::memory_order_release);
+    }
+
+private:
+    std::array<PendingParamChange, kParamQueueCapacity> m_paramQueue{};
+    std::atomic<size_t> m_paramQueueHead{0}; // written by GUI thread
+    std::atomic<size_t> m_paramQueueTail{0}; // read by audio thread
 };
 
 // ---------------------------------------------------------------------------
@@ -227,18 +244,28 @@ private:
     bool m_inNotify = false;  // reentrancy guard
 };
 
-static ConnectionProxy s_componentProxy;  // receives messages FROM controller, forwards TO component
-static ConnectionProxy s_controllerProxy; // receives messages FROM component, forwards TO controller
+// ---------------------------------------------------------------------------
+// Per-instance VST3 host state (zero file-scope mutable statics)
+// ---------------------------------------------------------------------------
+struct Vst3GuiHost::HostState {
+    Steinberg::Vst::HostApplication hostApp;
+    Vst3ComponentHandler componentHandler;
+    ConnectionProxy componentProxy;   // receives messages FROM controller, forwards TO component
+    ConnectionProxy controllerProxy;  // receives messages FROM component, forwards TO controller
+    std::unique_ptr<Vst3PlugFrame> plugFrame;
+    bool firstProcessCall = true;
 
-// Static instances — lifetime tied to the process
-static Vst3ComponentHandler s_componentHandler;
-static Steinberg::Vst::HostApplication s_hostApp;
+    // Pre-allocated per-bus VST3 AudioBusBuffers (avoid RT allocations)
+    std::vector<AudioBusBuffers> inputBuses;
+    std::vector<AudioBusBuffers> outputBuses;
+};
 
 // ---------------------------------------------------------------------------
 // Vst3GuiHost implementation
 // ---------------------------------------------------------------------------
 
-Vst3GuiHost::Vst3GuiHost() = default;
+Vst3GuiHost::Vst3GuiHost()
+    : m_hostState(std::make_unique<HostState>()) {}
 
 Vst3GuiHost::~Vst3GuiHost() {
     cleanup();
@@ -417,6 +444,9 @@ std::optional<rps::gui::AudioBusLayout> Vst3GuiHost::setupAudioProcessing(
         m_extraOutputBusPtrs.push_back(std::move(ptrs));
     }
 
+    m_hostState->inputBuses.resize(m_numInputBuses);
+    m_hostState->outputBuses.resize(m_numOutputBuses);
+    m_hostState->firstProcessCall = true;
     m_audioActive = true;
 
     spdlog::info("  Audio processing active: {} in → {} out, bs={}, sr={}, inBuses={}, outBuses={}",
@@ -446,7 +476,7 @@ bool Vst3GuiHost::processAudioBlock(
     }
 
     // 2. Set up AudioBusBuffers for ALL buses
-    std::vector<AudioBusBuffers> inputBuses(m_numInputBuses);
+    auto& inputBuses = m_hostState->inputBuses;
     inputBuses[0] = {};
     inputBuses[0].numChannels = static_cast<int32>(numInputChannels);
     inputBuses[0].channelBuffers32 = m_inputPtrs.data();
@@ -458,7 +488,7 @@ bool Vst3GuiHost::processAudioBlock(
         inputBuses[b].silenceFlags = ~uint64_t(0); // all channels silent
     }
 
-    std::vector<AudioBusBuffers> outputBuses(m_numOutputBuses);
+    auto& outputBuses = m_hostState->outputBuses;
     outputBuses[0] = {};
     outputBuses[0].numChannels = static_cast<int32>(numOutputChannels);
     outputBuses[0].channelBuffers32 = m_outputPtrs.data();
@@ -494,32 +524,18 @@ bool Vst3GuiHost::processAudioBlock(
     // 5. Drain GUI parameter changes into inputParameterChanges
     Steinberg::Vst::ParameterChanges inputParamChanges;
     Steinberg::Vst::ParameterChanges outputParamChanges;
-    {
-        size_t tail = s_paramQueueTail.load(std::memory_order_relaxed);
-        size_t head = s_paramQueueHead.load(std::memory_order_acquire);
-        while (tail != head) {
-            auto& pc = s_paramQueue[tail];
-            int32 index = 0;
-            auto* queue = inputParamChanges.addParameterData(pc.id, index);
-            if (queue) {
-                queue->addPoint(0, pc.value, index);
-            }
-            tail = (tail + 1) % kParamQueueCapacity;
-        }
-        s_paramQueueTail.store(tail, std::memory_order_release);
-    }
+    m_hostState->componentHandler.drainChanges(inputParamChanges);
     processData.inputParameterChanges = &inputParamChanges;
     processData.outputParameterChanges = &outputParamChanges;
 
     // 6. Call plugin's process
-    static bool firstCall = true;
     auto result = m_processor->process(processData);
 
-    if (firstCall) {
+    if (m_hostState->firstProcessCall) {
         spdlog::info("processAudioBlock: first call buses={}/{} ch={}/{} result={}",
                      m_numInputBuses, m_numOutputBuses,
                      numInputChannels, numOutputChannels, result);
-        firstCall = false;
+        m_hostState->firstProcessCall = false;
     }
 
     if (result != kResultOk && result != kResultTrue) {
@@ -558,6 +574,8 @@ void Vst3GuiHost::teardownAudioProcessing() {
     m_outputChannelBuffers.clear();
     m_inputPtrs.clear();
     m_outputPtrs.clear();
+    m_hostState->inputBuses.clear();
+    m_hostState->outputBuses.clear();
 }
 
 void Vst3GuiHost::destroyGui() {
@@ -566,6 +584,9 @@ void Vst3GuiHost::destroyGui() {
         m_view->setFrame(nullptr);
         m_view->removed();
         m_view = nullptr;
+    }
+    if (m_hostState) {
+        m_hostState->plugFrame.reset();
     }
     m_window.destroy();
 }
@@ -585,18 +606,20 @@ void Vst3GuiHost::cleanup() {
         m_view = nullptr;
     }
 
-    // Disconnect IConnectionPoint proxies — only if open() actually connected them.
-    // In headless/graph mode (loadPlugin-only), proxies were never connected;
-    // calling disconnect() with a never-connected peer crashes some plugins.
-    {
+    if (m_hostState) {
+        m_hostState->plugFrame.reset();
+
+        // Disconnect IConnectionPoint proxies — only if open() actually connected them.
+        // In headless/graph mode (loadPlugin-only), proxies were never connected;
+        // calling disconnect() with a never-connected peer crashes some plugins.
         FUnknownPtr<IConnectionPoint> componentCP(m_component);
         FUnknownPtr<IConnectionPoint> controllerCP(m_controller);
-        if (componentCP && s_controllerProxy.hasPeer())
-            componentCP->disconnect(&s_controllerProxy);
-        if (controllerCP && s_componentProxy.hasPeer())
-            controllerCP->disconnect(&s_componentProxy);
-        s_componentProxy.setPeer(nullptr);
-        s_controllerProxy.setPeer(nullptr);
+        if (componentCP && m_hostState->controllerProxy.hasPeer())
+            componentCP->disconnect(&m_hostState->controllerProxy);
+        if (controllerCP && m_hostState->componentProxy.hasPeer())
+            controllerCP->disconnect(&m_hostState->componentProxy);
+        m_hostState->componentProxy.setPeer(nullptr);
+        m_hostState->controllerProxy.setPeer(nullptr);
     }
 
 
@@ -763,7 +786,7 @@ void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
         throw std::runtime_error("Failed to create IComponent for " + m_pluginName);
     }
 
-    auto initResult = m_component->initialize(&s_hostApp);
+    auto initResult = m_component->initialize(&m_hostState->hostApp);
     if (initResult != kResultOk) {
         spdlog::error("  IComponent::initialize() returned {} for {}", initResult, m_pluginName);
         throw std::runtime_error("IComponent::initialize() failed (result=" +
@@ -793,7 +816,7 @@ void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
             m_controller = factory.createInstance<IEditController>(controllerUID);
             spdlog::info("  createInstance<IEditController> = {}", m_controller != nullptr);
             if (m_controller) {
-                auto ctrlInitResult = m_controller->initialize(&s_hostApp);
+                auto ctrlInitResult = m_controller->initialize(&m_hostState->hostApp);
                 spdlog::info("  IEditController::initialize() = {}", ctrlInitResult);
                 if (ctrlInitResult < 0) {
                     spdlog::warn("  IEditController::initialize() failed (non-fatal for some plugins)");
@@ -812,7 +835,7 @@ void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
     }
 
     // 5b. Set component handler so the controller can report parameter changes
-    m_controller->setComponentHandler(&s_componentHandler);
+    m_controller->setComponentHandler(&m_hostState->componentHandler);
 
     spdlog::info("  Plugin loaded successfully: '{}'", m_pluginName);
 }
@@ -902,11 +925,11 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
         componentCP->disconnect(controllerCP);
         controllerCP->disconnect(componentCP);
         // componentProxy forwards messages FROM controller TO component
-        s_componentProxy.setPeer(componentCP);
-        controllerCP->connect(&s_componentProxy);
+        m_hostState->componentProxy.setPeer(componentCP);
+        controllerCP->connect(&m_hostState->componentProxy);
         // controllerProxy forwards messages FROM component TO controller
-        s_controllerProxy.setPeer(controllerCP);
-        componentCP->connect(&s_controllerProxy);
+        m_hostState->controllerProxy.setPeer(controllerCP);
+        componentCP->connect(&m_hostState->controllerProxy);
         spdlog::info("  Switched to ConnectionProxy (message forwarding with reentrancy guard)");
     }
 
@@ -973,9 +996,8 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
 
     // 11. Set IPlugFrame (+ IRunLoop on Linux) and attach view to the window
     spdlog::info("  Step 8: Attaching view to window...");
-    auto* plugFrame = new Vst3PlugFrame(*this);
-    m_plugFramePtr = plugFrame;
-    m_view->setFrame(plugFrame);
+    m_hostState->plugFrame = std::make_unique<Vst3PlugFrame>(*this);
+    m_view->setFrame(m_hostState->plugFrame.get());
 
     void* nativeHandle = m_window.getNativeHandle();
 
@@ -1079,7 +1101,7 @@ void Vst3GuiHost::runEventLoop(
     while (m_window.pollEvents()) {
 #ifdef __linux__
         // --- Fire IRunLoop fd handlers (Linux) ---
-        if (auto* pf = static_cast<Vst3PlugFrame*>(m_plugFramePtr)) {
+        if (auto* pf = m_hostState->plugFrame.get()) {
             auto& fds = pf->runLoop().fdHandlers();
             if (!fds.empty()) {
                 std::vector<struct pollfd> pfds(fds.size());
@@ -1100,7 +1122,7 @@ void Vst3GuiHost::runEventLoop(
         }
 
         // --- Fire IRunLoop timers (Linux) ---
-        if (auto* pf = static_cast<Vst3PlugFrame*>(m_plugFramePtr)) {
+        if (auto* pf = m_hostState->plugFrame.get()) {
             auto now = std::chrono::steady_clock::now();
             for (auto& timer : pf->runLoop().timers()) {
                 if (now >= timer.nextFire) {

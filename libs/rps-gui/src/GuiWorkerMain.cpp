@@ -101,9 +101,50 @@ struct AudioDeviceContext {
     std::atomic<uint64_t> underruns{0};
 };
 
-// --- Toolbar-controlled audio processing flags (set from UI thread) ---
-static std::atomic<bool> g_bypassActive{false};
-static std::atomic<bool> g_deltaActive{false};
+/// SEH-protected plugin audio block call on Windows; direct call on POSIX.
+/// Returns false if a structured exception occurred (signaling audio thread to mute/drain).
+static bool processAudioBlockSafe(IPluginGuiHost* host,
+                                  const float* input, float* output,
+                                  uint32_t inCh, uint32_t outCh, uint32_t bs,
+                                  const char* stageLabel) {
+#ifdef _WIN32
+    struct ProcessCtx {
+        IPluginGuiHost* h;
+        const float* in;
+        float* out;
+        uint32_t ic;
+        uint32_t oc;
+        uint32_t samples;
+    };
+    ProcessCtx ctx{host, input, output, inCh, outCh, bs};
+    if (!sehProtectedCall([](void* p) {
+        auto* c = static_cast<ProcessCtx*>(p);
+        c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->samples);
+    }, &ctx)) {
+        if (s_capturedEx.code == 0xC0000005 && s_capturedEx.numParams >= 2) {
+            spdlog::error(
+                "ACCESS_VIOLATION during {}: {} at address 0x{:016X}, instruction at 0x{:016X}",
+                stageLabel,
+                s_capturedEx.accessType == 0 ? "READ" : "WRITE",
+                s_capturedEx.faultAddress,
+                s_capturedEx.instruction);
+        } else {
+            spdlog::error(
+                "SEH exception 0x{:08X} during {} at instruction 0x{:016X}",
+                s_capturedEx.code,
+                stageLabel,
+                s_capturedEx.instruction);
+        }
+        spdlog::default_logger()->flush();
+        return false;
+    }
+    return true;
+#else
+    (void)stageLabel;
+    host->processAudioBlock(input, output, inCh, outCh, bs);
+    return true;
+#endif
+}
 
 /// Simple circular delay buffer for latency compensation in delta mode.
 /// Delays an interleaved float buffer by a fixed number of samples.
@@ -179,6 +220,139 @@ static void audioDeviceCallback(const float* /*input*/, float* output,
         std::memset(output, 0, outFloats * sizeof(float));
         ctx->underruns.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+struct DeviceAudioWorkerArgs {
+    rps::audio::SharedAudioRing* audioRing = nullptr;
+    IPluginGuiHost* host = nullptr;
+    std::atomic<bool>* audioShutdown = nullptr;
+    std::atomic<bool>* bypassActive = nullptr;
+    std::atomic<bool>* deltaActive = nullptr;
+    AudioDeviceContext* deviceCtx = nullptr;
+    uint32_t inFloats = 0;
+    uint32_t outFloats = 0;
+    uint32_t bs = 0;
+    uint32_t inCh = 0;
+    uint32_t outCh = 0;
+    uint32_t latencySamples = 0;
+};
+
+static void runDeviceAudioWorker(const DeviceAudioWorkerArgs& args) {
+    auto* audioRing = args.audioRing;
+    auto* host = args.host;
+    auto& audioShutdown = *args.audioShutdown;
+    auto& bypassActive = *args.bypassActive;
+    auto& deltaActive = *args.deltaActive;
+    auto& deviceCtx = *args.deviceCtx;
+    const uint32_t inFloats = args.inFloats;
+    const uint32_t outFloats = args.outFloats;
+    const uint32_t bs = args.bs;
+    const uint32_t inCh = args.inCh;
+    const uint32_t outCh = args.outCh;
+    const uint32_t latencySamples = args.latencySamples;
+
+    spdlog::info("Audio worker thread started (device mode, 8MB stack)");
+
+#ifdef _WIN32
+    DWORD taskIndex = 0;
+    HANDLE hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    if (hTask) {
+        spdlog::info("Audio worker thread elevated to Pro Audio priority");
+    }
+#endif
+
+    // Delay buffer for delta mode latency compensation
+    DelaySamples deltaDelay;
+    deltaDelay.resize(latencySamples, inCh);
+    spdlog::info("Delta delay buffer: {} samples", latencySamples);
+
+    const uint32_t blockFloats = bs * outCh;
+    std::vector<float> inputBuf(inFloats);
+    std::vector<float> outputBuf(outFloats);
+    std::vector<float> dryCopy(inFloats);      // for bypass/delta
+    std::vector<float> dryDelayed(inFloats);   // delay-compensated dry
+    std::vector<float> silenceBuf(inFloats, 0.0f); // pre-allocated silence for bypass
+    bool processingOk = true;
+
+    while (!audioShutdown.load(std::memory_order_relaxed)) {
+        if (!processingOk) {
+            // After a crash, just drain input and output silence
+            if (audioRing->waitForInput(std::chrono::milliseconds(10))) {
+                if (audioRing->readInputBlock(inputBuf.data())) {
+                    std::fill(outputBuf.begin(), outputBuf.end(), 0.0f);
+                    audioRing->writeOutputBlock(outputBuf.data());
+                }
+            }
+            continue;
+        }
+        if (audioRing->waitForInput(std::chrono::milliseconds(10))) {
+            if (audioRing->readInputBlock(inputBuf.data())) {
+                bool bypass = bypassActive.load(std::memory_order_relaxed);
+                bool delta = deltaActive.load(std::memory_order_relaxed);
+
+                // Save dry copy for bypass/delta
+                if (bypass || delta) {
+                    std::memcpy(dryCopy.data(), inputBuf.data(), inFloats * sizeof(float));
+                }
+
+                if (bypass) {
+                    // Send pre-allocated silence to plugin (keep it alive)
+                    if (!processAudioBlockSafe(host, silenceBuf.data(), outputBuf.data(),
+                                               inCh, outCh, bs, "bypass process")) {
+                        processingOk = false;
+                    }
+                    // Output = dry input (bypass)
+                    for (uint32_t s = 0; s < bs; ++s) {
+                        for (uint32_t c = 0; c < outCh; ++c) {
+                            outputBuf[s * outCh + c] = (c < inCh)
+                                ? dryCopy[s * inCh + c] : 0.0f;
+                        }
+                    }
+                } else {
+                    // Normal processing
+                    if (!processAudioBlockSafe(host, inputBuf.data(), outputBuf.data(),
+                                               inCh, outCh, bs, "device process")) {
+                        processingOk = false;
+                        std::fill(outputBuf.begin(), outputBuf.end(), 0.0f);
+                    }
+
+                    // Delta: output = wet - dry_delayed
+                    if (delta && processingOk) {
+                        deltaDelay.process(dryCopy.data(), dryDelayed.data(), bs);
+                        for (uint32_t s = 0; s < bs; ++s) {
+                            for (uint32_t c = 0; c < outCh; ++c) {
+                                float dry = (c < inCh)
+                                    ? dryDelayed[s * inCh + c] : 0.0f;
+                                outputBuf[s * outCh + c] -= dry;
+                            }
+                        }
+                    }
+                }
+
+                // Write to output ring (for Python collection)
+                audioRing->writeOutputBlock(outputBuf.data());
+
+                // Write to playback ring (for SDL callback)
+                uint32_t wr = deviceCtx.playbackWrite.load(std::memory_order_relaxed);
+                uint32_t rd = deviceCtx.playbackRead.load(std::memory_order_acquire);
+                if (wr - rd < AudioDeviceContext::kPlaybackRingBlocks) {
+                    uint32_t slot = wr % AudioDeviceContext::kPlaybackRingBlocks;
+                    std::memcpy(
+                        deviceCtx.playbackRing.data() + slot * blockFloats,
+                        outputBuf.data(),
+                        blockFloats * sizeof(float));
+                    deviceCtx.playbackWrite.store(wr + 1, std::memory_order_release);
+                }
+            }
+        }
+    }
+
+#ifdef _WIN32
+    if (hTask) {
+        AvRevertMmThreadCharacteristics(hTask);
+    }
+#endif
+    spdlog::info("Audio worker thread exiting");
 }
 
 int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> host) {
@@ -331,6 +505,8 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
         std::unique_ptr<rps::audio::SharedAudioRing> audioRing;
         bool guiActivated = false;  // Track GUI-only activation to prevent double-activate
         std::atomic<bool> audioShutdown{false};
+        std::atomic<bool> bypassActive{false};
+        std::atomic<bool> deltaActive{false};
         std::thread audioThread;
         rps::gui::AudioBusLayout audioLayout{};
         std::unique_ptr<rps::audio::IAudioDevice> audioDevice;
@@ -383,229 +559,63 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                              audioDevice->actualSampleRate(),
                                              audioDevice->actualBlockSize());
 
-                                // Start a worker thread that reads from input ring,
-                                // processes audio via the plugin, and writes to both
-                                // the playback ring (for SDL) and the output ring (for Python).
-                                // Use 8MB stack — plugins like FabFilter need more than the
-                                // default 1MB for heavy DSP (oversampling, lookahead, etc.).
-                                struct WorkerArgs {
-                                    std::unique_ptr<rps::audio::SharedAudioRing>* audioRing;
-                                    std::unique_ptr<rps::gui::IPluginGuiHost>* host;
-                                    std::atomic<bool>* audioShutdown;
-                                    AudioDeviceContext* deviceCtx;
-                                    uint32_t inFloats, outFloats, bs, inCh, outCh;
-                                    uint32_t latencySamples;
-                                };
-                                auto* workerArgs = new WorkerArgs{
-                                    &audioRing, &host, &audioShutdown, &deviceCtx,
+                                // Start a worker thread with an 8MB stack — plugins like FabFilter
+                                // need more than the default 1MB for heavy DSP (oversampling, lookahead).
+                                auto workerArgs = std::make_unique<DeviceAudioWorkerArgs>(DeviceAudioWorkerArgs{
+                                    audioRing.get(), host.get(), &audioShutdown,
+                                    &bypassActive, &deltaActive, &deviceCtx,
                                     inFloats, outFloats, hdr.blockSize,
                                     audioLayout.numInputChannels, audioLayout.numOutputChannels,
                                     host->getLatencySamples()
-                                };
-
-                                // Common worker function body for both platforms.
-                                // Processes audio blocks from shared memory ring, applies
-                                // bypass/delta, writes to output ring and playback ring.
-                                auto workerFunc = [](WorkerArgs* args) {
-                                    auto& audioRing = *args->audioRing;
-                                    auto& host = *args->host;
-                                    auto& audioShutdown = *args->audioShutdown;
-                                    auto& deviceCtx = *args->deviceCtx;
-                                    const uint32_t inFloats = args->inFloats;
-                                    const uint32_t outFloats = args->outFloats;
-                                    const uint32_t bs = args->bs;
-                                    const uint32_t inCh = args->inCh;
-                                    const uint32_t outCh = args->outCh;
-                                    const uint32_t latencySamples = args->latencySamples;
-
-                                    spdlog::info("Audio worker thread started (device mode, 8MB stack)");
+                                });
 
 #ifdef _WIN32
-                                    DWORD taskIndex = 0;
-                                    auto hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
-                                    if (hTask) {
-                                        spdlog::info("Audio worker thread elevated to Pro Audio priority");
-                                    }
-#endif
-
-                                    // Delay buffer for delta mode latency compensation
-                                    DelaySamples deltaDelay;
-                                    deltaDelay.resize(latencySamples, inCh);
-                                    spdlog::info("Delta delay buffer: {} samples", latencySamples);
-
-                                    const uint32_t blockFloats = bs * outCh;
-                                    std::vector<float> inputBuf(inFloats);
-                                    std::vector<float> outputBuf(outFloats);
-                                    std::vector<float> dryCopy(inFloats);   // for bypass/delta
-                                    std::vector<float> dryDelayed(inFloats); // delay-compensated dry
-                                    bool processingOk = true;
-
-                                    while (!audioShutdown.load(std::memory_order_relaxed)) {
-                                        if (!processingOk) {
-                                            // After a crash, just drain input and output silence
-                                            if (audioRing->waitForInput(std::chrono::milliseconds(10))) {
-                                                if (audioRing->readInputBlock(inputBuf.data())) {
-                                                    std::fill(outputBuf.begin(), outputBuf.end(), 0.0f);
-                                                    audioRing->writeOutputBlock(outputBuf.data());
-                                                }
-                                            }
-                                            continue;
-                                        }
-                                        if (audioRing->waitForInput(std::chrono::milliseconds(10))) {
-                                            if (audioRing->readInputBlock(inputBuf.data())) {
-                                                bool bypass = g_bypassActive.load(std::memory_order_relaxed);
-                                                bool delta = g_deltaActive.load(std::memory_order_relaxed);
-
-                                                // Save dry copy for bypass/delta
-                                                if (bypass || delta) {
-                                                    std::memcpy(dryCopy.data(), inputBuf.data(), inFloats * sizeof(float));
-                                                }
-
-                                                if (bypass) {
-                                                    // Send silence to plugin (keep it alive)
-                                                    std::vector<float> silenceBuf(inFloats, 0.0f);
-#ifdef _WIN32
-                                                    struct ProcessCtx { IPluginGuiHost* h; float* in; float* out; uint32_t ic, oc, bs; };
-                                                    ProcessCtx pctx{host.get(), silenceBuf.data(), outputBuf.data(), inCh, outCh, bs};
-                                                    if (!sehProtectedCall([](void* p) {
-                                                        auto* c = static_cast<ProcessCtx*>(p);
-                                                        c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->bs);
-                                                    }, &pctx)) {
-                                                        spdlog::error("SEH exception 0x{:08X} during bypass process",
-                                                                      s_capturedEx.code);
-                                                        processingOk = false;
-                                                    }
-#else
-                                                    host->processAudioBlock(
-                                                        silenceBuf.data(), outputBuf.data(),
-                                                        inCh, outCh, bs);
-#endif
-                                                    // Output = dry input (bypass)
-                                                    // Copy input channels to output (handles in != out channel count)
-                                                    for (uint32_t s = 0; s < bs; ++s) {
-                                                        for (uint32_t c = 0; c < outCh; ++c) {
-                                                            outputBuf[s * outCh + c] = (c < inCh)
-                                                                ? dryCopy[s * inCh + c] : 0.0f;
-                                                        }
-                                                    }
-                                                } else {
-                                                    // Normal processing
-#ifdef _WIN32
-                                                    struct ProcessCtx2 { IPluginGuiHost* h; float* in; float* out; uint32_t ic, oc, bs; };
-                                                    ProcessCtx2 pctx2{host.get(), inputBuf.data(), outputBuf.data(), inCh, outCh, bs};
-                                                    if (!sehProtectedCall([](void* p) {
-                                                        auto* c = static_cast<ProcessCtx2*>(p);
-                                                        c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->bs);
-                                                    }, &pctx2)) {
-                                                        if (s_capturedEx.code == 0xC0000005 && s_capturedEx.numParams >= 2) {
-                                                            spdlog::error(
-                                                                "ACCESS_VIOLATION: {} at address 0x{:016X}, instruction at 0x{:016X}",
-                                                                s_capturedEx.accessType == 0 ? "READ" : "WRITE",
-                                                                s_capturedEx.faultAddress,
-                                                                s_capturedEx.instruction);
-                                                        } else {
-                                                            spdlog::error(
-                                                                "SEH exception 0x{:08X} at instruction 0x{:016X}",
-                                                                s_capturedEx.code,
-                                                                s_capturedEx.instruction);
-                                                        }
-                                                        spdlog::default_logger()->flush();
-                                                        processingOk = false;
-                                                        std::fill(outputBuf.begin(), outputBuf.end(), 0.0f);
-                                                    }
-#else
-                                                    host->processAudioBlock(
-                                                        inputBuf.data(), outputBuf.data(),
-                                                        inCh, outCh, bs);
-#endif
-
-                                                    // Delta: output = wet - dry_delayed
-                                                    if (delta && processingOk) {
-                                                        deltaDelay.process(dryCopy.data(), dryDelayed.data(), bs);
-                                                        for (uint32_t s = 0; s < bs; ++s) {
-                                                            for (uint32_t c = 0; c < outCh; ++c) {
-                                                                float dry = (c < inCh)
-                                                                    ? dryDelayed[s * inCh + c] : 0.0f;
-                                                                outputBuf[s * outCh + c] -= dry;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                // Write to output ring (for Python collection)
-                                                audioRing->writeOutputBlock(outputBuf.data());
-
-                                                // Write to playback ring (for SDL callback)
-                                                uint32_t wr = deviceCtx.playbackWrite.load(std::memory_order_relaxed);
-                                                uint32_t rd = deviceCtx.playbackRead.load(std::memory_order_acquire);
-                                                if (wr - rd < AudioDeviceContext::kPlaybackRingBlocks) {
-                                                    uint32_t slot = wr % AudioDeviceContext::kPlaybackRingBlocks;
-                                                    std::memcpy(
-                                                        deviceCtx.playbackRing.data() + slot * blockFloats,
-                                                        outputBuf.data(),
-                                                        blockFloats * sizeof(float));
-                                                    deviceCtx.playbackWrite.store(wr + 1, std::memory_order_release);
-                                                }
-                                                // else: playback ring full, skip (SDL will under-run gracefully)
-                                            }
-                                        }
-                                    }
-
-                                    spdlog::info("Audio worker thread exiting");
-                                };
-
-#ifdef _WIN32
-                                // Launch with 8MB stack via CreateThread (Windows)
                                 auto winWorkerBody = [](LPVOID param) -> DWORD {
-                                    auto* funcAndArgs = static_cast<std::pair<decltype(workerFunc)*, WorkerArgs*>*>(param);
-                                    (*funcAndArgs->first)(funcAndArgs->second);
-                                    delete funcAndArgs;
+                                    std::unique_ptr<DeviceAudioWorkerArgs> ownedArgs(
+                                        static_cast<DeviceAudioWorkerArgs*>(param));
+                                    runDeviceAudioWorker(*ownedArgs);
                                     return 0;
                                 };
-                                auto* funcAndArgs = new std::pair<decltype(workerFunc)*, WorkerArgs*>(&workerFunc, workerArgs);
 
                                 constexpr SIZE_T kWorkerStackSize = 8 * 1024 * 1024; // 8MB
                                 HANDLE hWorker = CreateThread(
                                     nullptr, kWorkerStackSize,
                                     static_cast<LPTHREAD_START_ROUTINE>(+winWorkerBody),
-                                    funcAndArgs, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+                                    workerArgs.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
                                 if (hWorker) {
+                                    workerArgs.release(); // Thread now owns workerArgs
                                     spdlog::info("Audio worker thread created with 8MB stack");
-                                    // Wrap the native handle so we can join later
                                     audioThread = std::thread([hWorker]() {
                                         WaitForSingleObject(hWorker, INFINITE);
                                         CloseHandle(hWorker);
                                     });
                                 } else {
                                     spdlog::error("Failed to create audio worker thread");
-                                    delete funcAndArgs;
                                 }
 #else
-                                // Launch with 8MB stack via pthread (Linux/macOS)
                                 pthread_attr_t attr;
                                 pthread_attr_init(&attr);
                                 constexpr size_t kWorkerStackSize = 8 * 1024 * 1024; // 8MB
                                 pthread_attr_setstacksize(&attr, kWorkerStackSize);
 
                                 pthread_t workerThread;
-                                auto* capturedFunc = new std::pair<decltype(workerFunc)*, WorkerArgs*>(&workerFunc, workerArgs);
                                 int pret = pthread_create(&workerThread, &attr,
                                     [](void* param) -> void* {
-                                        auto* fa = static_cast<std::pair<decltype(workerFunc)*, WorkerArgs*>*>(param);
-                                        (*fa->first)(fa->second);
-                                        delete fa;
+                                        std::unique_ptr<DeviceAudioWorkerArgs> ownedArgs(
+                                            static_cast<DeviceAudioWorkerArgs*>(param));
+                                        runDeviceAudioWorker(*ownedArgs);
                                         return nullptr;
-                                    }, capturedFunc);
+                                    }, workerArgs.get());
                                 pthread_attr_destroy(&attr);
 
                                 if (pret == 0) {
+                                    workerArgs.release(); // Thread now owns workerArgs
                                     spdlog::info("Audio worker thread created with 8MB stack");
                                     audioThread = std::thread([workerThread]() {
                                         pthread_join(workerThread, nullptr);
                                     });
                                 } else {
                                     spdlog::error("Failed to create audio worker thread: {}", strerror(pret));
-                                    delete capturedFunc;
                                 }
 #endif
                             } else {
@@ -624,6 +634,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                         // Capture latency before thread starts
                         uint32_t latSamples = host->getLatencySamples();
                         audioThread = std::thread([&audioRing, &host, &audioShutdown,
+                                                   &bypassActive, &deltaActive,
                                                    inFloats, outFloats,
                                                    bs = hdr.blockSize,
                                                    inCh = audioLayout.numInputChannels,
@@ -634,7 +645,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
 #ifdef _WIN32
                             // AVRT for Pro Audio thread priority
                             DWORD taskIndex = 0;
-                            auto hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+                            HANDLE hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
                             if (hTask) {
                                 spdlog::info("Audio thread elevated to Pro Audio priority");
                             }
@@ -648,23 +659,40 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                             std::vector<float> outputBuf(outFloats);
                             std::vector<float> dryCopy(inFloats);
                             std::vector<float> dryDelayed(inFloats);
+                            std::vector<float> silenceBuf(inFloats, 0.0f);
+                            bool processingOk = true;
 
                             while (!audioShutdown.load(std::memory_order_relaxed)) {
+                                if (!processingOk) {
+                                    // After a crash, drain input and output silence
+                                    if (audioRing->waitForInput(std::chrono::milliseconds(10))) {
+                                        if (audioRing->readInputBlock(inputBuf.data())) {
+                                            std::fill(outputBuf.begin(), outputBuf.end(), 0.0f);
+                                            while (!audioShutdown.load(std::memory_order_relaxed)) {
+                                                if (audioRing->writeOutputBlock(outputBuf.data())) {
+                                                    break;
+                                                }
+                                                std::this_thread::yield();
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if (audioRing->waitForInput(std::chrono::milliseconds(10))) {
                                     if (audioRing->readInputBlock(inputBuf.data())) {
-                                        bool bypass = g_bypassActive.load(std::memory_order_relaxed);
-                                        bool delta = g_deltaActive.load(std::memory_order_relaxed);
+                                        bool bypass = bypassActive.load(std::memory_order_relaxed);
+                                        bool delta = deltaActive.load(std::memory_order_relaxed);
 
                                         if (bypass || delta) {
                                             std::memcpy(dryCopy.data(), inputBuf.data(), inFloats * sizeof(float));
                                         }
 
                                         if (bypass) {
-                                            // Send silence to plugin, output dry
-                                            std::vector<float> silenceBuf(inFloats, 0.0f);
-                                            host->processAudioBlock(
-                                                silenceBuf.data(), outputBuf.data(),
-                                                inCh, outCh, bs);
+                                            // Send pre-allocated silence to plugin, output dry
+                                            if (!processAudioBlockSafe(host.get(), silenceBuf.data(), outputBuf.data(),
+                                                                       inCh, outCh, bs, "offline bypass process")) {
+                                                processingOk = false;
+                                            }
                                             for (uint32_t s = 0; s < bs; ++s) {
                                                 for (uint32_t c = 0; c < outCh; ++c) {
                                                     outputBuf[s * outCh + c] = (c < inCh)
@@ -672,11 +700,13 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                                 }
                                             }
                                         } else {
-                                            host->processAudioBlock(
-                                                inputBuf.data(), outputBuf.data(),
-                                                inCh, outCh, bs);
+                                            if (!processAudioBlockSafe(host.get(), inputBuf.data(), outputBuf.data(),
+                                                                       inCh, outCh, bs, "offline process")) {
+                                                processingOk = false;
+                                                std::fill(outputBuf.begin(), outputBuf.end(), 0.0f);
+                                            }
 
-                                            if (delta) {
+                                            if (delta && processingOk) {
                                                 deltaDelay.process(dryCopy.data(), dryDelayed.data(), bs);
                                                 for (uint32_t s = 0; s < bs; ++s) {
                                                     for (uint32_t c = 0; c < outCh; ++c) {
@@ -699,6 +729,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                 }
                             }
 
+#ifdef _WIN32
+                            if (hTask) {
+                                AvRevertMmThreadCharacteristics(hTask);
+                            }
+#endif
                             spdlog::info("Audio thread exiting");
                         });
                     }
@@ -814,10 +849,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                             if (guiCmd.has_set_state()) {
                                 const auto& stateData = guiCmd.set_state().state_data();
                                 auto resp = host->loadState(std::string(stateData));
+                                const bool ok = resp.success();
                                 rps::host::HostEvent respEvt;
                                 *respEvt.mutable_set_state_result() = std::move(resp);
                                 connection->sendProto(respEvt);
-                                if (resp.success()) {
+                                if (ok) {
                                     auto params = host->getParameters();
                                     rps::host::HostEvent paramEvt;
                                     *paramEvt.mutable_parameter_list() = std::move(params);
@@ -827,10 +863,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                             if (guiCmd.has_load_preset()) {
                                 const auto& presetId = guiCmd.load_preset().preset_id();
                                 auto resp = host->loadPreset(presetId);
+                                const bool ok = resp.success();
                                 rps::host::HostEvent respEvt;
                                 *respEvt.mutable_load_preset_result() = std::move(resp);
                                 connection->sendProto(respEvt);
-                                if (resp.success()) {
+                                if (ok) {
                                     auto params = host->getParameters();
                                     rps::host::HostEvent paramEvt;
                                     *paramEvt.mutable_parameter_list() = std::move(params);
@@ -842,12 +879,12 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
 
                     // Wire toolbar callbacks
                     host->setToolbarCallbacks(rps::gui::ToolbarCallbacks{
-                        .onBypassChanged = [](bool active) {
-                            g_bypassActive.store(active, std::memory_order_relaxed);
+                        .onBypassChanged = [&bypassActive](bool active) {
+                            bypassActive.store(active, std::memory_order_relaxed);
                             spdlog::info("Toolbar: bypass {}", active ? "ON" : "OFF");
                         },
-                        .onDeltaChanged = [](bool active) {
-                            g_deltaActive.store(active, std::memory_order_relaxed);
+                        .onDeltaChanged = [&deltaActive](bool active) {
+                            deltaActive.store(active, std::memory_order_relaxed);
                             spdlog::info("Toolbar: delta {}", active ? "ON" : "OFF");
                         }
                     });
@@ -918,10 +955,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                 spdlog::info("Received SetStateCommand via IPC (headless)");
                 const auto& stateData = cmd.set_state().state_data();
                 auto resp = host->loadState(std::string(stateData));
+                const bool ok = resp.success();
                 rps::host::HostEvent respEvt;
                 *respEvt.mutable_set_state_result() = std::move(resp);
                 connection->sendProto(respEvt);
-                if (resp.success()) {
+                if (ok) {
                     auto updatedParams = host->getParameters();
                     rps::host::HostEvent paramEvt;
                     *paramEvt.mutable_parameter_list() = std::move(updatedParams);
@@ -934,10 +972,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                 spdlog::info("Received LoadPresetCommand via IPC (headless)");
                 const auto& presetId = cmd.load_preset().preset_id();
                 auto resp = host->loadPreset(presetId);
+                const bool ok = resp.success();
                 rps::host::HostEvent respEvt;
                 *respEvt.mutable_load_preset_result() = std::move(resp);
                 connection->sendProto(respEvt);
-                if (resp.success()) {
+                if (ok) {
                     auto updatedParams = host->getParameters();
                     rps::host::HostEvent paramEvt;
                     *paramEvt.mutable_parameter_list() = std::move(updatedParams);
