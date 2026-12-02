@@ -352,9 +352,9 @@ All executables and clients resolve the database path in the following order:
 1. **Explicit `--db <path>` CLI argument** (highest priority; also `-db` in `vstscannermaster`)
 2. **`RPS_DB_PATH` environment variable** (if non-empty)
 3. **Platform-specific default user data directory** (parent directories are created automatically):
-   - **Windows**: `%LOCALAPPDATA%\rps\rps-plugins.db`
-   - **macOS**: `~/Library/Application Support/rps/rps-plugins.db`
-   - **Linux**: `$XDG_DATA_HOME/rps/rps-plugins.db` (fallback: `~/.local/share/rps/rps-plugins.db`)
+   - **Windows**: `%LOCALAPPDATA%\tphzz\rps\rps-plugins.db`
+   - **macOS**: `~/Library/Application Support/tphzz/rps/rps-plugins.db`
+   - **Linux**: `$XDG_DATA_HOME/tphzz/rps/rps-plugins.db` (fallback: `~/.local/share/tphzz/rps/rps-plugins.db`)
 
 | Table | Purpose |
 |---|---|

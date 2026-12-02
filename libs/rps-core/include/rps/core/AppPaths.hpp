@@ -12,9 +12,9 @@ inline constexpr std::string_view kDbPathEnvVar = "RPS_DB_PATH";
 inline constexpr std::string_view kDefaultDbFilename = "rps-plugins.db";
 
 /// Return the platform-specific user data directory for RPS:
-/// - Windows: %LOCALAPPDATA%\rps (fallbacks: %USERPROFILE%\AppData\Local\rps, %APPDATA%\rps, current dir)
-/// - macOS:   $HOME/Library/Application Support/rps (fallback: current dir)
-/// - Linux:   $XDG_DATA_HOME/rps if set and absolute, else $HOME/.local/share/rps (fallback: current dir)
+/// - Windows: %LOCALAPPDATA%\tphzz\rps (fallbacks: %USERPROFILE%\AppData\Local\tphzz\rps, %APPDATA%\tphzz\rps, current dir)
+/// - macOS:   $HOME/Library/Application Support/tphzz/rps (fallback: current dir)
+/// - Linux:   $XDG_DATA_HOME/tphzz/rps if set and absolute, else $HOME/.local/share/tphzz/rps (fallback: current dir)
 boost::filesystem::path defaultDataDir();
 
 /// Return the platform-specific default SQLite database path

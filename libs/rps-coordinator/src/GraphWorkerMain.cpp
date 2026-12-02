@@ -183,6 +183,7 @@ struct OutputEndpoint {
     uint32_t ringChannels = 2;
     std::vector<float> interleaved;
     AudioBuffer* buffer = nullptr;
+    uint32_t publishedLatency = 0;
 };
 
 /// Immutable prepared execution plan swapped atomically at audio block boundaries.
@@ -525,13 +526,10 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
     for (auto& ep : plan->outputEndpoints) {
         ep.ring = openRing(ep.shmName);
         ep.ringChannels = ep.ring->header().numChannels;
-        if (ep.ring) {
-            // Publish exact cumulative latency for both OutputNodes and SendNode bridges
-            // so downstream slices and Coordinator::getOutputLatency see live PDC values.
-            auto latIt = latencies.find(ep.nodeId);
-            const uint32_t epLatency = (latIt != latencies.end()) ? latIt->second : maxOutputLatency;
-            ep.ring->publishLatency(epLatency);
-        }
+        // Record exact cumulative latency for both OutputNodes and SendNode bridges;
+        // published to SHM only once this plan is active on the RT audio thread.
+        auto latIt = latencies.find(ep.nodeId);
+        ep.publishedLatency = (latIt != latencies.end()) ? latIt->second : maxOutputLatency;
     }
 
     // Pre-allocate all I/O AudioBuffers & interleaved scratch buffers ONCE
@@ -818,6 +816,13 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         return 1;
     }
 
+    // Initial plan is about to become active on the RT thread — publish its endpoint latencies now.
+    for (const auto& ep : activePlan->outputEndpoints) {
+        if (ep.ring) {
+            ep.ring->publishLatency(ep.publishedLatency);
+        }
+    }
+
     // Atomic live plan-swap coordination (zero-lock fast path on RT thread)
     std::atomic<bool> hasPendingPlan{false};
     std::mutex planSwapMutex;
@@ -971,8 +976,18 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         toDrop.clear();
     };
 
-    // Helper: stage a newly built LiveAudioPlan and wait briefly for the RT thread to swap it in.
+    // Helper: stage a newly built LiveAudioPlan, wait for the RT thread to swap it in,
+    // and only THEN publish its updated endpoint latencies to downstream/external rings.
     auto commitPlanSwap = [&](std::shared_ptr<LiveAudioPlan> nextPlan) {
+        std::vector<std::pair<rps::audio::SharedAudioRing*, uint32_t>> toPublish;
+        if (nextPlan) {
+            toPublish.reserve(nextPlan->outputEndpoints.size());
+            for (const auto& ep : nextPlan->outputEndpoints) {
+                if (ep.ring) {
+                    toPublish.emplace_back(ep.ring, ep.publishedLatency);
+                }
+            }
+        }
         const uint64_t beforeGen = swapGeneration.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lock(planSwapMutex);
@@ -986,6 +1001,9 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                    !g_shutdown.load(std::memory_order_relaxed)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
+        }
+        for (const auto& [ring, lat] : toPublish) {
+            ring->publishLatency(lat);
         }
         reclaimRetiredPlans();
     };

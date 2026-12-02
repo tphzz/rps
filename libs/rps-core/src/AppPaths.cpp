@@ -48,26 +48,26 @@ bfs::path getEnvPath(const char* name) {
 bfs::path defaultDataDir() {
 #ifdef _WIN32
     if (auto localAppData = getEnvPath(L"LOCALAPPDATA"); !localAppData.empty()) {
-        return localAppData / "rps";
+        return localAppData / "tphzz" / "rps";
     }
     if (auto userProfile = getEnvPath(L"USERPROFILE"); !userProfile.empty()) {
-        return userProfile / "AppData" / "Local" / "rps";
+        return userProfile / "AppData" / "Local" / "tphzz" / "rps";
     }
     if (auto appData = getEnvPath(L"APPDATA"); !appData.empty()) {
-        return appData / "rps";
+        return appData / "tphzz" / "rps";
     }
     return {};
 #elif defined(__APPLE__)
     if (auto home = getEnvPath("HOME"); !home.empty()) {
-        return home / "Library" / "Application Support" / "rps";
+        return home / "Library" / "Application Support" / "tphzz" / "rps";
     }
     return {};
 #else
     if (auto xdgData = getEnvPath("XDG_DATA_HOME"); !xdgData.empty() && xdgData.is_absolute()) {
-        return xdgData / "rps";
+        return xdgData / "tphzz" / "rps";
     }
     if (auto home = getEnvPath("HOME"); !home.empty()) {
-        return home / ".local" / "share" / "rps";
+        return home / ".local" / "share" / "tphzz" / "rps";
     }
     return {};
 #endif

@@ -234,6 +234,7 @@ void testAppPathsDefaultAndPrecedence() {
     CHECK(defaultDb.filename() == "rps-plugins.db");
     if (!dataDir.empty()) {
         CHECK(dataDir.filename() == "rps");
+        CHECK(dataDir.parent_path().filename() == "tphzz");
         CHECK(defaultDb == dataDir / "rps-plugins.db");
     }
 
