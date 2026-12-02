@@ -138,7 +138,8 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 - `libs/rps-coordinator/`: **Graph-based audio engine**:
   - `Graph.hpp/.cpp`: Graph model with typed nodes, edges, ports, channel layouts. Topological sort and wavefront computation.
   - `GraphExecutor.hpp/.cpp`: Parallel wavefront executor with generation-counter thread pool. Zero-allocation hot path via pre-computed O(1) buffer lookups.
-  - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Pre-allocates all buffers, pins to P-cores, runs the audio loop.
+  - `Coordinator.hpp/.cpp` & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager. In `rps-server`, single-slice (`Performance`) activation spawns an isolated `rps-pluginhost` worker with a dedicated `SharedAudioRing` so plugins never execute in-process; graph-mode `StreamAudio` proxies blocks through that ring with worker-health monitoring.
+  - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Loads plugins with SEH protection, propagates plugin-reported latencies to `LatencyCalculator` and `SharedAudioRing`, pre-allocates all buffers, pins to P-cores, and runs the audio loop.
   - `LatencyCalculator.hpp/.cpp`: Per-output latency tracking through the graph.
 
 #### Applications

@@ -484,13 +484,14 @@ No `std::string` formatting, no `std::format`, no `std::vector` resize, no `new`
 2. Validate the graph.
 3. Load all `PluginNode` plugins (with SEH crash protection per plugin on Windows).
 4. Pre-allocate all scratch buffers (Phase 4 hardening).
-5. Prepare the `GraphExecutor` (computes wavefronts, creates thread pool if needed).
-6. Open `SharedAudioRing` from `--audio-shm`.
-7. Enter the audio loop:
+5. Populate graph node latencies from loaded plugins and compute cumulative latencies via `LatencyCalculator` (publishing max output latency to `SharedAudioRing`).
+6. Prepare the `GraphExecutor` (computes wavefronts, creates thread pool if needed).
+7. Open `SharedAudioRing` from `--audio-shm` (created by `Coordinator` during single-slice graph activation, so `rps-server` never executes plugins in-process).
+8. Enter the audio loop:
    - Read interleaved input from shared memory.
    - Deinterleave into pre-allocated input buffer.
    - Call `executor.processBlock()`.
-   - Interleave output.
+   - Interleave output into the ring-sized output buffer.
    - Write to shared memory.
 
 ### 8.5 Latency Calculation

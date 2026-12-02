@@ -62,9 +62,6 @@ ProcessSlice::ProcessSlice(ProcessSlice&& other) noexcept
     , m_graphFilePath(std::move(other.m_graphFilePath))
     , m_shmNames(std::move(other.m_shmNames)) {
     other.m_state = State::NotStarted;
-    if (!other.m_impl) {
-        other.m_impl = std::make_unique<Impl>();
-    }
 }
 
 ProcessSlice& ProcessSlice::operator=(ProcessSlice&& other) noexcept {
@@ -80,9 +77,6 @@ ProcessSlice& ProcessSlice::operator=(ProcessSlice&& other) noexcept {
         m_graphFilePath = std::move(other.m_graphFilePath);
         m_shmNames = std::move(other.m_shmNames);
         other.m_state = State::NotStarted;
-        if (!other.m_impl) {
-            other.m_impl = std::make_unique<Impl>();
-        }
     }
     return *this;
 }
@@ -112,6 +106,9 @@ bool ProcessSlice::launch(const std::string& hostBinaryPath,
     if (m_state == State::Running) {
         spdlog::warn("ProcessSlice '{}': already running", m_sliceId);
         return false;
+    }
+    if (!m_impl) {
+        m_impl = std::make_unique<Impl>();
     }
 
     // Verify host binary exists

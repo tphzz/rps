@@ -125,8 +125,18 @@ public:
     Graph* getGraph(const std::string& graphId);
     const Graph* getGraph(const std::string& graphId) const;
 
-    /// Get the executor for a graph (valid only when active, Performance strategy).
+    /// Get the executor for a graph (valid only when active in in-process mode).
     GraphExecutor* getExecutor(const std::string& graphId);
+
+    /// Get the main external shared memory audio ring for an active out-of-process graph.
+    /// Returns nullptr if the graph is not found, inactive, or running in-process.
+    rps::audio::SharedAudioRing* getAudioRing(const std::string& graphId);
+
+    /// Get the shared memory segment name for an active out-of-process graph (empty if none).
+    std::string getAudioShmName(const std::string& graphId) const;
+
+    /// Check whether a graph is active and all of its worker slices (if any) are still running.
+    bool isGraphRunning(const std::string& graphId) const;
 
 private:
     struct ManagedGraph {
@@ -134,12 +144,15 @@ private:
         std::string                 name;              ///< User-assigned name
         GraphState                  state = GraphState::Inactive;
         SlicingStrategy             strategy = SlicingStrategy::Performance;
-        std::unique_ptr<GraphExecutor> executor;  // In-process executor (Performance mode)
+        std::unique_ptr<GraphExecutor> executor;  // In-process executor (pure-DSP / callback tests)
         SliceResult                 sliceResult;
-        std::vector<ProcessSlice>   slices;       // Child processes (multi-slice mode)
-        std::vector<std::unique_ptr<rps::audio::SharedAudioRing>> bridges;  // SHM bridges
+        std::string                 audioShmName; // External SHM audio ring name (out-of-process)
+        std::unique_ptr<rps::audio::SharedAudioRing> audioRing;  // External I/O ring
+        std::vector<ProcessSlice>   slices;       // Child rps-pluginhost processes
+        std::vector<std::unique_ptr<rps::audio::SharedAudioRing>> bridges;  // Inter-slice bridges
     };
 
+    void teardownManagedGraph(ManagedGraph& mg);
     ManagedGraph& findGraph(const std::string& graphId);
     const ManagedGraph& findGraph(const std::string& graphId) const;
 

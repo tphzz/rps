@@ -2,8 +2,22 @@
 #include <rps/coordinator/GraphSerializer.hpp>
 #include <rps/coordinator/LatencyCalculator.hpp>
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4100)
+#pragma warning(disable: 4244)
+#pragma warning(disable: 4245)
+#endif
+#include <boost/uuid/uuid.hpp>
+#include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/uuid_io.hpp>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <format>
 #include <stdexcept>
 
@@ -29,6 +43,30 @@ const Coordinator::ManagedGraph& Coordinator::findGraph(const std::string& graph
     return it->second;
 }
 
+void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
+    mg.executor.reset();
+    for (auto& slice : mg.slices) {
+        slice.terminate();
+    }
+    mg.slices.clear();
+
+    mg.audioRing.reset();
+    if (!mg.audioShmName.empty()) {
+        rps::audio::SharedAudioRing::remove(mg.audioShmName);
+        mg.audioShmName.clear();
+    }
+
+    auto bridges = std::move(mg.sliceResult.bridges);
+    mg.bridges.clear();
+    for (const auto& bridge : bridges) {
+        if (!bridge.shmName.empty()) {
+            rps::audio::SharedAudioRing::remove(bridge.shmName);
+        }
+    }
+    mg.sliceResult = {};
+    mg.state = GraphState::Inactive;
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -38,13 +76,7 @@ Coordinator::~Coordinator() {
     std::lock_guard lock(m_mutex);
     for (auto& [id, mg] : m_graphs) {
         if (mg.state == GraphState::Active) {
-            mg.executor.reset();
-            for (auto& slice : mg.slices) {
-                slice.terminate();
-            }
-            mg.slices.clear();
-            mg.bridges.clear();
-            mg.state = GraphState::Inactive;
+            teardownManagedGraph(mg);
         }
     }
 }
@@ -70,12 +102,7 @@ void Coordinator::destroyGraph(const std::string& graphId) {
 
     // Deactivate first if active
     if (it->second.state == GraphState::Active) {
-        it->second.executor.reset();
-        for (auto& slice : it->second.slices) {
-            slice.terminate();
-        }
-        it->second.slices.clear();
-        it->second.bridges.clear();
+        teardownManagedGraph(it->second);
     }
 
     m_graphs.erase(it);
@@ -180,10 +207,64 @@ void Coordinator::activateGraph(const std::string& graphId,
     mg.sliceResult = sliceGraph(mg.graph, strategy);
 
     if (mg.sliceResult.isSingleSlice()) {
-        // In-process mode: use GraphExecutor directly
-        spdlog::info("Coordinator: activating graph '{}' in single-slice mode", graphId);
-        mg.executor = std::make_unique<GraphExecutor>();
-        mg.executor->prepare(mg.graph, std::move(pluginCallback));
+        bool hasPlugins = false;
+        uint32_t inChannels = 0;
+        uint32_t outChannels = 0;
+        for (const auto& [_, node] : mg.graph.nodes()) {
+            if (node.type == NodeType::Plugin) {
+                hasPlugins = true;
+            } else if (node.type == NodeType::Input && inChannels == 0 && !node.outputPorts.empty()) {
+                inChannels = node.outputPorts[0].layout.effectiveChannelCount();
+            } else if (node.type == NodeType::Output && outChannels == 0 && !node.inputPorts.empty()) {
+                outChannels = node.inputPorts[0].layout.effectiveChannelCount();
+            }
+        }
+
+        if (!m_hostBinaryPath.empty() && !pluginCallback) {
+            // Crash-isolated out-of-process single-slice mode: spawn rps-pluginhost
+            const auto& config = mg.graph.config();
+            uint32_t ringChannels = std::max(inChannels, outChannels);
+            if (ringChannels == 0) ringChannels = 2;
+
+            auto uuidStr = boost::uuids::to_string(boost::uuids::random_generator()());
+            auto shmName = std::format("rps_graph_{}_{}", graphId, uuidStr);
+
+            spdlog::info("Coordinator: activating graph '{}' out-of-process (single slice, shm='{}', {}ch)",
+                         graphId, shmName, ringChannels);
+
+            try {
+                mg.audioRing = rps::audio::SharedAudioRing::create(
+                    shmName, config.sampleRate, config.blockSize, ringChannels);
+                mg.audioShmName = shmName;
+            } catch (const std::exception& e) {
+                throw std::runtime_error(std::format(
+                    "Failed to create shared memory audio ring '{}' for graph '{}': {}",
+                    shmName, graphId, e.what()));
+            }
+
+            auto graphJson = GraphSerializer::toJson(mg.graph);
+            ProcessSlice ps;
+            ps.setSliceId(std::format("{}_0", graphId));
+            if (!ps.launch(m_hostBinaryPath, graphJson, {shmName})) {
+                mg.audioRing.reset();
+                rps::audio::SharedAudioRing::remove(shmName);
+                mg.audioShmName.clear();
+                mg.sliceResult = {};
+                throw std::runtime_error(std::format(
+                    "Failed to launch rps-pluginhost for graph '{}'", graphId));
+            }
+            mg.slices.push_back(std::move(ps));
+        } else if (hasPlugins && !pluginCallback) {
+            mg.sliceResult = {};
+            throw std::runtime_error(
+                "Cannot activate graph containing plugins: host binary path not set. "
+                "Call setHostBinaryPath() first.");
+        } else {
+            // In-process mode (pure-DSP graphs or explicit plugin callback in tests)
+            spdlog::info("Coordinator: activating graph '{}' in single-slice in-process mode", graphId);
+            mg.executor = std::make_unique<GraphExecutor>();
+            mg.executor->prepare(mg.graph, std::move(pluginCallback));
+        }
     } else {
         // Multi-slice mode: spawn rps-pluginhost processes
         spdlog::info("Coordinator: graph '{}' sliced into {} subgraphs with {} bridges",
@@ -275,16 +356,8 @@ void Coordinator::deactivateGraph(const std::string& graphId) {
         throw std::runtime_error("Graph is not active");
     }
 
-    // Tear down executor and slices
-    mg.executor.reset();
-    for (auto& slice : mg.slices) {
-        slice.terminate();
-    }
-    mg.slices.clear();
-    mg.bridges.clear();  // Destroy shared memory rings after slices are stopped
-    mg.sliceResult = {};
-
-    mg.state = GraphState::Inactive;
+    // Tear down executor, slices, and shared memory rings
+    teardownManagedGraph(mg);
     spdlog::info("Coordinator: graph '{}' deactivated", graphId);
 }
 
@@ -362,6 +435,41 @@ GraphExecutor* Coordinator::getExecutor(const std::string& graphId) {
     auto it = m_graphs.find(graphId);
     if (it == m_graphs.end() || !it->second.executor) return nullptr;
     return it->second.executor.get();
+}
+
+rps::audio::SharedAudioRing* Coordinator::getAudioRing(const std::string& graphId) {
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it == m_graphs.end() || it->second.state != GraphState::Active || !it->second.audioRing) {
+        return nullptr;
+    }
+    return it->second.audioRing.get();
+}
+
+std::string Coordinator::getAudioShmName(const std::string& graphId) const {
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it == m_graphs.end() || it->second.state != GraphState::Active) {
+        return {};
+    }
+    return it->second.audioShmName;
+}
+
+bool Coordinator::isGraphRunning(const std::string& graphId) const {
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it == m_graphs.end() || it->second.state != GraphState::Active) {
+        return false;
+    }
+    if (!it->second.slices.empty()) {
+        for (const auto& slice : it->second.slices) {
+            if (!slice.isRunning()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return it->second.executor != nullptr;
 }
 
 } // namespace rps::coordinator

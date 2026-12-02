@@ -3,7 +3,6 @@
 #include <rps/engine/db/DatabaseManager.hpp>
 #include <rps/audio/IAudioDevice.hpp>
 #include <rps/coordinator/GraphNode.hpp>
-#include <rps/coordinator/AudioBuffer.hpp>
 #include <rps/coordinator/ChannelFormat.hpp>
 #include <SDL3/SDL.h>
 #include <sqlite3.h>
@@ -15,8 +14,10 @@
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4100)
+#pragma warning(disable: 4244)
 #endif
 #include <boost/filesystem.hpp>
+#include <boost/dll/runtime_symbol_info.hpp>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -28,13 +29,20 @@ RpsServiceImpl::RpsServiceImpl(const std::string& dbPath, const std::string& sca
     , m_dbPath(dbPath)
     , m_scannerBin(scannerBin)
     , m_startTime(std::chrono::steady_clock::now()) {
-    // Set the pluginhost binary path for multi-slice graph mode
-    auto hostBin = boost::filesystem::path(scannerBin).parent_path() /
+    // Resolve the pluginhost binary path for graph execution
+    constexpr const char* kHostBinName =
 #ifdef _WIN32
         "rps-pluginhost.exe";
 #else
         "rps-pluginhost";
 #endif
+    auto hostBin = boost::filesystem::path(scannerBin).parent_path() / kHostBinName;
+    if (!boost::filesystem::exists(hostBin)) {
+        auto fallback = boost::dll::program_location().parent_path() / kHostBinName;
+        if (boost::filesystem::exists(fallback)) {
+            hostBin = fallback;
+        }
+    }
     m_coordinator.setHostBinaryPath(hostBin.string());
 }
 
@@ -309,30 +317,26 @@ grpc::Status RpsServiceImpl::StreamAudio(
     }
 
     // ---------------------------------------------------------------------------
-    // Graph mode: process blocks through GraphExecutor in-place
+    // Graph mode: route audio through the graph worker's SharedAudioRing
     // ---------------------------------------------------------------------------
     if (!firstBlock.graph_id().empty()) {
         const auto& graphId = firstBlock.graph_id();
-        auto* executor = m_coordinator.getExecutor(graphId);
-        if (!executor || !executor->isPrepared()) {
+        auto* ring = m_coordinator.getAudioRing(graphId);
+        if (!ring) {
             return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                                "No active graph executor for: " + graphId);
+                                "No active graph audio ring for: " + graphId);
+        }
+        if (!m_coordinator.isGraphRunning(graphId)) {
+            return grpc::Status(grpc::StatusCode::INTERNAL,
+                                "Graph worker process is not running for: " + graphId);
         }
 
-        // Determine block size and channels from the graph config
-        auto* graph = m_coordinator.getGraph(graphId);
-        if (!graph) {
-            return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                                "Graph not found: " + graphId);
-        }
-        const auto& cfg = graph->config();
-        const uint32_t numChannels = 2;  // chains are created with stereo
-        const uint32_t blockFloats = cfg.blockSize * numChannels;
-        const uint32_t blockBytes = blockFloats * sizeof(float);
-
-        // Find input/output node IDs (chain convention)
-        std::string inputNodeId = "chain_in";
-        std::string outputNodeId = "chain_out";
+        const auto& hdr = ring->header();
+        const uint32_t sampleRate = hdr.sampleRate;
+        const uint32_t blockSize = hdr.blockSize;
+        const uint32_t numChannels = hdr.numChannels;
+        const uint32_t blockFloats = blockSize * numChannels;
+        const uint32_t blockBytes = ring->blockSizeBytes();
 
         // --- Audio device for real-time playback (optional) ---
         constexpr uint32_t kPlaybackRingBlocks = 16;
@@ -346,31 +350,31 @@ grpc::Status RpsServiceImpl::StreamAudio(
         };
         auto playbackRing = std::make_unique<PlaybackRing>();
         playbackRing->blockFloats = blockFloats;
-        playbackRing->blockSize = cfg.blockSize;
+        playbackRing->blockSize = blockSize;
         playbackRing->numChannels = numChannels;
         playbackRing->buffer.resize(kPlaybackRingBlocks * blockFloats, 0.0f);
 
         // Audio device callback — reads from playback ring
         auto audioCallback = [](const float* /*input*/, float* output,
                                 uint32_t numFrames, void* userData) {
-            auto* ring = static_cast<PlaybackRing*>(userData);
-            if (!ring || !output) return;
+            auto* pring = static_cast<PlaybackRing*>(userData);
+            if (!pring || !output) return;
 
-            uint32_t rd = ring->readPos.load(std::memory_order_acquire);
-            uint32_t wr = ring->writePos.load(std::memory_order_acquire);
+            uint32_t rd = pring->readPos.load(std::memory_order_acquire);
+            uint32_t wr = pring->writePos.load(std::memory_order_acquire);
 
             if (rd != wr) {
                 uint32_t slot = rd % kPlaybackRingBlocks;
-                const float* src = ring->buffer.data() + slot * ring->blockFloats;
-                uint32_t framesToCopy = std::min(numFrames, ring->blockSize);
-                std::memcpy(output, src, framesToCopy * ring->numChannels * sizeof(float));
+                const float* src = pring->buffer.data() + slot * pring->blockFloats;
+                uint32_t framesToCopy = std::min(numFrames, pring->blockSize);
+                std::memcpy(output, src, framesToCopy * pring->numChannels * sizeof(float));
                 if (framesToCopy < numFrames) {
-                    std::memset(output + framesToCopy * ring->numChannels, 0,
-                                (numFrames - framesToCopy) * ring->numChannels * sizeof(float));
+                    std::memset(output + framesToCopy * pring->numChannels, 0,
+                                (numFrames - framesToCopy) * pring->numChannels * sizeof(float));
                 }
-                ring->readPos.store(rd + 1, std::memory_order_release);
+                pring->readPos.store(rd + 1, std::memory_order_release);
             } else {
-                std::memset(output, 0, numFrames * ring->numChannels * sizeof(float));
+                std::memset(output, 0, numFrames * pring->numChannels * sizeof(float));
             }
         };
 
@@ -388,8 +392,8 @@ grpc::Status RpsServiceImpl::StreamAudio(
             audioDevice = rps::audio::createAudioDevice(audioDeviceBackend);
             if (audioDevice) {
                 rps::audio::AudioDeviceConfig devCfg;
-                devCfg.sampleRate = cfg.sampleRate;
-                devCfg.blockSize = cfg.blockSize;
+                devCfg.sampleRate = sampleRate;
+                devCfg.blockSize = blockSize;
                 devCfg.numOutputChannels = numChannels;
                 devCfg.numInputChannels = 0;
 
@@ -405,88 +409,94 @@ grpc::Status RpsServiceImpl::StreamAudio(
             }
         }
 
-        spdlog::info("StreamAudio (graph mode) started for: {}", graphId);
+        spdlog::info("StreamAudio (graph mode, SHM) started for: {} ({}Hz, bs={}, {}ch)",
+                     graphId, sampleRate, blockSize, numChannels);
 
-        auto processOneBlock = [&](const rps::v1::AudioInputBlock& block) -> bool {
+        std::atomic<uint64_t> blocksWritten{0};
+        std::atomic<bool> inputComplete{false};
+        std::atomic<bool> clientDisconnected{false};
+        std::atomic<bool> workerFailed{false};
+
+        std::thread readerThread([&]() {
+            uint64_t blocksSent = 0;
+            std::vector<float> buf(blockFloats);
+
+            while (!clientDisconnected.load(std::memory_order_relaxed)) {
+                if (inputComplete.load(std::memory_order_relaxed) &&
+                    blocksSent >= blocksWritten.load(std::memory_order_relaxed)) {
+                    break;
+                }
+
+                if (ring->waitForOutput(std::chrono::milliseconds(50))) {
+                    while (ring->readOutputBlock(buf.data())) {
+                        // Feed optional SDL3 audio output ring
+                        if (audioDevice) {
+                            uint32_t wr = playbackRing->writePos.load(std::memory_order_relaxed);
+                            uint32_t rd = playbackRing->readPos.load(std::memory_order_acquire);
+                            if (wr - rd < kPlaybackRingBlocks) {
+                                uint32_t slot = wr % kPlaybackRingBlocks;
+                                std::memcpy(
+                                    playbackRing->buffer.data() + slot * blockFloats,
+                                    buf.data(),
+                                    blockBytes);
+                                playbackRing->writePos.store(wr + 1, std::memory_order_release);
+                            }
+                        }
+
+                        rps::v1::AudioOutputBlock outBlock;
+                        outBlock.set_audio_data(buf.data(), blockBytes);
+                        outBlock.set_sequence(blocksSent);
+                        if (!stream->Write(outBlock)) {
+                            clientDisconnected.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                        ++blocksSent;
+                    }
+                } else if (!m_coordinator.isGraphRunning(graphId)) {
+                    spdlog::error("StreamAudio(graph): worker for '{}' exited unexpectedly", graphId);
+                    workerFailed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+
+            spdlog::info("StreamAudio(graph) reader: sent {} output blocks", blocksSent);
+        });
+
+        auto writeOneBlock = [&](const rps::v1::AudioInputBlock& block) -> bool {
             if (block.audio_data().size() != blockBytes) {
                 spdlog::warn("StreamAudio(graph): wrong block size {} (expected {})",
                              block.audio_data().size(), blockBytes);
-                return true; // skip but continue
+                return true; // skip malformed block
             }
-
             const auto* inData = reinterpret_cast<const float*>(block.audio_data().data());
-
-            // Build deinterleaved input buffer
-            coordinator::AudioBuffer inBuf(numChannels, cfg.blockSize);
-            for (uint32_t ch = 0; ch < numChannels; ++ch) {
-                auto* dst = inBuf.channel(ch);
-                for (uint32_t s = 0; s < cfg.blockSize; ++s) {
-                    dst[s] = inData[s * numChannels + ch];
+            while (!ring->writeInputBlock(inData)) {
+                if (clientDisconnected.load(std::memory_order_relaxed) ||
+                    workerFailed.load(std::memory_order_relaxed)) {
+                    return false;
                 }
-            }
-
-            // Process
-            std::unordered_map<std::string, coordinator::AudioBuffer> inputBuffers;
-            inputBuffers.emplace(inputNodeId, std::move(inBuf));
-
-            std::unordered_map<std::string, coordinator::AudioBuffer> outputBuffers;
-            outputBuffers.emplace(outputNodeId, coordinator::AudioBuffer(numChannels, cfg.blockSize));
-
-            try {
-                executor->processBlock(inputBuffers, outputBuffers);
-            } catch (const std::exception& e) {
-                spdlog::error("StreamAudio(graph): processBlock failed: {}", e.what());
-                return false;
-            }
-
-            // Re-interleave output
-            auto& outBuf = outputBuffers[outputNodeId];
-            std::vector<float> outInterleaved(blockFloats);
-            for (uint32_t ch = 0; ch < numChannels; ++ch) {
-                const auto* src = outBuf.channel(ch);
-                for (uint32_t s = 0; s < cfg.blockSize; ++s) {
-                    outInterleaved[s * numChannels + ch] = src[s];
+                if (!m_coordinator.isGraphRunning(graphId)) {
+                    spdlog::error("StreamAudio(graph): worker for '{}' stopped while writing input", graphId);
+                    workerFailed.store(true, std::memory_order_relaxed);
+                    return false;
                 }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-
-            // Write to playback ring for SDL audio device
-            if (audioDevice) {
-                uint32_t wr = playbackRing->writePos.load(std::memory_order_relaxed);
-                uint32_t rd = playbackRing->readPos.load(std::memory_order_acquire);
-                if (wr - rd < kPlaybackRingBlocks) {
-                    uint32_t slot = wr % kPlaybackRingBlocks;
-                    std::memcpy(
-                        playbackRing->buffer.data() + slot * blockFloats,
-                        outInterleaved.data(),
-                        blockFloats * sizeof(float));
-                    playbackRing->writePos.store(wr + 1, std::memory_order_release);
-                }
-                // else: playback ring full, skip (SDL will under-run gracefully)
-            }
-
-            rps::v1::AudioOutputBlock outBlock;
-            outBlock.set_audio_data(outInterleaved.data(), outInterleaved.size() * sizeof(float));
-            outBlock.set_sequence(block.sequence());
-            return stream->Write(outBlock);
+            blocksWritten.fetch_add(1, std::memory_order_relaxed);
+            return true;
         };
 
-        // Process first block
-        if (!processOneBlock(firstBlock)) {
-            if (audioDevice) { audioDevice->stop(); audioDevice->close(); }
-            return grpc::Status::OK;
+        if (writeOneBlock(firstBlock)) {
+            rps::v1::AudioInputBlock inBlock;
+            while (stream->Read(&inBlock)) {
+                if (!writeOneBlock(inBlock)) break;
+            }
         }
 
-        // Process remaining blocks
-        rps::v1::AudioInputBlock inBlock;
-        uint64_t totalBlocks = 1;
-        while (stream->Read(&inBlock)) {
-            if (!processOneBlock(inBlock)) break;
-            ++totalBlocks;
-        }
+        inputComplete.store(true, std::memory_order_relaxed);
+        readerThread.join();
 
         // Clean up audio device
         if (audioDevice) {
-            // Let playback ring drain before stopping
             for (int i = 0; i < 50; ++i) {
                 uint32_t rd = playbackRing->readPos.load(std::memory_order_acquire);
                 uint32_t wr = playbackRing->writePos.load(std::memory_order_acquire);
@@ -498,7 +508,12 @@ grpc::Status RpsServiceImpl::StreamAudio(
             spdlog::info("StreamAudio(graph): audio device closed");
         }
 
+        const uint64_t totalBlocks = blocksWritten.load(std::memory_order_relaxed);
         spdlog::info("StreamAudio (graph mode) ended for: {} ({} blocks)", graphId, totalBlocks);
+        if (workerFailed.load(std::memory_order_relaxed)) {
+            return grpc::Status(grpc::StatusCode::INTERNAL,
+                                "Graph worker process exited unexpectedly");
+        }
         return grpc::Status::OK;
     }
 
@@ -842,6 +857,7 @@ grpc::Status RpsServiceImpl::GetGraphInfo(grpc::ServerContext* /*context*/,
 grpc::Status RpsServiceImpl::CreateChain(grpc::ServerContext* /*context*/,
                                           const rps::v1::CreateChainRequest* request,
                                           rps::v1::CreateChainResponse* response) {
+    std::string graphId;
     try {
         if (request->plugins_size() == 0) {
             response->set_success(false);
@@ -857,7 +873,7 @@ grpc::Status RpsServiceImpl::CreateChain(grpc::ServerContext* /*context*/,
         if (numChannels == 1) chanFmt = coordinator::ChannelFormat::Mono;
         coordinator::ChannelLayout layout{chanFmt, numChannels};
 
-        auto graphId = m_coordinator.createGraph({sampleRate, blockSize});
+        graphId = m_coordinator.createGraph({sampleRate, blockSize});
 
         // Store user-provided name if any
         if (!request->name().empty()) {
@@ -889,7 +905,7 @@ grpc::Status RpsServiceImpl::CreateChain(grpc::ServerContext* /*context*/,
             m_coordinator.connectNodes(graphId, nodeIds[i], 0, nodeIds[i + 1], 0);
         }
 
-        // Activate with Performance strategy (single process)
+        // Activate with Performance strategy (single crash-isolated rps-pluginhost process)
         m_coordinator.activateGraph(graphId, coordinator::SlicingStrategy::Performance);
 
         response->set_graph_id(graphId);
@@ -899,6 +915,9 @@ grpc::Status RpsServiceImpl::CreateChain(grpc::ServerContext* /*context*/,
         return grpc::Status::OK;
 
     } catch (const std::exception& e) {
+        if (!graphId.empty()) {
+            try { m_coordinator.destroyGraph(graphId); } catch (...) {}
+        }
         response->set_success(false);
         response->set_error(e.what());
         return grpc::Status::OK;

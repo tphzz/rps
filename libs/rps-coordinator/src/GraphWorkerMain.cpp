@@ -164,8 +164,10 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
     const bool validateOnly = vm.count("validate-only") > 0;
 
-    // Set up logging
-    rps::core::initLogging("PLUGINHOST_GRAPH", "rps-pluginhost.graph.log");
+    // Set up logging — honor RPS_PLUGINHOST_GRAPH_LOGGING if set, else RPS_PLUGINHOST_LOGGING
+    const char* logPrefix = std::getenv("RPS_PLUGINHOST_GRAPH_LOGGING")
+        ? "PLUGINHOST_GRAPH" : "PLUGINHOST";
+    rps::core::initLogging(logPrefix, "rps-pluginhost.graph.log");
     if (spdlog::default_logger()->level() != spdlog::level::off) {
         spdlog::default_logger()->flush_on(spdlog::level::debug);
     }
@@ -303,8 +305,12 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             }
 
             if (layoutOpt) {
-                report(spdlog::level::info, "  Audio: {} in -> {} out",
-                       layoutOpt->numInputChannels, layoutOpt->numOutputChannels);
+                uint32_t pluginLatency = host->getLatencySamples();
+                if (auto* mutableNode = graph.findNodeMut(nodeId)) {
+                    mutableNode->latencySamples = pluginLatency;
+                }
+                report(spdlog::level::info, "  Audio: {} in -> {} out (latency: {} samples)",
+                       layoutOpt->numInputChannels, layoutOpt->numOutputChannels, pluginLatency);
             } else {
                 report(spdlog::level::warn, "  Plugin does not support audio processing");
             }
@@ -316,9 +322,11 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         }
     }
 
-    // Compute and report latencies
+    // Compute and report latencies (now populated with actual plugin-reported values)
     auto latencies = LatencyCalculator::compute(graph);
+    uint32_t maxOutputLatency = 0;
     for (const auto& [outputId, samples] : latencies) {
+        maxOutputLatency = std::max(maxOutputLatency, samples);
         report(spdlog::level::info, "Output '{}' latency: {} samples ({:.1f} ms at {}Hz)",
                outputId, samples,
                static_cast<double>(samples) * 1000.0 / graph.config().sampleRate,
@@ -369,24 +377,37 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         auto scratchIt = pluginScratch.find(nodeId);
         if (scratchIt == pluginScratch.end()) return false;
         auto& scratch = scratchIt->second;
+        if (scratch.interleavedIn.size() < static_cast<size_t>(inCh) * bs ||
+            scratch.interleavedOut.size() < static_cast<size_t>(outCh) * bs) {
+            return false;
+        }
         input.interleaveTo(scratch.interleavedIn.data());
         std::fill(scratch.interleavedOut.begin(), scratch.interleavedOut.end(), 0.0f);
 
         // Process through the plugin (with SEH protection)
-        bool processOk = true;
+        bool processOk = false;
 #ifdef _WIN32
-        struct ProcCtx { rps::gui::IPluginGuiHost* h; float* in; float* out; uint32_t ic, oc, bs; };
-        ProcCtx pctx{host.get(), scratch.interleavedIn.data(), scratch.interleavedOut.data(), inCh, outCh, bs};
+        struct ProcCtx {
+            rps::gui::IPluginGuiHost* h;
+            const float* in;
+            float* out;
+            uint32_t ic;
+            uint32_t oc;
+            uint32_t bs;
+            bool ok;
+        };
+        ProcCtx pctx{host.get(), scratch.interleavedIn.data(), scratch.interleavedOut.data(), inCh, outCh, bs, false};
         if (!sehProtectedCall([](void* p) {
             auto* c = static_cast<ProcCtx*>(p);
-            c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->bs);
+            c->ok = c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->bs);
         }, &pctx)) {
             spdlog::error("Plugin '{}' CRASH during process: {}", nodeId, formatSehException());
-            processOk = false;
+            return false;
         }
+        processOk = pctx.ok;
 #else
-        host->processAudioBlock(scratch.interleavedIn.data(), scratch.interleavedOut.data(),
-                                inCh, outCh, bs);
+        processOk = host->processAudioBlock(scratch.interleavedIn.data(), scratch.interleavedOut.data(),
+                                            inCh, outCh, bs);
 #endif
         if (!processOk) return false; // Fallback to passthrough
 
@@ -439,14 +460,19 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     // Audio processing loop
     if (audioRing) {
         const auto& hdr = audioRing->header();
-        uint32_t inChannels = hdr.numChannels;
-        uint32_t blockSize = hdr.blockSize;
+        const uint32_t ringChannels = hdr.numChannels;
+        const uint32_t blockSize = hdr.blockSize;
 
-        report(spdlog::level::info, "Starting audio processing loop ({}Hz, bs={}, {}ch)",
-               hdr.sampleRate, blockSize, inChannels);
+        if (blockSize != graph.config().blockSize) {
+            report(spdlog::level::err,
+                   "SharedAudioRing blockSize ({}) does not match graph blockSize ({})",
+                   blockSize, graph.config().blockSize);
+            safeReleasePlugins(pluginHosts);
+            return 1;
+        }
 
-        std::vector<float> inputInterleaved(inChannels * blockSize);
-        std::vector<float> outputInterleaved(inChannels * blockSize);
+        // Publish computed max output latency into shared memory header
+        audioRing->headerMut().latencySamples = maxOutputLatency;
 
         // Find input and output node IDs
         std::string inputNodeId;
@@ -458,9 +484,27 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
         if (inputNodeId.empty() || outputNodeId.empty()) {
             report(spdlog::level::err, "Graph must have at least one InputNode and one OutputNode");
+            safeReleasePlugins(pluginHosts);
             return 1;
         }
 
+        // Determine actual graph input/output channel counts
+        uint32_t inChannels = ringChannels;
+        if (const auto* inNode = graph.findNode(inputNodeId);
+            inNode && !inNode->outputPorts.empty()) {
+            uint32_t ec = inNode->outputPorts[0].layout.effectiveChannelCount();
+            if (ec > 0) inChannels = ec;
+        }
+        uint32_t outChannels = ringChannels;
+        if (const auto* outNode = graph.findNode(outputNodeId);
+            outNode && !outNode->inputPorts.empty()) {
+            uint32_t ec = outNode->inputPorts[0].layout.effectiveChannelCount();
+            if (ec > 0) outChannels = ec;
+        }
+
+        report(spdlog::level::info,
+               "Starting audio processing loop ({}Hz, bs={}, ring={}ch, graph={}in/{}out)",
+               hdr.sampleRate, blockSize, ringChannels, inChannels, outChannels);
         report(spdlog::level::info, "Audio I/O: input='{}', output='{}'", inputNodeId, outputNodeId);
 
         // Pin audio thread to P-cores and set real-time priority (Phase 6)
@@ -480,36 +524,52 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         report(spdlog::level::info, "Processing... (Ctrl+C to stop)");
 
         // Pre-allocate I/O buffers and maps ONCE (Phase 4: zero allocations in hot path)
-        AudioBuffer inputBuf(inChannels, blockSize);
+        std::vector<float> inputInterleaved(ringChannels * blockSize, 0.0f);
+        std::vector<float> outputInterleaved(ringChannels * blockSize, 0.0f);
+
         std::unordered_map<std::string, AudioBuffer> inputs;
         inputs.emplace(inputNodeId, AudioBuffer(inChannels, blockSize));
         std::unordered_map<std::string, AudioBuffer> outputs;
-        // Determine output channel count from the graph
-        uint32_t outChannels = inChannels; // fallback
-        {
-            const auto* outNode = graph.findNode(outputNodeId);
-            if (outNode && !outNode->inputPorts.empty()) {
-                uint32_t ec = outNode->inputPorts[0].layout.effectiveChannelCount();
-                if (ec > 0) outChannels = ec;
-            }
-        }
         outputs.emplace(outputNodeId, AudioBuffer(outChannels, blockSize));
+
+        auto& inputBuf = inputs.at(inputNodeId);
+        auto& outputBuf = outputs.at(outputNodeId);
+        const uint32_t copyInChannels = std::min(inChannels, ringChannels);
+        const uint32_t copyOutChannels = std::min(outChannels, ringChannels);
 
         while (!g_shutdown.load(std::memory_order_relaxed)) {
             if (!audioRing->waitForInput(std::chrono::milliseconds(10))) continue;
             if (!audioRing->readInputBlock(inputInterleaved.data())) continue;
 
             // Deinterleave input into pre-allocated buffer
-            inputs[inputNodeId].deinterleaveFrom(inputInterleaved.data(), inChannels, blockSize);
+            if (inChannels == ringChannels) {
+                inputBuf.deinterleaveFrom(inputInterleaved.data(), inChannels, blockSize);
+            } else {
+                inputBuf.clear();
+                for (uint32_t s = 0; s < blockSize; ++s) {
+                    for (uint32_t ch = 0; ch < copyInChannels; ++ch) {
+                        inputBuf.channel(ch)[s] = inputInterleaved[s * ringChannels + ch];
+                    }
+                }
+            }
 
             // Clear output buffer for reuse
-            outputs[outputNodeId].clear();
+            outputBuf.clear();
 
             // Process the graph
             executor.processBlock(inputs, outputs);
 
-            // Interleave output
-            outputs[outputNodeId].interleaveTo(outputInterleaved.data());
+            // Interleave output into ring-sized buffer (never overflows even if outChannels != ringChannels)
+            if (outChannels == ringChannels) {
+                outputBuf.interleaveTo(outputInterleaved.data());
+            } else {
+                std::fill(outputInterleaved.begin(), outputInterleaved.end(), 0.0f);
+                for (uint32_t s = 0; s < blockSize; ++s) {
+                    for (uint32_t ch = 0; ch < copyOutChannels; ++ch) {
+                        outputInterleaved[s * ringChannels + ch] = outputBuf.channel(ch)[s];
+                    }
+                }
+            }
 
             // Write output
             while (!g_shutdown.load(std::memory_order_relaxed)) {

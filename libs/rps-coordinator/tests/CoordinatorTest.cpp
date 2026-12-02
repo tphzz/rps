@@ -3,6 +3,12 @@
 #include <rps/coordinator/GraphNode.hpp>
 #include <rps/coordinator/GraphSerializer.hpp>
 
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <thread>
+#include <vector>
+
 using namespace rps::coordinator;
 
 // ---------------------------------------------------------------------------
@@ -159,4 +165,105 @@ TEST(Coordinator_MultipleGraphs) {
 
     coord.destroyGraph(g1);
     coord.destroyGraph(g2);
+}
+
+// ---------------------------------------------------------------------------
+// Plugin graph without host binary or callback must fail (no silent bypass)
+// ---------------------------------------------------------------------------
+
+TEST(Coordinator_PluginGraphRequiresHostBinary) {
+    Coordinator coord;
+    auto gId = coord.createGraph({48000, 128});
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    coord.addNode(gId, createPluginNode("p0", {"nonexistent.vst3", "vst3"}, stereo));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gId, "in", 0, "p0", 0);
+    coord.connectNodes(gId, "p0", 0, "out", 0);
+
+    ASSERT_THROWS(coord.activateGraph(gId, SlicingStrategy::Performance));
+    ASSERT_EQ(coord.getGraphInfo(gId).state, GraphState::Inactive);
+    ASSERT_FALSE(coord.isGraphRunning(gId));
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-process single-slice execution via ProcessSlice + SharedAudioRing
+// ---------------------------------------------------------------------------
+
+TEST(Coordinator_SingleSliceOutOfProcess_GainGraph) {
+    namespace fs = std::filesystem;
+    const std::string hostName =
+#ifdef _WIN32
+        "rps-pluginhost.exe";
+#else
+        "rps-pluginhost";
+#endif
+    const std::vector<fs::path> candidates = {
+        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / hostName,
+        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / "Release" / hostName,
+        fs::current_path() / ".." / ".." / "apps" / "rps-pluginhost" / "Debug" / hostName,
+        fs::current_path() / "apps" / "rps-pluginhost" / hostName,
+    };
+
+    fs::path hostBin;
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(c, ec) && fs::is_regular_file(c, ec)) {
+            hostBin = fs::canonical(c, ec);
+            break;
+        }
+    }
+    if (hostBin.empty()) {
+        std::cout << "  [SKIP] rps-pluginhost binary not found for out-of-process test\n";
+        return;
+    }
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+
+    constexpr uint32_t kBlockSize = 128;
+    constexpr uint32_t kChannels = 2;
+    auto gId = coord.createGraph({48000, kBlockSize});
+    ChannelLayout stereo{ChannelFormat::Stereo, kChannels};
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    coord.addNode(gId, createGainNode("gain", {stereo, 0.5f, false, false}));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gId, "in", 0, "gain", 0);
+    coord.connectNodes(gId, "gain", 0, "out", 0);
+
+    coord.activateGraph(gId, SlicingStrategy::Performance);
+    auto info = coord.getGraphInfo(gId);
+    ASSERT_EQ(info.state, GraphState::Active);
+    ASSERT_EQ(info.sliceCount, static_cast<uint32_t>(1));
+    ASSERT_TRUE(coord.getExecutor(gId) == nullptr);
+    ASSERT_TRUE(coord.getAudioRing(gId) != nullptr);
+    ASSERT_TRUE(coord.isGraphRunning(gId));
+
+    auto* ring = coord.getAudioRing(gId);
+    std::vector<float> inBlock(kBlockSize * kChannels, 0.8f);
+    std::vector<float> outBlock(kBlockSize * kChannels, 0.0f);
+
+    ASSERT_TRUE(ring->writeInputBlock(inBlock.data()));
+
+    bool gotOutput = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ring->waitForOutput(std::chrono::milliseconds(50)) &&
+            ring->readOutputBlock(outBlock.data())) {
+            gotOutput = true;
+            break;
+        }
+        ASSERT_TRUE(coord.isGraphRunning(gId));
+    }
+    ASSERT_TRUE(gotOutput);
+
+    // Gain(0.5) applied to 0.8f must yield 0.4f on every channel/sample
+    for (float sample : outBlock) {
+        ASSERT_NEAR(sample, 0.4f, 1e-5f);
+    }
+
+    coord.deactivateGraph(gId);
+    ASSERT_EQ(coord.getGraphInfo(gId).state, GraphState::Inactive);
+    ASSERT_TRUE(coord.getAudioRing(gId) == nullptr);
+    ASSERT_FALSE(coord.isGraphRunning(gId));
 }
