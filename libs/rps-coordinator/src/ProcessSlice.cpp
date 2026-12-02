@@ -1,4 +1,5 @@
 #include <rps/coordinator/ProcessSlice.hpp>
+#include <rps/ipc/StdioPipeConnection.hpp>
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -20,11 +21,14 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 
 #ifndef _WIN32
 #include <csignal>
@@ -45,10 +49,26 @@ constexpr size_t kMaxStderrLines = 30;
 
 struct ProcessSlice::Impl {
     std::unique_ptr<bp::child> child;
+
+    // Stderr drainer
     std::unique_ptr<bp::ipstream> errPipe;
     std::thread errThread;
     mutable std::mutex errMutex;
     std::deque<std::string> recentStderr;
+
+    // Bidirectional protobuf control plane (stdin -> child, stdout -> parent)
+    std::unique_ptr<bp::opstream> cmdPipe;
+    std::unique_ptr<bp::ipstream> evtPipe;
+    std::unique_ptr<rps::ipc::StdioPipeConnection> controlConn;
+    std::mutex cmdMutex;
+    std::atomic<bool> stopEvents{false};
+    std::atomic<bool> childExited{false};
+    std::thread evtThread;
+
+    std::atomic<uint64_t> nextRequestId{1};
+    std::mutex dispatchMutex;
+    std::unordered_map<uint64_t, std::promise<std::optional<rps::host::HostEvent>>> pendingRequests;
+    std::unordered_map<std::string, EventCallback> nodeSubscribers;
 };
 
 // ---------------------------------------------------------------------------
@@ -62,7 +82,7 @@ ProcessSlice::~ProcessSlice() {
     if (m_state == State::Running) {
         terminate();
     }
-    stopStderrDrainer();
+    stopControlAndStderr();
     cleanup();
 }
 
@@ -85,7 +105,7 @@ ProcessSlice& ProcessSlice::operator=(ProcessSlice&& other) noexcept {
         if (m_state == State::Running) {
             terminate();
         }
-        stopStderrDrainer();
+        stopControlAndStderr();
         cleanup();
         m_impl = std::move(other.m_impl);
         m_sliceId = std::move(other.m_sliceId);
@@ -99,14 +119,36 @@ ProcessSlice& ProcessSlice::operator=(ProcessSlice&& other) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Stderr drainer & cleanup helpers
+// Background thread teardown & diagnostics helpers
 // ---------------------------------------------------------------------------
 
-void ProcessSlice::stopStderrDrainer() {
+void ProcessSlice::stopControlAndStderr() {
     if (!m_impl) return;
+    m_impl->stopEvents.store(true, std::memory_order_release);
+
+    if (m_impl->evtThread.joinable()) {
+        m_impl->evtThread.join();
+    }
     if (m_impl->errThread.joinable()) {
         m_impl->errThread.join();
     }
+
+    // Fail any pending promises and clear subscribers cleanly
+    {
+        std::lock_guard<std::mutex> lock(m_impl->dispatchMutex);
+        for (auto& [_, prom] : m_impl->pendingRequests) {
+            try { prom.set_value(std::nullopt); } catch (...) {}
+        }
+        m_impl->pendingRequests.clear();
+        m_impl->nodeSubscribers.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_impl->cmdMutex);
+        m_impl->controlConn.reset();
+    }
+    m_impl->cmdPipe.reset();
+    m_impl->evtPipe.reset();
     m_impl->errPipe.reset();
 }
 
@@ -138,7 +180,8 @@ void ProcessSlice::cleanup() {
 
 bool ProcessSlice::launch(const std::string& hostBinaryPath,
                           const std::string& subgraphJson,
-                          const std::vector<std::string>& shmNames) {
+                          const std::vector<std::string>& shmNames,
+                          bool enableControlPlane) {
     if (m_state == State::Running) {
         spdlog::warn("ProcessSlice '{}': already running", m_sliceId);
         return false;
@@ -146,7 +189,9 @@ bool ProcessSlice::launch(const std::string& hostBinaryPath,
     if (!m_impl) {
         m_impl = std::make_unique<Impl>();
     }
-    stopStderrDrainer();
+    stopControlAndStderr();
+    m_impl->stopEvents.store(false, std::memory_order_relaxed);
+    m_impl->childExited.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m_impl->errMutex);
         m_impl->recentStderr.clear();
@@ -185,38 +230,59 @@ bool ProcessSlice::launch(const std::string& hostBinaryPath,
         spawnArgs.push_back("--slice-id");
         spawnArgs.push_back(m_sliceId);
     }
-    // Pass first shm name as the main audio I/O ring (if any)
+    if (enableControlPlane) {
+        spawnArgs.push_back("--control-pipe");
+    }
+    // Pass first shm name as the main audio I/O ring fallback (if any)
     if (!shmNames.empty()) {
         spawnArgs.push_back("--audio-shm");
         spawnArgs.push_back(shmNames[0]);
     }
 
-    spdlog::info("ProcessSlice '{}': launching {} with graph file {} ({} shm bridges)",
-                 m_sliceId, hostBinaryPath, m_graphFilePath, shmNames.size());
+    spdlog::info("ProcessSlice '{}': launching {} with graph file {} (control_pipe={}, {} shm fallback)",
+                 m_sliceId, hostBinaryPath, m_graphFilePath, enableControlPlane, shmNames.size());
 
-    // Spawn the child process with stderr pipe for diagnostics
+    // Spawn the child process with stderr pipe (and optional stdin/stdout control pipes)
     m_impl->errPipe = std::make_unique<bp::ipstream>();
     try {
-        m_impl->child = std::make_unique<bp::child>(
-            hostBinaryPath,
-            bp::args(spawnArgs),
-            bp::std_in.close(),
-            bp::std_out > bp::null,
-            bp::std_err > *m_impl->errPipe
-        );
+        if (enableControlPlane) {
+            m_impl->cmdPipe = std::make_unique<bp::opstream>();
+            m_impl->evtPipe = std::make_unique<bp::ipstream>();
+            m_impl->child = std::make_unique<bp::child>(
+                hostBinaryPath,
+                bp::args(spawnArgs),
+                bp::std_in < *m_impl->cmdPipe,
+                bp::std_out > *m_impl->evtPipe,
+                bp::std_err > *m_impl->errPipe
+            );
+            auto writeHandle = m_impl->cmdPipe->pipe().native_sink();
+            auto readHandle = m_impl->evtPipe->pipe().native_source();
+            m_impl->controlConn = std::make_unique<rps::ipc::StdioPipeConnection>(
+                writeHandle, readHandle);
+        } else {
+            m_impl->child = std::make_unique<bp::child>(
+                hostBinaryPath,
+                bp::args(spawnArgs),
+                bp::std_in.close(),
+                bp::std_out > bp::null,
+                bp::std_err > *m_impl->errPipe
+            );
+        }
     } catch (const std::exception& e) {
         spdlog::error("ProcessSlice '{}': failed to spawn: {}", m_sliceId, e.what());
+        m_impl->controlConn.reset();
+        m_impl->cmdPipe.reset();
+        m_impl->evtPipe.reset();
         m_impl->errPipe.reset();
         cleanup();
         m_state = State::Stopped;
         return false;
     }
 
-    // Start background drainer thread so the child never blocks on a full stderr pipe.
-    // Captures raw Impl* (stable across ProcessSlice moves) and sliceId by value.
+    // Start background stderr drainer thread
     Impl* implPtr = m_impl.get();
     std::string sliceIdCopy = m_sliceId;
-    m_impl->errThread = std::thread([implPtr, sliceIdCopy = std::move(sliceIdCopy)]() {
+    m_impl->errThread = std::thread([implPtr, sliceIdCopy]() {
         std::string line;
         while (implPtr->errPipe && std::getline(*implPtr->errPipe, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
@@ -230,7 +296,69 @@ bool ProcessSlice::launch(const std::string& hostBinaryPath,
             }
             implPtr->recentStderr.push_back(std::move(line));
         }
+        implPtr->childExited.store(true, std::memory_order_release);
     });
+
+    // Start background control-plane event reader thread
+    if (enableControlPlane && m_impl->controlConn) {
+        m_impl->evtThread = std::thread([implPtr, sliceIdCopy]() {
+            while (!implPtr->stopEvents.load(std::memory_order_acquire)) {
+                rps::host::HostEvent evt;
+                if (!implPtr->controlConn->receiveProto(evt, 100)) {
+                    if (implPtr->childExited.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    continue;
+                }
+
+                // 1. Match request/response correlation ID if present
+                const uint64_t reqId = evt.request_id();
+                if (reqId != 0) {
+                    std::lock_guard<std::mutex> lock(implPtr->dispatchMutex);
+                    auto it = implPtr->pendingRequests.find(reqId);
+                    if (it != implPtr->pendingRequests.end()) {
+                        auto prom = std::move(it->second);
+                        implPtr->pendingRequests.erase(it);
+                        prom.set_value(evt);
+                        continue;
+                    }
+                }
+
+                // 2. Dispatch streaming events to node subscriber (if any)
+                EventCallback cb;
+                {
+                    std::lock_guard<std::mutex> lock(implPtr->dispatchMutex);
+                    auto it = implPtr->nodeSubscribers.find(evt.node_id());
+                    if (it != implPtr->nodeSubscribers.end()) {
+                        cb = it->second;
+                    }
+                }
+                if (cb) {
+                    cb(evt);
+                }
+            }
+
+            // Notify all waiting callers and GUI subscribers on EOF/crash
+            std::vector<EventCallback> activeSubs;
+            {
+                std::lock_guard<std::mutex> lock(implPtr->dispatchMutex);
+                for (auto& [_, prom] : implPtr->pendingRequests) {
+                    try { prom.set_value(std::nullopt); } catch (...) {}
+                }
+                implPtr->pendingRequests.clear();
+                for (const auto& [_, sub] : implPtr->nodeSubscribers) {
+                    if (sub) activeSubs.push_back(sub);
+                }
+            }
+            if (!implPtr->stopEvents.load(std::memory_order_acquire)) {
+                rps::host::HostEvent closedEvt;
+                closedEvt.mutable_gui_closed()->set_reason("crash");
+                for (const auto& cb : activeSubs) {
+                    cb(closedEvt);
+                }
+            }
+        });
+    }
 
     if (m_impl->child && m_impl->child->running()) {
         m_state = State::Running;
@@ -246,7 +374,7 @@ bool ProcessSlice::launch(const std::string& hostBinaryPath,
     } else {
         m_exitCode = -1;
     }
-    stopStderrDrainer();
+    stopControlAndStderr();
     auto errSummary = recentStderrSummary();
     if (!errSummary.empty()) {
         spdlog::error("ProcessSlice '{}': process exited immediately (exit={}): {}",
@@ -258,6 +386,64 @@ bool ProcessSlice::launch(const std::string& hostBinaryPath,
     m_state = State::Crashed;
     cleanup();
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Control plane commands
+// ---------------------------------------------------------------------------
+
+bool ProcessSlice::sendCommand(const rps::host::HostCommand& cmd) {
+    if (!m_impl || m_state != State::Running) return false;
+    std::lock_guard<std::mutex> lock(m_impl->cmdMutex);
+    if (!m_impl->controlConn) return false;
+    return m_impl->controlConn->sendProto(cmd);
+}
+
+std::optional<rps::host::HostEvent> ProcessSlice::sendRequest(
+    rps::host::HostCommand cmd, uint32_t timeoutMs) {
+    if (!m_impl || m_state != State::Running) return std::nullopt;
+
+    const uint64_t reqId = m_impl->nextRequestId.fetch_add(1, std::memory_order_relaxed);
+    cmd.set_request_id(reqId);
+
+    std::future<std::optional<rps::host::HostEvent>> fut;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->dispatchMutex);
+        std::promise<std::optional<rps::host::HostEvent>> prom;
+        fut = prom.get_future();
+        m_impl->pendingRequests.emplace(reqId, std::move(prom));
+    }
+
+    if (!sendCommand(cmd)) {
+        std::lock_guard<std::mutex> lock(m_impl->dispatchMutex);
+        m_impl->pendingRequests.erase(reqId);
+        return std::nullopt;
+    }
+
+    if (fut.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready) {
+        return fut.get();
+    }
+
+    // Timed out — erase pending promise
+    {
+        std::lock_guard<std::mutex> lock(m_impl->dispatchMutex);
+        m_impl->pendingRequests.erase(reqId);
+    }
+    spdlog::warn("ProcessSlice '{}': control request {} timed out after {}ms",
+                 m_sliceId, reqId, timeoutMs);
+    return std::nullopt;
+}
+
+void ProcessSlice::subscribeNodeEvents(const std::string& nodeId, EventCallback cb) {
+    if (!m_impl) return;
+    std::lock_guard<std::mutex> lock(m_impl->dispatchMutex);
+    m_impl->nodeSubscribers[nodeId] = std::move(cb);
+}
+
+void ProcessSlice::unsubscribeNodeEvents(const std::string& nodeId) {
+    if (!m_impl) return;
+    std::lock_guard<std::mutex> lock(m_impl->dispatchMutex);
+    m_impl->nodeSubscribers.erase(nodeId);
 }
 
 // ---------------------------------------------------------------------------
@@ -275,25 +461,38 @@ bool ProcessSlice::isRunning() const {
 
 void ProcessSlice::terminate() {
     if (m_state != State::Running || !m_impl || !m_impl->child) {
-        stopStderrDrainer();
+        stopControlAndStderr();
         return;
     }
 
     spdlog::info("ProcessSlice '{}': terminating (pid={})",
                  m_sliceId, m_impl->child->id());
 
-    // Request graceful shutdown on POSIX before falling back to hard kill
-#ifndef _WIN32
-    ::kill(m_impl->child->id(), SIGTERM);
-#else
-    try {
-        m_impl->child->terminate();
-    } catch (const std::exception& e) {
-        spdlog::warn("ProcessSlice '{}': terminate() failed: {}", m_sliceId, e.what());
+    // 1. Try graceful shutdown via control pipe (works cleanly on Windows, macOS, and Linux)
+    bool sentGraceful = false;
+    {
+        std::lock_guard<std::mutex> lock(m_impl->cmdMutex);
+        if (m_impl->controlConn) {
+            rps::host::HostCommand closeCmd;
+            closeCmd.mutable_close_session();
+            sentGraceful = m_impl->controlConn->sendProto(closeCmd);
+        }
     }
-#endif
 
-    // Wait up to 2 seconds for exit
+    // 2. If no control pipe, send SIGTERM on POSIX or terminate() on Windows
+    if (!sentGraceful) {
+#ifndef _WIN32
+        ::kill(m_impl->child->id(), SIGTERM);
+#else
+        try {
+            m_impl->child->terminate();
+        } catch (const std::exception& e) {
+            spdlog::warn("ProcessSlice '{}': terminate() failed: {}", m_sliceId, e.what());
+        }
+#endif
+    }
+
+    // Wait up to 2 seconds for graceful exit
     if (!waitForExit(2000)) {
         spdlog::warn("ProcessSlice '{}': force-killing after timeout", m_sliceId);
         try {
@@ -312,7 +511,7 @@ void ProcessSlice::terminate() {
 
     m_state = State::Stopped;
     m_impl->child.reset();
-    stopStderrDrainer();
+    stopControlAndStderr();
     cleanup();
 
     spdlog::info("ProcessSlice '{}': terminated (exit={})", m_sliceId, m_exitCode);
@@ -340,7 +539,7 @@ bool ProcessSlice::waitForExit(uint32_t timeoutMs) {
             }
             return true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
     return false;  // Timed out

@@ -17,7 +17,12 @@ message HostCommand {
     GetStateCommand get_state = 4;
     SetStateCommand set_state = 5;
     LoadPresetCommand load_preset = 6;
+    GetParametersCommand get_parameters = 7;
+    GetPresetsCommand get_presets = 8;
+    SwapGraphCommand swap_graph = 9;
   }
+  string node_id = 10;       // Empty in single-plugin mode; targets a node ID in graph mode
+  uint64 request_id = 11;    // Optional correlation ID echoed in response HostEvent
 }
 
 // Wrapper for all host → server events
@@ -33,7 +38,11 @@ message HostEvent {
     rps.v1.PresetList preset_list = 8;
     LoadPresetResult load_preset_result = 9;
     rps.v1.PresetLoaded preset_loaded = 10;
+    SwapGraphResult swap_graph_result = 11;
+    rps.v1.GuiError gui_error = 12;
   }
+  string node_id = 20;       // Originating node ID in graph mode
+  uint64 request_id = 21;    // Echoed HostCommand.request_id for request/response matching
 }
 
 // ---------------------------------------------------------------------------
@@ -44,6 +53,8 @@ message ShowGuiCommand {}
 message CloseGuiCommand {}
 message CloseSessionCommand {}
 message GetStateCommand {}
+message GetParametersCommand {}
+message GetPresetsCommand {}
 
 message SetStateCommand {
   bytes state_data = 1;
@@ -51,6 +62,10 @@ message SetStateCommand {
 
 message LoadPresetCommand {
   string preset_id = 1;
+}
+
+message SwapGraphCommand {
+  string graph_json = 1;     // Updated subgraph JSON to prepare off-RT and swap atomically
 }
 
 // ---------------------------------------------------------------------------
@@ -75,6 +90,11 @@ message SetStateResult {
 }
 
 message LoadPresetResult {
+  bool success = 1;
+  string error = 2;
+}
+
+message SwapGraphResult {
   bool success = 1;
   string error = 2;
 }

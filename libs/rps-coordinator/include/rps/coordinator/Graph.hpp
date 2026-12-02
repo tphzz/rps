@@ -84,6 +84,13 @@ public:
     std::string addEdge(const std::string& sourceNodeId, uint32_t sourcePort,
                         const std::string& destNodeId, uint32_t destPort);
 
+    /// Connect sourceNode:sourcePort → destNode:destPort using a caller-supplied edge id.
+    /// Preserves serialized edge IDs faithfully and advances the internal counter past
+    /// numeric "e<N>" IDs. Throws on duplicate id or invalid node/port references.
+    std::string addEdgeWithId(const std::string& edgeId,
+                              const std::string& sourceNodeId, uint32_t sourcePort,
+                              const std::string& destNodeId, uint32_t destPort);
+
     /// Remove an edge by id. Throws if not found.
     void removeEdge(const std::string& id);
 

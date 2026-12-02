@@ -3,13 +3,19 @@
 #include <rps/engine/db/DatabaseManager.hpp>
 #include <rps/audio/IAudioDevice.hpp>
 #include <rps/coordinator/GraphNode.hpp>
+#include <rps/coordinator/GraphSerializer.hpp>
 #include <rps/coordinator/ChannelFormat.hpp>
+#include <host.pb.h>
 #include <SDL3/SDL.h>
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
-#include <thread>
+#include <array>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <format>
+#include <fstream>
+#include <thread>
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -18,6 +24,7 @@
 #endif
 #include <boost/filesystem.hpp>
 #include <boost/dll/runtime_symbol_info.hpp>
+#include <boost/json.hpp>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -707,11 +714,48 @@ coordinator::GraphNode protoNodeToGraphNode(const rps::v1::GraphNodeMsg& msg) {
             node = coordinator::createMixerNode(msg.id(), c);
             break;
         }
+        case coordinator::NodeType::ChannelRouter: {
+            coordinator::ChannelRouterNodeConfig c;
+            if (msg.has_router_input_layout()) c.inputLayout = protoToLayout(msg.router_input_layout());
+            if (msg.has_router_output_layout()) c.outputLayout = protoToLayout(msg.router_output_layout());
+            for (uint32_t r : msg.router_routing()) {
+                c.routing.push_back(r);
+            }
+            node = coordinator::createChannelRouterNode(msg.id(), c);
+            break;
+        }
+        case coordinator::NodeType::Downmix: {
+            coordinator::DownmixNodeConfig c;
+            if (msg.has_downmix_input_layout()) c.inputLayout = protoToLayout(msg.downmix_input_layout());
+            if (msg.has_downmix_output_layout()) c.outputLayout = protoToLayout(msg.downmix_output_layout());
+            node = coordinator::createDownmixNode(msg.id(), c);
+            break;
+        }
+        case coordinator::NodeType::SidechainInput: {
+            coordinator::SidechainInputNodeConfig c;
+            if (msg.has_io_layout()) c.layout = protoToLayout(msg.io_layout());
+            c.shmName = msg.shm_name();
+            node = coordinator::createSidechainInputNode(msg.id(), c);
+            break;
+        }
+        case coordinator::NodeType::Delay: {
+            coordinator::DelayNodeConfig c;
+            if (msg.has_delay_layout()) {
+                c.layout = protoToLayout(msg.delay_layout());
+            } else {
+                c.layout = {coordinator::ChannelFormat::Stereo, 2};
+            }
+            c.delaySamples = msg.delay_samples();
+            node = coordinator::createDelayNode(msg.id(), c);
+            break;
+        }
         default:
             throw std::runtime_error(std::format("Node type '{}' not supported via gRPC yet", msg.type()));
     }
 
-    node.latencySamples = msg.latency_samples();
+    if (msg.latency_samples() > 0 || node.type != coordinator::NodeType::Delay) {
+        node.latencySamples = msg.latency_samples();
+    }
     node.sliceHint = msg.slice_hint();
     return node;
 }
@@ -1023,22 +1067,495 @@ grpc::Status RpsServiceImpl::DisconnectNodes(grpc::ServerContext* /*context*/,
     }
 }
 
-grpc::Status RpsServiceImpl::OpenGraphNodeGui(grpc::ServerContext* /*context*/,
+namespace {
+
+std::string base64Encode(const std::string& input) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= input.size()) {
+        uint32_t v = (static_cast<uint8_t>(input[i]) << 16)
+                   | (static_cast<uint8_t>(input[i + 1]) << 8)
+                   | static_cast<uint8_t>(input[i + 2]);
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3F]);
+        out.push_back(kAlphabet[v & 0x3F]);
+        i += 3;
+    }
+    if (i < input.size()) {
+        uint32_t v = static_cast<uint8_t>(input[i]) << 16;
+        if (i + 1 < input.size()) v |= static_cast<uint8_t>(input[i + 1]) << 8;
+        out.push_back(kAlphabet[(v >> 18) & 0x3F]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < input.size() ? kAlphabet[(v >> 6) & 0x3F] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::string base64Decode(const std::string& input) {
+    static constexpr auto kTable = []() {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) {
+            t[static_cast<unsigned char>(alpha[i])] = static_cast<int8_t>(i);
+        }
+        return t;
+    }();
+    std::string out;
+    out.reserve((input.size() / 4) * 3);
+    uint32_t val = 0;
+    int bits = -8;
+    for (unsigned char c : input) {
+        if (c == '=') break;
+        int8_t d = kTable[c];
+        if (d < 0) continue;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<char>((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+coordinator::SlicingStrategy parseStrategy(const std::string& s) {
+    if (s == "default") return coordinator::SlicingStrategy::Default;
+    if (s == "crash_isolation") return coordinator::SlicingStrategy::CrashIsolation;
+    return coordinator::SlicingStrategy::Performance;
+}
+
+std::string strategyToString(coordinator::SlicingStrategy st) {
+    switch (st) {
+        case coordinator::SlicingStrategy::Performance: return "performance";
+        case coordinator::SlicingStrategy::Default: return "default";
+        case coordinator::SlicingStrategy::CrashIsolation: return "crash_isolation";
+    }
+    return "performance";
+}
+
+} // namespace
+
+grpc::Status RpsServiceImpl::OpenGraphNodeGui(grpc::ServerContext* context,
                                                const rps::v1::OpenGraphNodeGuiRequest* request,
-                                               grpc::ServerWriter<rps::v1::PluginEvent>* /*writer*/) {
-    // TODO: Implement per-node GUI hosting within graph mode
-    spdlog::warn("OpenGraphNodeGui: not yet implemented (graph={} node={})",
-                 request->graph_id(), request->node_id());
-    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Per-node GUI not yet implemented");
+                                               grpc::ServerWriter<rps::v1::PluginEvent>* writer) {
+    const auto& graphId = request->graph_id();
+    const auto& nodeId = request->node_id();
+
+    auto slice = m_coordinator.getSliceForNode(graphId, nodeId);
+    if (!slice) {
+        rps::v1::PluginEvent errEvt;
+        errEvt.mutable_gui_error()->set_error("not_found");
+        errEvt.mutable_gui_error()->set_details(
+            std::format("Active node '{}' not found in graph '{}'", nodeId, graphId));
+        writer->Write(errEvt);
+        return grpc::Status::OK;
+    }
+
+    struct GuiEventQueue {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::deque<rps::host::HostEvent> events;
+        bool done = false;
+    };
+    auto queue = std::make_shared<GuiEventQueue>();
+
+    slice->subscribeNodeEvents(nodeId, [queue](const rps::host::HostEvent& evt) {
+        std::lock_guard<std::mutex> lock(queue->mtx);
+        queue->events.push_back(evt);
+        if (evt.has_gui_closed() || evt.has_gui_error()) {
+            queue->done = true;
+        }
+        queue->cv.notify_one();
+    });
+
+    rps::host::HostCommand showCmd;
+    showCmd.set_node_id(nodeId);
+    showCmd.mutable_show_gui();
+    if (!slice->sendCommand(showCmd)) {
+        slice->unsubscribeNodeEvents(nodeId);
+        rps::v1::PluginEvent errEvt;
+        errEvt.mutable_gui_error()->set_error("send_failed");
+        errEvt.mutable_gui_error()->set_details("Failed to send ShowGuiCommand to graph slice");
+        writer->Write(errEvt);
+        return grpc::Status::OK;
+    }
+
+    spdlog::info("OpenGraphNodeGui: streaming events for graph={} node={}", graphId, nodeId);
+
+    bool finished = false;
+    while (!finished && !context->IsCancelled()) {
+        std::deque<rps::host::HostEvent> batch;
+        {
+            std::unique_lock<std::mutex> lock(queue->mtx);
+            queue->cv.wait_for(lock, std::chrono::milliseconds(100), [&]() {
+                return !queue->events.empty() || queue->done;
+            });
+            batch.swap(queue->events);
+            finished = queue->done && batch.empty();
+        }
+
+        for (const auto& evt : batch) {
+            rps::v1::PluginEvent out;
+            if (evt.has_gui_opened()) {
+                *out.mutable_gui_opened() = evt.gui_opened();
+            } else if (evt.has_gui_closed()) {
+                *out.mutable_gui_closed() = evt.gui_closed();
+                finished = true;
+            } else if (evt.has_parameter_list()) {
+                *out.mutable_parameter_list() = evt.parameter_list();
+            } else if (evt.has_parameter_updates()) {
+                *out.mutable_parameter_updates() = evt.parameter_updates();
+            } else if (evt.has_preset_list()) {
+                *out.mutable_preset_list() = evt.preset_list();
+            } else if (evt.has_preset_loaded()) {
+                *out.mutable_preset_loaded() = evt.preset_loaded();
+            } else if (evt.has_gui_error()) {
+                *out.mutable_gui_error() = evt.gui_error();
+                finished = true;
+            } else {
+                continue;
+            }
+
+            if (!writer->Write(out)) {
+                finished = true;
+                break;
+            }
+        }
+
+        if (!slice->isRunning()) {
+            rps::v1::PluginEvent closed;
+            closed.mutable_gui_closed()->set_reason("crash");
+            writer->Write(closed);
+            break;
+        }
+    }
+
+    if (context->IsCancelled()) {
+        rps::host::HostCommand closeCmd;
+        closeCmd.set_node_id(nodeId);
+        closeCmd.mutable_close_gui();
+        slice->sendCommand(closeCmd);
+    }
+    slice->unsubscribeNodeEvents(nodeId);
+    spdlog::info("OpenGraphNodeGui: ended for graph={} node={}", graphId, nodeId);
+    return grpc::Status::OK;
 }
 
 grpc::Status RpsServiceImpl::CloseGraphNodeGui(grpc::ServerContext* /*context*/,
                                                 const rps::v1::CloseGraphNodeGuiRequest* request,
                                                 rps::v1::CloseGraphNodeGuiResponse* /*response*/) {
-    // TODO: Implement per-node GUI close within graph mode
-    spdlog::warn("CloseGraphNodeGui: not yet implemented (graph={} node={})",
-                 request->graph_id(), request->node_id());
-    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Per-node GUI not yet implemented");
+    rps::host::HostCommand cmd;
+    cmd.mutable_close_gui();
+    if (!m_coordinator.sendNodeCommand(request->graph_id(), request->node_id(), std::move(cmd))) {
+        return grpc::Status(grpc::StatusCode::NOT_FOUND,
+                            std::format("Active node '{}' not found in graph '{}'",
+                                        request->node_id(), request->graph_id()));
+    }
+    spdlog::info("CloseGraphNodeGui: graph={} node={}", request->graph_id(), request->node_id());
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::GetGraphNodeState(grpc::ServerContext* /*context*/,
+                                                const rps::v1::GetGraphNodeStateRequest* request,
+                                                rps::v1::GetPluginStateResponse* response) {
+    const auto* graph = m_coordinator.getGraph(request->graph_id());
+    if (!graph) {
+        response->set_success(false);
+        response->set_error(std::format("Graph '{}' not found", request->graph_id()));
+        return grpc::Status::OK;
+    }
+    const auto* node = graph->findNode(request->node_id());
+    std::string fmt = (node && node->pluginConfig) ? node->pluginConfig->format : "";
+
+    rps::host::HostCommand cmd;
+    cmd.mutable_get_state();
+    auto reply = m_coordinator.sendNodeRequest(request->graph_id(), request->node_id(), std::move(cmd));
+    if (!reply || !reply->has_get_state_result()) {
+        response->set_success(false);
+        response->set_error("Failed to query plugin state from active graph slice");
+        return grpc::Status::OK;
+    }
+    const auto& res = reply->get_state_result();
+    response->set_state_data(res.state_data());
+    response->set_format(fmt);
+    response->set_success(res.success());
+    response->set_error(res.error());
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::SetGraphNodeState(grpc::ServerContext* /*context*/,
+                                                const rps::v1::SetGraphNodeStateRequest* request,
+                                                rps::v1::SetPluginStateResponse* response) {
+    rps::host::HostCommand cmd;
+    cmd.mutable_set_state()->set_state_data(request->state_data());
+    auto reply = m_coordinator.sendNodeRequest(request->graph_id(), request->node_id(), std::move(cmd));
+    if (!reply || !reply->has_set_state_result()) {
+        response->set_success(false);
+        response->set_error("Failed to restore plugin state in active graph slice");
+        return grpc::Status::OK;
+    }
+    response->set_success(reply->set_state_result().success());
+    response->set_error(reply->set_state_result().error());
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::LoadGraphNodePreset(grpc::ServerContext* /*context*/,
+                                                  const rps::v1::LoadGraphNodePresetRequest* request,
+                                                  rps::v1::LoadPresetResponse* response) {
+    rps::host::HostCommand cmd;
+    cmd.mutable_load_preset()->set_preset_id(request->preset_id());
+    auto reply = m_coordinator.sendNodeRequest(request->graph_id(), request->node_id(), std::move(cmd));
+    if (!reply || !reply->has_load_preset_result()) {
+        response->set_success(false);
+        response->set_error("Failed to load preset in active graph slice");
+        return grpc::Status::OK;
+    }
+    response->set_success(reply->load_preset_result().success());
+    response->set_error(reply->load_preset_result().error());
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::GetGraphNodeParameters(grpc::ServerContext* /*context*/,
+                                                     const rps::v1::GetGraphNodeParametersRequest* request,
+                                                     rps::v1::ParameterList* response) {
+    rps::host::HostCommand cmd;
+    cmd.mutable_get_parameters();
+    auto reply = m_coordinator.sendNodeRequest(request->graph_id(), request->node_id(), std::move(cmd));
+    if (!reply || !reply->has_parameter_list()) {
+        return grpc::Status(grpc::StatusCode::NOT_FOUND,
+                            std::format("Failed to query parameters for node '{}' in graph '{}'",
+                                        request->node_id(), request->graph_id()));
+    }
+    *response = reply->parameter_list();
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::GetGraphNodePresets(grpc::ServerContext* /*context*/,
+                                                  const rps::v1::GetGraphNodePresetsRequest* request,
+                                                  rps::v1::PresetList* response) {
+    rps::host::HostCommand cmd;
+    cmd.mutable_get_presets();
+    auto reply = m_coordinator.sendNodeRequest(request->graph_id(), request->node_id(), std::move(cmd));
+    if (!reply || !reply->has_preset_list()) {
+        return grpc::Status(grpc::StatusCode::NOT_FOUND,
+                            std::format("Failed to query presets for node '{}' in graph '{}'",
+                                        request->node_id(), request->graph_id()));
+    }
+    *response = reply->preset_list();
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::SaveGraph(grpc::ServerContext* /*context*/,
+                                        const rps::v1::SaveGraphRequest* request,
+                                        rps::v1::SaveGraphResponse* response) {
+    namespace json = boost::json;
+    try {
+        const auto& graphId = request->graph_id();
+        auto info = m_coordinator.getGraphInfo(graphId);
+        auto topoJsonStr = m_coordinator.serializeGraph(graphId);
+        auto topoVal = json::parse(topoJsonStr);
+
+        json::object root;
+        root["version"] = 1;
+        root["name"] = info.name;
+        root["strategy"] = strategyToString(info.strategy);
+        root["graph"] = topoVal.as_object().at("graph");
+
+        json::object pluginStates;
+        uint32_t savedCount = 0;
+
+        if (info.state == coordinator::GraphState::Active) {
+            if (const auto* graph = m_coordinator.getGraph(graphId)) {
+                std::vector<std::pair<std::string, std::string>> pluginNodes;
+                for (const auto& [nid, node] : graph->nodes()) {
+                    if (node.type == coordinator::NodeType::Plugin && node.pluginConfig) {
+                        pluginNodes.emplace_back(nid, node.pluginConfig->format);
+                    }
+                }
+                for (const auto& [nid, fmt] : pluginNodes) {
+                    rps::host::HostCommand cmd;
+                    cmd.mutable_get_state();
+                    auto reply = m_coordinator.sendNodeRequest(graphId, nid, std::move(cmd));
+                    if (reply && reply->has_get_state_result() && reply->get_state_result().success()) {
+                        json::object stObj;
+                        stObj["format"] = fmt;
+                        stObj["stateBase64"] = base64Encode(reply->get_state_result().state_data());
+                        pluginStates[nid] = std::move(stObj);
+                        ++savedCount;
+                    }
+                }
+            }
+        }
+        root["pluginStates"] = std::move(pluginStates);
+
+        std::string serialized = json::serialize(root);
+        if (!request->file_path().empty()) {
+            std::ofstream ofs(request->file_path(), std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                response->set_success(false);
+                response->set_error("Failed to open file for writing: " + request->file_path());
+                return grpc::Status::OK;
+            }
+            ofs << serialized;
+        }
+
+        response->set_success(true);
+        response->set_graph_json(std::move(serialized));
+        response->set_saved_plugin_states(savedCount);
+        spdlog::info("SaveGraph: graph={} saved_plugin_states={}", graphId, savedCount);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::LoadGraph(grpc::ServerContext* /*context*/,
+                                        const rps::v1::LoadGraphRequest* request,
+                                        rps::v1::LoadGraphResponse* response) {
+    namespace json = boost::json;
+    std::string graphId;
+    try {
+        std::string payload = request->graph_json();
+        if (payload.empty() && !request->file_path().empty()) {
+            std::ifstream ifs(request->file_path(), std::ios::binary);
+            if (!ifs) {
+                response->set_success(false);
+                response->set_error("Failed to open file for reading: " + request->file_path());
+                return grpc::Status::OK;
+            }
+            payload.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        if (payload.empty()) {
+            response->set_success(false);
+            response->set_error("No graph_json or file_path provided");
+            return grpc::Status::OK;
+        }
+
+        auto rootVal = json::parse(payload);
+        const auto& root = rootVal.as_object();
+
+        graphId = m_coordinator.deserializeGraph(payload);
+        if (root.contains("name") && root.at("name").is_string()) {
+            m_coordinator.setGraphName(graphId, json::value_to<std::string>(root.at("name")));
+        }
+
+        std::string stratStr = request->strategy();
+        if (stratStr.empty() && root.contains("strategy") && root.at("strategy").is_string()) {
+            stratStr = json::value_to<std::string>(root.at("strategy"));
+        }
+
+        uint32_t restoredStates = 0;
+        uint32_t sliceCount = 0;
+        if (request->activate()) {
+            m_coordinator.activateGraph(graphId, parseStrategy(stratStr));
+            sliceCount = m_coordinator.getGraphInfo(graphId).sliceCount;
+
+            if (root.contains("pluginStates") && root.at("pluginStates").is_object()) {
+                for (const auto& kv : root.at("pluginStates").as_object()) {
+                    std::string nodeId(kv.key().data(), kv.key().size());
+                    if (!kv.value().is_object()) continue;
+                    const auto& stObj = kv.value().as_object();
+                    if (!stObj.contains("stateBase64") || !stObj.at("stateBase64").is_string()) continue;
+                    std::string rawState = base64Decode(
+                        json::value_to<std::string>(stObj.at("stateBase64")));
+
+                    rps::host::HostCommand cmd;
+                    cmd.mutable_set_state()->set_state_data(std::move(rawState));
+                    auto reply = m_coordinator.sendNodeRequest(graphId, nodeId, std::move(cmd));
+                    if (reply && reply->has_set_state_result() && reply->set_state_result().success()) {
+                        ++restoredStates;
+                    } else {
+                        spdlog::warn("LoadGraph: failed to restore state for node '{}'", nodeId);
+                    }
+                }
+            }
+        }
+
+        response->set_graph_id(graphId);
+        response->set_success(true);
+        response->set_slice_count(sliceCount);
+        response->set_restored_plugin_states(restoredStates);
+        spdlog::info("LoadGraph: graph={} activated={} slices={} restored_states={}",
+                     graphId, request->activate(), sliceCount, restoredStates);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        if (!graphId.empty()) {
+            try { m_coordinator.destroyGraph(graphId); } catch (...) {}
+        }
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::SwapGraphLive(grpc::ServerContext* /*context*/,
+                                            const rps::v1::SwapGraphLiveRequest* request,
+                                            rps::v1::SwapGraphLiveResponse* response) {
+    try {
+        auto updated = coordinator::GraphSerializer::fromJson(request->graph_json());
+        m_coordinator.swapActiveGraph(request->graph_id(), std::move(updated));
+        response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::SetNodeGain(grpc::ServerContext* /*context*/,
+                                          const rps::v1::SetNodeGainRequest* request,
+                                          rps::v1::SetNodeGainResponse* response) {
+    try {
+        const auto& graphId = request->graph_id();
+        const auto& nodeId = request->node_id();
+        auto info = m_coordinator.getGraphInfo(graphId);
+        auto* graph = m_coordinator.getGraph(graphId);
+        if (!graph) {
+            response->set_success(false);
+            response->set_error(std::format("Graph '{}' not found", graphId));
+            return grpc::Status::OK;
+        }
+
+        if (info.state == coordinator::GraphState::Active) {
+            // Clone graph, mutate GainNode off-RT, and hot-swap atomically
+            auto updated = coordinator::GraphSerializer::fromJson(m_coordinator.serializeGraph(graphId));
+            auto* node = updated.findNodeMut(nodeId);
+            if (!node || node->type != coordinator::NodeType::Gain || !node->gainConfig) {
+                response->set_success(false);
+                response->set_error(std::format("Gain node '{}' not found in graph '{}'", nodeId, graphId));
+                return grpc::Status::OK;
+            }
+            node->gainConfig->gain = request->gain();
+            node->gainConfig->mute = request->mute();
+            node->gainConfig->bypass = request->bypass();
+            m_coordinator.swapActiveGraph(graphId, std::move(updated));
+        } else {
+            auto* node = graph->findNodeMut(nodeId);
+            if (!node || node->type != coordinator::NodeType::Gain || !node->gainConfig) {
+                response->set_success(false);
+                response->set_error(std::format("Gain node '{}' not found in graph '{}'", nodeId, graphId));
+                return grpc::Status::OK;
+            }
+            node->gainConfig->gain = request->gain();
+            node->gainConfig->mute = request->mute();
+            node->gainConfig->bypass = request->bypass();
+        }
+        response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
 }
 
 } // namespace rps::server

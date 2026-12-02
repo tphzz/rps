@@ -463,3 +463,85 @@ TEST(Coordinator_MultiSliceOutOfProcess_DiamondTwoBridges) {
     rps::audio::SharedAudioRing::remove(b0Name);
     rps::audio::SharedAudioRing::remove(b1Name);
 }
+
+// ---------------------------------------------------------------------------
+// Slice 5: Live dynamic mutation (atomic off-RT hot-swap with crossfade)
+// ---------------------------------------------------------------------------
+
+TEST(Coordinator_LiveSwap_ActiveSingleSlice) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::cout << "  [SKIP] rps-pluginhost binary not found for live-swap test\n";
+        return;
+    }
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+
+    constexpr uint32_t kBlockSize = 128;
+    constexpr uint32_t kChannels = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kChannels};
+
+    auto gId = coord.createGraph({48000, kBlockSize});
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    coord.addNode(gId, createGainNode("gain", {stereo, 0.5f, false, false}));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gId, "in", 0, "gain", 0);
+    coord.connectNodes(gId, "gain", 0, "out", 0);
+
+    coord.activateGraph(gId, SlicingStrategy::Performance);
+    auto* ring = coord.getAudioRing(gId);
+    ASSERT_TRUE(ring != nullptr);
+
+    std::vector<float> inBlock(kBlockSize * kChannels, 0.8f);
+    std::vector<float> outBlock(kBlockSize * kChannels, 0.0f);
+
+    auto roundTrip = [&]() {
+        ASSERT_TRUE(ring->writeInputBlock(inBlock.data()));
+        bool got = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ring->waitForOutput(std::chrono::milliseconds(50)) &&
+                ring->readOutputBlock(outBlock.data())) {
+                got = true;
+                break;
+            }
+            ASSERT_TRUE(coord.isGraphRunning(gId));
+        }
+        ASSERT_TRUE(got);
+    };
+
+    // Before live swap: 0.8 * 0.5 == 0.4
+    roundTrip();
+    for (float s : outBlock) {
+        ASSERT_NEAR(s, 0.4f, 1e-5f);
+    }
+
+    // Build mutated topology: in -> gain(0.25) -> gain2(0.5) -> out (expected 0.1)
+    Graph updated({48000, kBlockSize});
+    updated.addNode(createInputNode("in", {stereo, ""}));
+    updated.addNode(createGainNode("gain", {stereo, 0.25f, false, false}));
+    updated.addNode(createGainNode("gain2", {stereo, 0.5f, false, false}));
+    updated.addNode(createOutputNode("out", {stereo, ""}));
+    updated.addEdge("in", 0, "gain", 0);
+    updated.addEdge("gain", 0, "gain2", 0);
+    updated.addEdge("gain2", 0, "out", 0);
+
+    // Hot-swap WITHOUT deactivating!
+    coord.swapActiveGraph(gId, std::move(updated));
+    ASSERT_TRUE(coord.isGraphRunning(gId));
+    ASSERT_EQ(coord.getGraphInfo(gId).nodeCount, 4u);
+
+    // First block after swap has 64-sample linear crossfade from 0.4 -> 0.1, ending at 0.1
+    roundTrip();
+    ASSERT_TRUE(outBlock[0] > 0.1f && outBlock[0] < 0.4f);
+    ASSERT_NEAR(outBlock.back(), 0.1f, 1e-5f);
+
+    // Second block after swap is steady-state 0.1 across all samples
+    roundTrip();
+    for (float s : outBlock) {
+        ASSERT_NEAR(s, 0.1f, 1e-5f);
+    }
+
+    coord.deactivateGraph(gId);
+}

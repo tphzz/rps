@@ -136,6 +136,42 @@ public:
                                    const rps::v1::CloseGraphNodeGuiRequest* request,
                                    rps::v1::CloseGraphNodeGuiResponse* response) override;
 
+    grpc::Status GetGraphNodeState(grpc::ServerContext* context,
+                                   const rps::v1::GetGraphNodeStateRequest* request,
+                                   rps::v1::GetPluginStateResponse* response) override;
+
+    grpc::Status SetGraphNodeState(grpc::ServerContext* context,
+                                   const rps::v1::SetGraphNodeStateRequest* request,
+                                   rps::v1::SetPluginStateResponse* response) override;
+
+    grpc::Status LoadGraphNodePreset(grpc::ServerContext* context,
+                                     const rps::v1::LoadGraphNodePresetRequest* request,
+                                     rps::v1::LoadPresetResponse* response) override;
+
+    grpc::Status GetGraphNodeParameters(grpc::ServerContext* context,
+                                        const rps::v1::GetGraphNodeParametersRequest* request,
+                                        rps::v1::ParameterList* response) override;
+
+    grpc::Status GetGraphNodePresets(grpc::ServerContext* context,
+                                     const rps::v1::GetGraphNodePresetsRequest* request,
+                                     rps::v1::PresetList* response) override;
+
+    grpc::Status SaveGraph(grpc::ServerContext* context,
+                           const rps::v1::SaveGraphRequest* request,
+                           rps::v1::SaveGraphResponse* response) override;
+
+    grpc::Status LoadGraph(grpc::ServerContext* context,
+                           const rps::v1::LoadGraphRequest* request,
+                           rps::v1::LoadGraphResponse* response) override;
+
+    grpc::Status SwapGraphLive(grpc::ServerContext* context,
+                               const rps::v1::SwapGraphLiveRequest* request,
+                               rps::v1::SwapGraphLiveResponse* response) override;
+
+    grpc::Status SetNodeGain(grpc::ServerContext* context,
+                             const rps::v1::SetNodeGainRequest* request,
+                             rps::v1::SetNodeGainResponse* response) override;
+
     // Called by main to set the server pointer for shutdown
     void setServer(grpc::Server* server);
 

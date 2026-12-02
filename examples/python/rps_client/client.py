@@ -329,6 +329,102 @@ class RpsClient:
             rps_pb2.DestroyChainRequest(graph_id=graph_id)
         )
 
+    # -- Per-node graph control & session persistence (Phases 10 & 11D) --
+
+    def open_graph_node_gui(self, graph_id: str, node_id: str):
+        """Stream PluginEvent messages while a graph node GUI is open."""
+        return self._stub.OpenGraphNodeGui(
+            rps_pb2.OpenGraphNodeGuiRequest(graph_id=graph_id, node_id=node_id)
+        )
+
+    def close_graph_node_gui(self, graph_id: str, node_id: str):
+        """Request closing a graph node's plugin GUI."""
+        return self._stub.CloseGraphNodeGui(
+            rps_pb2.CloseGraphNodeGuiRequest(graph_id=graph_id, node_id=node_id)
+        )
+
+    def get_graph_node_state(self, graph_id: str, node_id: str):
+        """Get opaque plugin state blob for a plugin node in an active graph."""
+        return self._stub.GetGraphNodeState(
+            rps_pb2.GetGraphNodeStateRequest(graph_id=graph_id, node_id=node_id)
+        )
+
+    def set_graph_node_state(self, graph_id: str, node_id: str, state_data: bytes):
+        """Restore opaque plugin state blob for a plugin node in an active graph."""
+        return self._stub.SetGraphNodeState(
+            rps_pb2.SetGraphNodeStateRequest(
+                graph_id=graph_id, node_id=node_id, state_data=state_data
+            )
+        )
+
+    def load_graph_node_preset(self, graph_id: str, node_id: str, preset_id: str):
+        """Load a preset on a plugin node inside an active graph."""
+        return self._stub.LoadGraphNodePreset(
+            rps_pb2.LoadGraphNodePresetRequest(
+                graph_id=graph_id, node_id=node_id, preset_id=preset_id
+            )
+        )
+
+    def get_graph_node_parameters(self, graph_id: str, node_id: str):
+        """List parameters for a plugin node in an active graph."""
+        return self._stub.GetGraphNodeParameters(
+            rps_pb2.GetGraphNodeParametersRequest(graph_id=graph_id, node_id=node_id)
+        )
+
+    def get_graph_node_presets(self, graph_id: str, node_id: str):
+        """List presets for a plugin node in an active graph."""
+        return self._stub.GetGraphNodePresets(
+            rps_pb2.GetGraphNodePresetsRequest(graph_id=graph_id, node_id=node_id)
+        )
+
+    def save_graph(self, graph_id: str, file_path: str = ""):
+        """Save graph topology + live plugin states to portable JSON (and optional file)."""
+        return self._stub.SaveGraph(
+            rps_pb2.SaveGraphRequest(graph_id=graph_id, file_path=file_path)
+        )
+
+    def load_graph(
+        self,
+        graph_json: str = "",
+        file_path: str = "",
+        activate: bool = True,
+        strategy: str = "",
+    ):
+        """Load graph topology + plugin states from JSON string or file."""
+        return self._stub.LoadGraph(
+            rps_pb2.LoadGraphRequest(
+                graph_json=graph_json,
+                file_path=file_path,
+                activate=activate,
+                strategy=strategy,
+            )
+        )
+
+    def swap_graph_live(self, graph_id: str, graph_json: str):
+        """Atomically hot-swap an active graph's topology off the audio thread."""
+        return self._stub.SwapGraphLive(
+            rps_pb2.SwapGraphLiveRequest(graph_id=graph_id, graph_json=graph_json)
+        )
+
+    def set_node_gain(
+        self,
+        graph_id: str,
+        node_id: str,
+        gain: float,
+        mute: bool = False,
+        bypass: bool = False,
+    ):
+        """Update a GainNode's gain/mute/bypass live (hot-swapping if graph is active)."""
+        return self._stub.SetNodeGain(
+            rps_pb2.SetNodeGainRequest(
+                graph_id=graph_id,
+                node_id=node_id,
+                gain=gain,
+                mute=mute,
+                bypass=bypass,
+            )
+        )
+
     def __enter__(self):
         self.connect()
         return self

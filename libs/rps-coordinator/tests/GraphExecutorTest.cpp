@@ -1,5 +1,7 @@
 #include "TestFramework.hpp"
+#include "AllocationGuard.hpp"
 #include <atomic>
+#include <cmath>
 #include <thread>
 #include <rps/coordinator/GraphExecutor.hpp>
 #include <rps/coordinator/Graph.hpp>
@@ -608,6 +610,129 @@ TEST(GraphExecutor_ParallelWaves_MultiBlock) {
                     ASSERT_NEAR(outputs.at("out").channel(channel)[sample], value * 8.0f, 1e-5);
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: Speaker-layout-aware ITU-R BS.775-3 downmix tests
+// ---------------------------------------------------------------------------
+
+TEST(GraphExecutor_Downmix_51ToStereo_ITU) {
+    // 5.1 layout: 0:L, 1:C, 2:R, 3:LFE, 4:Ls, 5:Rs
+    // ITU-R BS.775-3: L_out = L + 0.7071*C + 0.7071*Ls, R_out = R + 0.7071*C + 0.7071*Rs (LFE omitted)
+    ChannelLayout layout51{ChannelFormat::Surround_5_1, 6};
+    Graph g(Graph::Config{48000, kBlockSize});
+    g.addNode(createInputNode("in", {layout51, ""}));
+    g.addNode(createDownmixNode("dm", {layout51, stereoLayout()}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "dm", 0);
+    g.addEdge("dm", 0, "out", 0);
+
+    GraphExecutor exec;
+    exec.prepare(g);
+
+    AudioBuffer inBuf(6, kBlockSize);
+    for (uint32_t s = 0; s < kBlockSize; ++s) {
+        inBuf.channel(0)[s] = 1.0f;  // L
+        inBuf.channel(1)[s] = 0.5f;  // C
+        inBuf.channel(2)[s] = 0.25f; // R
+        inBuf.channel(3)[s] = 9.0f;  // LFE (must be excluded)
+        inBuf.channel(4)[s] = 0.2f;  // Ls
+        inBuf.channel(5)[s] = 0.4f;  // Rs
+    }
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", std::move(inBuf));
+    auto outputs = makeOutputMap(2);
+
+    {
+        rps::test::ScopedNoAlloc noAlloc;
+        exec.processBlock(inputs, outputs);
+        ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
+    }
+
+    const float kInvSqrt2 = 0.70710678f;
+    const float expL = 1.0f + kInvSqrt2 * 0.5f + kInvSqrt2 * 0.2f;
+    const float expR = 0.25f + kInvSqrt2 * 0.5f + kInvSqrt2 * 0.4f;
+    for (uint32_t s = 0; s < kBlockSize; ++s) {
+        ASSERT_NEAR(outputs.at("out").channel(0)[s], expL, 1e-5f);
+        ASSERT_NEAR(outputs.at("out").channel(1)[s], expR, 1e-5f);
+    }
+}
+
+TEST(GraphExecutor_Downmix_StereoToMono_ITU) {
+    ChannelLayout mono{ChannelFormat::Mono, 1};
+    Graph g(Graph::Config{48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createDownmixNode("dm", {stereoLayout(), mono}));
+    g.addNode(createOutputNode("out", {mono, ""}));
+    g.addEdge("in", 0, "dm", 0);
+    g.addEdge("dm", 0, "out", 0);
+
+    GraphExecutor exec;
+    exec.prepare(g);
+
+    AudioBuffer inBuf(2, kBlockSize);
+    for (uint32_t s = 0; s < kBlockSize; ++s) {
+        inBuf.channel(0)[s] = 0.6f;
+        inBuf.channel(1)[s] = 0.4f;
+    }
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", std::move(inBuf));
+    auto outputs = makeOutputMap(1);
+
+    exec.processBlock(inputs, outputs);
+    const float expected = 0.70710678f * (0.6f + 0.4f);
+    for (uint32_t s = 0; s < kBlockSize; ++s) {
+        ASSERT_NEAR(outputs.at("out").channel(0)[s], expected, 1e-5f);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: Verified zero-allocation RT hot path (serial & parallel)
+// ---------------------------------------------------------------------------
+
+TEST(GraphExecutor_ZeroAlloc_SerialAndParallel) {
+    // Build a diamond graph exercising Input, Gain, Delay, ChannelRouter, Mixer, Plugin, Output
+    Graph g(Graph::Config{48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createGainNode("gA", {stereoLayout(), 0.5f, false, false}));
+    g.addNode(createDelayNode("dA", {stereoLayout(), 4}));
+    g.addNode(createChannelRouterNode("rB", {stereoLayout(), stereoLayout(), {1, 0}}));
+    g.addNode(createPluginNode("pB", {"noop.vst3", "vst3"}, stereoLayout()));
+    g.addNode(createMixerNode("mix", {stereoLayout(), 2, {1.0f, 1.0f}}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+
+    g.addEdge("in", 0, "gA", 0);
+    g.addEdge("gA", 0, "dA", 0);
+    g.addEdge("in", 0, "rB", 0);
+    g.addEdge("rB", 0, "pB", 0);
+    g.addEdge("dA", 0, "mix", 0);
+    g.addEdge("pB", 0, "mix", 1);
+    g.addEdge("mix", 0, "out", 0);
+
+    for (bool parallel : {false, true}) {
+        GraphExecutor exec;
+        exec.setParallelEnabled(parallel);
+        if (parallel) exec.setThreadCount(2);
+        exec.prepare(g, [](const std::string&, const AudioBuffer& in, AudioBuffer& out) -> bool {
+            out.copyFrom(in);
+            return true;
+        });
+        ASSERT_EQ(exec.isParallel(), parallel);
+
+        std::unordered_map<std::string, AudioBuffer> inputs;
+        inputs.emplace("in", makeTestBuffer(0.5f));
+        auto outputs = makeOutputMap(2);
+
+        // Warm up once, then enforce zero heap allocations across 32 consecutive blocks
+        exec.processBlock(inputs, outputs);
+        {
+            rps::test::ScopedNoAlloc noAlloc;
+            for (int b = 0; b < 32; ++b) {
+                exec.processBlock(inputs, outputs);
+            }
+            ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
         }
     }
 }

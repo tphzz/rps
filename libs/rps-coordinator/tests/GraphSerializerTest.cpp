@@ -130,3 +130,31 @@ TEST(Serializer_RestoredGraphIsValid) {
     auto result = restored.validate();
     ASSERT_TRUE(result.valid);
 }
+
+TEST(Serializer_RoundTrip_DelayNode_AndPreservesEdgeIds) {
+    Graph g(Graph::Config{48000, 128});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createDelayNode("dly", {stereoLayout(), 37}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdgeWithId("e42", "in", 0, "dly", 0);
+    g.addEdgeWithId("custom_edge_out", "dly", 0, "out", 0);
+
+    auto json = GraphSerializer::toJson(g);
+    auto restored = GraphSerializer::fromJson(json);
+
+    const auto* dly = restored.findNode("dly");
+    ASSERT_TRUE(dly != nullptr);
+    ASSERT_EQ(dly->type, NodeType::Delay);
+    ASSERT_TRUE(dly->delayConfig.has_value());
+    ASSERT_EQ(dly->delayConfig->delaySamples, 37u);
+    ASSERT_EQ(dly->latencySamples, 37u);
+
+    ASSERT_EQ(restored.edges().size(), 2u);
+    ASSERT_EQ(restored.edges()[0].id, "e42");
+    ASSERT_EQ(restored.edges()[1].id, "custom_edge_out");
+
+    // Subsequent auto-generated edge IDs must not collide with restored "e42"
+    restored.addNode(createGainNode("g2", {stereoLayout(), 1.0f, false, false}));
+    auto nextId = restored.addEdge("in", 0, "g2", 0);
+    ASSERT_EQ(nextId, "e43");
+}

@@ -106,6 +106,21 @@ service RpsService {
 
   // Close a plugin GUI for a specific node within a graph.
   rpc CloseGraphNodeGui(CloseGraphNodeGuiRequest) returns (CloseGraphNodeGuiResponse);
+
+  // Per-node plugin state, preset, and parameter control within an active graph.
+  rpc GetGraphNodeState(GetGraphNodeStateRequest) returns (GetPluginStateResponse);
+  rpc SetGraphNodeState(SetGraphNodeStateRequest) returns (SetPluginStateResponse);
+  rpc LoadGraphNodePreset(LoadGraphNodePresetRequest) returns (LoadPresetResponse);
+  rpc GetGraphNodeParameters(GetGraphNodeParametersRequest) returns (ParameterList);
+  rpc GetGraphNodePresets(GetGraphNodePresetsRequest) returns (PresetList);
+
+  // Graph session persistence (Phase 10): save/load topology, configs, and all plugin state blobs.
+  rpc SaveGraph(SaveGraphRequest) returns (SaveGraphResponse);
+  rpc LoadGraph(LoadGraphRequest) returns (LoadGraphResponse);
+
+  // Live dynamic mutation (Slice 5): atomic off-RT graph swap & live gain updates.
+  rpc SwapGraphLive(SwapGraphLiveRequest) returns (SwapGraphLiveResponse);
+  rpc SetNodeGain(SetNodeGainRequest) returns (SetNodeGainResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +535,19 @@ message GraphNodeMsg {
   ChannelLayoutMsg mixer_output_layout = 40;
   uint32 mixer_num_inputs = 41;
   repeated float mixer_input_gains = 42;
+
+  // ChannelRouter config (type="channel_router")
+  ChannelLayoutMsg router_input_layout = 50;
+  ChannelLayoutMsg router_output_layout = 51;
+  repeated uint32 router_routing = 52;
+
+  // Downmix config (type="downmix")
+  ChannelLayoutMsg downmix_input_layout = 60;
+  ChannelLayoutMsg downmix_output_layout = 61;
+
+  // Delay config (type="delay")
+  ChannelLayoutMsg delay_layout = 70;
+  uint32 delay_samples = 71;
 }
 
 message CreateGraphRequest {
@@ -690,3 +718,84 @@ message CloseGraphNodeGuiRequest {
 }
 
 message CloseGraphNodeGuiResponse {}
+
+// ---------------------------------------------------------------------------
+// Per-node graph control & session persistence messages (Phases 10 & 11D)
+// ---------------------------------------------------------------------------
+
+message GetGraphNodeStateRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message SetGraphNodeStateRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bytes state_data = 3;
+}
+
+message LoadGraphNodePresetRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  string preset_id = 3;
+}
+
+message GetGraphNodeParametersRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message GetGraphNodePresetsRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message SaveGraphRequest {
+  string graph_id = 1;
+  string file_path = 2;           // Optional: also write JSON snapshot to this file
+}
+
+message SaveGraphResponse {
+  bool success = 1;
+  string error = 2;
+  string graph_json = 3;          // Portable JSON envelope (topology + plugin states)
+  uint32 saved_plugin_states = 4; // Number of plugin node state blobs captured
+}
+
+message LoadGraphRequest {
+  string graph_json = 1;          // Portable JSON envelope (from SaveGraph)
+  string file_path = 2;           // Alternative: read JSON envelope from this file
+  bool activate = 3;              // If true, activate graph and restore live plugin states
+  string strategy = 4;            // Optional override ("performance", "default", "crash_isolation")
+}
+
+message LoadGraphResponse {
+  string graph_id = 1;
+  bool success = 2;
+  string error = 3;
+  uint32 slice_count = 4;
+  uint32 restored_plugin_states = 5;
+}
+
+message SwapGraphLiveRequest {
+  string graph_id = 1;
+  string graph_json = 2;          // Updated GraphSerializer JSON to prepare off-RT & hot-swap
+}
+
+message SwapGraphLiveResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeGainRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  float gain = 3;
+  bool mute = 4;
+  bool bypass = 5;
+}
+
+message SetNodeGainResponse {
+  bool success = 1;
+  string error = 2;
+}

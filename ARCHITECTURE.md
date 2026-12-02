@@ -511,9 +511,9 @@ This rule exists because:
 
 ### 9.2 How It's Enforced
 
-- **Structural**: All buffers and lookup tables are built in `prepare()` (which is called once, outside the audio loop). The `process*Node()` methods only copy, add, and multiply floats.
+- **Structural**: All buffers, circular delay lines, and lookup tables are built in `prepare()` (outside the audio loop). The `process*Node()` methods only copy, add, multiply, and index pre-allocated memory.
 - **API contract**: `processOutputNode` throws if the output buffer wasn't pre-allocated. Callers must be correct — no silent fallback allocations.
-- **Planned (Phase 4 verification)**: A debug-build RAII guard that overrides `operator new` to `assert(false)` during `processBlock()`. This catches regressions deterministically in CI.
+- **Automated CI verification**: `rps-coordinator-tests` overrides global `operator new`/`new[]` with a `ScopedNoAlloc` guard (`tests/AllocationGuard.hpp`) around `GraphExecutor::processBlock()` to verify zero heap allocations across all node types in both serial and parallel execution modes.
 
 ### 9.3 64-Bit Summing
 
@@ -594,27 +594,28 @@ This is transparent to the client — they see a unified graph. Slicing is an in
 
 ---
 
-## 12. Future Architecture (Phases 9–11)
+## 12. Advanced Graph Engine Capabilities (Phases 8–11)
 
 ### 12.1 Plugin Delay Compensation (Phase 9)
 
-Some plugins (linear-phase EQs, look-ahead limiters) introduce latency. In a diamond graph where one path has a high-latency plugin and another has zero latency, the signals arrive at the mixer at different times, causing phase cancellation.
+Plugins such as linear-phase EQs and look-ahead limiters introduce processing latency. In parallel/diamond topologies, `PdcInserter` runs automatically after plugin latencies are queried:
+1. Traverses the validated DAG in deterministic topological order (`computeWavefronts()`).
+2. At any multi-input convergence node (e.g. `MixerNode`), computes the maximum cumulative incoming latency.
+3. Splices a zero-allocation circular-buffer `DelayNode` onto every shorter branch so all parallel signals arrive phase-aligned.
+4. `GraphExecutor` also implements speaker-layout-aware ITU-R BS.775-3 downmix matrices (`processDownmixNode`) with 64-bit accumulation.
 
-PDC solves this with a `PdcInserter` algorithm:
-1. For each `MixerNode`, compute the latency of every path to each input.
-2. Find the maximum latency path.
-3. Insert a `DelayNode` (circular buffer, zero allocation) on shorter paths to compensate.
-4. Revalidate the graph.
+### 12.2 Control Plane, Per-Node GUI & Session Persistence (Phases 10 & 11D)
 
-> **Note**: PDC assumes the graph is a DAG (no feedback loops). Graph validation enforces this.
+Each `ProcessSlice` attaches a bidirectional `StdioPipeConnection` control channel (`--control-pipe`, using `node_id` and `request_id` routing in `host.proto`) alongside the shared-memory audio data plane:
+- **Thread separation**: `GraphWorkerMain` runs the real-time audio loop on a dedicated P-core thread while keeping the main thread (pinned to E-cores) available for control commands and native SDL3/plugin GUI event loops.
+- **Per-node RPCs**: `OpenGraphNodeGui`, `CloseGraphNodeGui`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets` route transparently to the slice owning `node_id` across both single-slice and multi-slice graphs.
+- **Session persistence**: `SaveGraph` / `LoadGraph` serialize a portable JSON envelope containing graph metadata, strategy, full topology (preserving edge IDs), node/PDC configs, and base64-encoded opaque plugin state blobs queried live from active worker slices.
 
-### 12.2 State Persistence (Phase 10)
+### 12.3 Live Dynamic Mutation
 
-`SaveGraph` / `LoadGraph` gRPC RPCs will serialize the complete graph: topology, all plugin state blobs, node configurations, and PDC delay values. Sessions can be stored in SQLite or as standalone JSON files.
-
-### 12.3 Per-Node GUI (Phase 11)
-
-Graph mode will support opening/closing individual plugin GUIs within a running graph session. GUI threads will be pinned to E-cores (Phase 6 integration) since plugin GUIs are not real-time critical.
+`Coordinator::swapActiveGraph` (exposed via `SwapGraphLive` and `SetNodeGain` gRPC RPCs) mutates active single-slice graphs without tearing down audio:
+1. New plugins and the updated `GraphExecutor` + PDC plan are prepared completely off the audio thread.
+2. The RT audio thread checks a single atomic flag at block boundaries, swaps in the new plan with a 64-sample linear crossfade, and hands the retired plan and removed plugins back to the control thread for off-RT cleanup.
 
 ---
 

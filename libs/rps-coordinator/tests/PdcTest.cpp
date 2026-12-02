@@ -1,0 +1,220 @@
+#include "TestFramework.hpp"
+#include "AllocationGuard.hpp"
+#include <rps/coordinator/PdcInserter.hpp>
+#include <rps/coordinator/GraphExecutor.hpp>
+#include <rps/coordinator/LatencyCalculator.hpp>
+
+#include <deque>
+#include <vector>
+
+using namespace rps::coordinator;
+
+namespace {
+
+ChannelLayout stereo() {
+    return {ChannelFormat::Stereo, 2};
+}
+
+} // namespace
+
+TEST(DelayNode_ExactSampleDelay_AcrossBlocks) {
+    constexpr uint32_t kBlockSize = 8;
+    constexpr uint32_t kDelay = 11; // Spans > 1 block
+
+    Graph g({48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    g.addNode(createDelayNode("dly", {stereo(), kDelay}));
+    g.addNode(createOutputNode("out", {stereo(), ""}));
+    g.addEdge("in", 0, "dly", 0);
+    g.addEdge("dly", 0, "out", 0);
+
+    GraphExecutor exec;
+    exec.prepare(g);
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", AudioBuffer(2, kBlockSize));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("out", AudioBuffer(2, kBlockSize));
+
+    std::vector<float> capturedL;
+    std::vector<float> capturedR;
+
+    // Feed impulse at global sample 3 (block 0, sample 3)
+    for (uint32_t b = 0; b < 4; ++b) {
+        inputs.at("in").clear();
+        if (b == 0) {
+            inputs.at("in").channel(0)[3] = 1.0f;
+            inputs.at("in").channel(1)[3] = -0.5f;
+        }
+        outputs.at("out").clear();
+        {
+            rps::test::ScopedNoAlloc noAlloc;
+            exec.processBlock(inputs, outputs);
+            ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
+        }
+        for (uint32_t s = 0; s < kBlockSize; ++s) {
+            capturedL.push_back(outputs.at("out").channel(0)[s]);
+            capturedR.push_back(outputs.at("out").channel(1)[s]);
+        }
+    }
+
+    // Impulse must arrive at exact sample 3 + 11 = 14
+    for (size_t i = 0; i < capturedL.size(); ++i) {
+        float expL = (i == 14) ? 1.0f : 0.0f;
+        float expR = (i == 14) ? -0.5f : 0.0f;
+        ASSERT_NEAR(capturedL[i], expL, 1e-6f);
+        ASSERT_NEAR(capturedR[i], expR, 1e-6f);
+    }
+}
+
+TEST(DelayNode_ZeroDelay_Passthrough) {
+    constexpr uint32_t kBlockSize = 8;
+    Graph g({48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    g.addNode(createDelayNode("dly", {stereo(), 0}));
+    g.addNode(createOutputNode("out", {stereo(), ""}));
+    g.addEdge("in", 0, "dly", 0);
+    g.addEdge("dly", 0, "out", 0);
+
+    GraphExecutor exec;
+    exec.prepare(g);
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", AudioBuffer(2, kBlockSize));
+    inputs.at("in").channel(0)[2] = 0.75f;
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("out", AudioBuffer(2, kBlockSize));
+
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[2], 0.75f, 1e-6f);
+}
+
+TEST(PdcInserter_AsymmetricDiamond_ImpulseAligned) {
+    // Parallel diamond:
+    //   in -> plugA (10 samples latency) -> mix:0 -> out
+    //   in -> gainB (0 samples latency)  -> mix:1 -> out
+    // PdcInserter must splice a 10-sample DelayNode between gainB and mix:1.
+    constexpr uint32_t kBlockSize = 8;
+    constexpr uint32_t kPluginLatency = 10;
+
+    Graph g({48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    auto pA = createPluginNode("plugA", {"lat.vst3", "vst3"}, stereo());
+    pA.latencySamples = kPluginLatency;
+    g.addNode(std::move(pA));
+    g.addNode(createGainNode("gainB", {stereo(), 1.0f, false, false}));
+    g.addNode(createMixerNode("mix", {stereo(), 2, {1.0f, 1.0f}}));
+    g.addNode(createOutputNode("out", {stereo(), ""}));
+
+    g.addEdge("in", 0, "plugA", 0);
+    g.addEdge("in", 0, "gainB", 0);
+    g.addEdge("plugA", 0, "mix", 0);
+    g.addEdge("gainB", 0, "mix", 1);
+    g.addEdge("mix", 0, "out", 0);
+
+    auto pdc = PdcInserter::insert(g);
+    ASSERT_EQ(pdc.insertedCount, 1u);
+    ASSERT_EQ(pdc.maxOutputLatency, kPluginLatency);
+    ASSERT_TRUE(g.validate().valid);
+
+    // Simulate plugA's 10-sample internal delay in a zero-alloc ring buffer
+    std::vector<float> plugRingL(kPluginLatency, 0.0f);
+    std::vector<float> plugRingR(kPluginLatency, 0.0f);
+    uint32_t plugPos = 0;
+
+    GraphExecutor exec;
+    exec.setParallelEnabled(false);
+    exec.prepare(g, [&](const std::string& nodeId, const AudioBuffer& in, AudioBuffer& out) -> bool {
+        if (nodeId != "plugA") return false;
+        for (uint32_t s = 0; s < in.blockSize(); ++s) {
+            out.channel(0)[s] = plugRingL[plugPos];
+            out.channel(1)[s] = plugRingR[plugPos];
+            plugRingL[plugPos] = in.channel(0)[s];
+            plugRingR[plugPos] = in.channel(1)[s];
+            if (++plugPos == kPluginLatency) plugPos = 0;
+        }
+        return true;
+    });
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", AudioBuffer(2, kBlockSize));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("out", AudioBuffer(2, kBlockSize));
+
+    std::vector<float> outStream;
+    for (uint32_t b = 0; b < 4; ++b) {
+        inputs.at("in").clear();
+        if (b == 0) {
+            inputs.at("in").channel(0)[2] = 1.0f;
+            inputs.at("in").channel(1)[2] = 1.0f;
+        }
+        outputs.at("out").clear();
+        exec.processBlock(inputs, outputs);
+        for (uint32_t s = 0; s < kBlockSize; ++s) {
+            outStream.push_back(outputs.at("out").channel(0)[s]);
+        }
+    }
+
+    // Both branches arrive simultaneously at sample 2 + 10 = 12, summing to 2.0 (zero comb/echo!)
+    for (size_t i = 0; i < outStream.size(); ++i) {
+        float expected = (i == 12) ? 2.0f : 0.0f;
+        ASSERT_NEAR(outStream[i], expected, 1e-6f);
+    }
+}
+
+TEST(PdcInserter_EqualLatency_NoOp) {
+    Graph g({48000, 128});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    auto pA = createPluginNode("pA", {"a.vst3", "vst3"}, stereo());
+    pA.latencySamples = 64;
+    auto pB = createPluginNode("pB", {"b.vst3", "vst3"}, stereo());
+    pB.latencySamples = 64;
+    g.addNode(std::move(pA));
+    g.addNode(std::move(pB));
+    g.addNode(createMixerNode("mix", {stereo(), 2, {1.0f, 1.0f}}));
+    g.addNode(createOutputNode("out", {stereo(), ""}));
+
+    g.addEdge("in", 0, "pA", 0);
+    g.addEdge("in", 0, "pB", 0);
+    g.addEdge("pA", 0, "mix", 0);
+    g.addEdge("pB", 0, "mix", 1);
+    g.addEdge("mix", 0, "out", 0);
+
+    auto pdc = PdcInserter::insert(g);
+    ASSERT_EQ(pdc.insertedCount, 0u);
+    ASSERT_EQ(pdc.maxOutputLatency, 64u);
+}
+
+TEST(PdcInserter_CascadedMixers_AlignsAllStages) {
+    // Stage 1: pA (32) + dry (0) -> mix1 (max = 32; inserts 32-sample delay on dry)
+    // Stage 2: mix1 -> pC (16, total 48) + direct (0) -> mix2 (max = 48; inserts 48-sample delay on direct)
+    Graph g({48000, 128});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    auto pA = createPluginNode("pA", {"a.vst3", "vst3"}, stereo());
+    pA.latencySamples = 32;
+    auto pC = createPluginNode("pC", {"c.vst3", "vst3"}, stereo());
+    pC.latencySamples = 16;
+    g.addNode(std::move(pA));
+    g.addNode(std::move(pC));
+    g.addNode(createGainNode("dry", {stereo(), 1.0f, false, false}));
+    g.addNode(createGainNode("direct", {stereo(), 1.0f, false, false}));
+    g.addNode(createMixerNode("mix1", {stereo(), 2, {1.0f, 1.0f}}));
+    g.addNode(createMixerNode("mix2", {stereo(), 2, {1.0f, 1.0f}}));
+    g.addNode(createOutputNode("out", {stereo(), ""}));
+
+    g.addEdge("in", 0, "pA", 0);
+    g.addEdge("in", 0, "dry", 0);
+    g.addEdge("pA", 0, "mix1", 0);
+    g.addEdge("dry", 0, "mix1", 1);
+    g.addEdge("mix1", 0, "pC", 0);
+    g.addEdge("in", 0, "direct", 0);
+    g.addEdge("pC", 0, "mix2", 0);
+    g.addEdge("direct", 0, "mix2", 1);
+    g.addEdge("mix2", 0, "out", 0);
+
+    auto pdc = PdcInserter::insert(g);
+    ASSERT_EQ(pdc.insertedCount, 2u);
+    ASSERT_EQ(pdc.maxOutputLatency, 48u);
+    ASSERT_TRUE(g.validate().valid);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "out"), 48u);
+}

@@ -110,8 +110,13 @@ private:
     /// Points into m_portBuffers. Eliminates all string formatting from the hot path.
     std::unordered_map<std::string, AudioBuffer*> m_nodeOutputBuffer;
 
-    /// Scratch buffer for mixing
-    AudioBuffer m_scratchBuffer;
+    /// Pre-allocated circular delay buffers for DelayNodes (zero allocations in processBlock).
+    struct DelayState {
+        std::vector<std::vector<float>> channelRings;
+        uint32_t delaySamples = 0;
+        uint32_t writePos = 0;
+    };
+    std::unordered_map<std::string, DelayState> m_delayStates;
 
     /// Parallel execution configuration
     bool m_parallelEnabled = true;     // User setting
@@ -155,6 +160,7 @@ private:
     void processPluginNode(const GraphNode& node);
     void processChannelRouterNode(const GraphNode& node);
     void processDownmixNode(const GraphNode& node);
+    void processDelayNode(const GraphNode& node);
 
     /// O(1) lookup: get the upstream output buffer for a node's input port.
     AudioBuffer* getInputBuffer(const std::string& nodeId, uint32_t portIndex);

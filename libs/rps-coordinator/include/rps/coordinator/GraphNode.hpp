@@ -24,6 +24,7 @@ enum class NodeType : uint32_t {
     Receive         = 7,   // Reads audio from shared memory written by a Send
     SidechainInput  = 8,   // External sidechain audio source
     Gain            = 9,   // Per-channel gain / mute / bypass
+    Delay           = 10,  // Fixed sample delay (used for PDC phase alignment)
 };
 
 /// Convert NodeType to string for serialization.
@@ -121,6 +122,12 @@ struct GainNodeConfig {
     bool          bypass = false;
 };
 
+/// Configuration for a DelayNode (fixed sample delay line for PDC).
+struct DelayNodeConfig {
+    ChannelLayout layout;
+    uint32_t      delaySamples = 0;
+};
+
 // ---------------------------------------------------------------------------
 // GraphNode — a node in the processing graph
 // ---------------------------------------------------------------------------
@@ -147,6 +154,7 @@ struct GraphNode {
     std::optional<ReceiveNodeConfig>        receiveConfig;
     std::optional<SidechainInputNodeConfig> sidechainInputConfig;
     std::optional<GainNodeConfig>           gainConfig;
+    std::optional<DelayNodeConfig>          delayConfig;
 
     // Latency reported by this node in samples (set after plugin is loaded)
     uint32_t latencySamples = 0;
@@ -168,5 +176,6 @@ GraphNode createSendNode(const std::string& id, const SendNodeConfig& config);
 GraphNode createReceiveNode(const std::string& id, const ReceiveNodeConfig& config);
 GraphNode createSidechainInputNode(const std::string& id, const SidechainInputNodeConfig& config);
 GraphNode createGainNode(const std::string& id, const GainNodeConfig& config);
+GraphNode createDelayNode(const std::string& id, const DelayNodeConfig& config);
 
 } // namespace rps::coordinator

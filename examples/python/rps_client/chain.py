@@ -233,6 +233,20 @@ def run_chain(
                 _do_disconnect(client, args)
             elif cmd == "remove-node":
                 _do_remove_node(client, args)
+            elif cmd == "open-gui":
+                _do_open_gui(client, args)
+            elif cmd == "close-gui":
+                _do_close_gui(client, args)
+            elif cmd == "params":
+                _do_node_params(client, args)
+            elif cmd == "presets":
+                _do_node_presets(client, args)
+            elif cmd == "load-preset":
+                _do_load_node_preset(client, args)
+            elif cmd == "save-graph":
+                _do_save_graph(client, args)
+            elif cmd == "load-graph":
+                _do_load_graph(client, args)
             # -- Audio commands (require --audio flag) --
             elif cmd in ("send-audio-grpc", "send-audio"):
                 if not enable_audio:
@@ -303,6 +317,15 @@ def _print_help(enable_audio: bool = False) -> None:
     console.print("  connect <id|name> <src>:<port> <dst>:<port>")
     console.print("  disconnect <id|name> <edge_id>")
     console.print("  remove-node <id|name> <node_id>")
+    console.print("[bold dim]  Node Control (active graph):[/bold dim]")
+    console.print("  open-gui <id|name> <node_id>   — Open native plugin GUI for node")
+    console.print("  close-gui <id|name> <node_id>  — Close plugin GUI for node")
+    console.print("  params <id|name> <node_id>     — List node parameters")
+    console.print("  presets <id|name> <node_id>    — List node presets")
+    console.print("  load-preset <id|name> <node_id> <preset_id>")
+    console.print("[bold dim]  Persistence:[/bold dim]")
+    console.print("  save-graph <id|name> <file.json>")
+    console.print("  load-graph <file.json> [strategy]")
     console.print("[bold dim]  Session:[/bold dim]")
     console.print("  quit                           — Exit")
 
@@ -716,3 +739,146 @@ def _interactive_select_plugins(
     if not selected:
         console.print("[dim]No plugins selected.[/dim]")
     return selected or []
+
+
+def _do_open_gui(client: RpsClient, args: str) -> None:
+    tokens = args.split()
+    if len(tokens) < 2:
+        console.print("[dim]Usage: open-gui <graph_id|name> <node_id>[/dim]")
+        return
+    gid, node_id = _resolve(tokens[0]), tokens[1]
+
+    def _stream_gui():
+        try:
+            for evt in client.open_graph_node_gui(gid, node_id):
+                which = evt.WhichOneof("event")
+                if which == "gui_opened":
+                    o = evt.gui_opened
+                    console.print(
+                        f"  [green]✓ GUI opened[/green] {node_id}: "
+                        f"{o.plugin_name} ({o.width}x{o.height})"
+                    )
+                elif which == "gui_closed":
+                    console.print(
+                        f"  [dim]GUI closed[/dim] {node_id} ({evt.gui_closed.reason})"
+                    )
+                elif which == "gui_error":
+                    console.print(
+                        f"  [red]✗ GUI error[/red] {node_id}: "
+                        f"{evt.gui_error.error} — {evt.gui_error.details}"
+                    )
+        except Exception as e:
+            console.print(f"  [red]✗ GUI stream error:[/red] {e}")
+
+    threading.Thread(target=_stream_gui, daemon=True).start()
+
+
+def _do_close_gui(client: RpsClient, args: str) -> None:
+    tokens = args.split()
+    if len(tokens) < 2:
+        console.print("[dim]Usage: close-gui <graph_id|name> <node_id>[/dim]")
+        return
+    gid, node_id = _resolve(tokens[0]), tokens[1]
+    try:
+        client.close_graph_node_gui(gid, node_id)
+        console.print(f"  [green]✓ Requested GUI close[/green] for {node_id}")
+    except Exception as e:
+        console.print(f"  [red]✗ Failed:[/red] {e}")
+
+
+def _do_node_params(client: RpsClient, args: str) -> None:
+    tokens = args.split()
+    if len(tokens) < 2:
+        console.print("[dim]Usage: params <graph_id|name> <node_id>[/dim]")
+        return
+    gid, node_id = _resolve(tokens[0]), tokens[1]
+    try:
+        plist = client.get_graph_node_parameters(gid, node_id)
+        table = Table(title=f"Parameters: {node_id} ({len(plist.parameters)})")
+        table.add_column("ID", style="dim")
+        table.add_column("Name")
+        table.add_column("Value", justify="right")
+        table.add_column("Display")
+        for p in plist.parameters[:40]:
+            table.add_row(p.id, p.name, f"{p.current_value:.4f}", p.display_text)
+        console.print(table)
+        if len(plist.parameters) > 40:
+            console.print(f"  [dim]... and {len(plist.parameters) - 40} more[/dim]")
+    except Exception as e:
+        console.print(f"  [red]✗ Failed:[/red] {e}")
+
+
+def _do_node_presets(client: RpsClient, args: str) -> None:
+    tokens = args.split()
+    if len(tokens) < 2:
+        console.print("[dim]Usage: presets <graph_id|name> <node_id>[/dim]")
+        return
+    gid, node_id = _resolve(tokens[0]), tokens[1]
+    try:
+        plist = client.get_graph_node_presets(gid, node_id)
+        table = Table(title=f"Presets: {node_id} ({len(plist.presets)})")
+        table.add_column("ID", style="dim")
+        table.add_column("Name")
+        table.add_column("Category")
+        for p in plist.presets[:40]:
+            table.add_row(p.id, p.name, p.category)
+        console.print(table)
+        if len(plist.presets) > 40:
+            console.print(f"  [dim]... and {len(plist.presets) - 40} more[/dim]")
+    except Exception as e:
+        console.print(f"  [red]✗ Failed:[/red] {e}")
+
+
+def _do_load_node_preset(client: RpsClient, args: str) -> None:
+    tokens = args.split(None, 2)
+    if len(tokens) < 3:
+        console.print("[dim]Usage: load-preset <graph_id|name> <node_id> <preset_id>[/dim]")
+        return
+    gid, node_id, preset_id = _resolve(tokens[0]), tokens[1], tokens[2]
+    try:
+        res = client.load_graph_node_preset(gid, node_id, preset_id)
+        if res.success:
+            console.print(f"  [green]✓ Loaded preset[/green] '{preset_id}' on {node_id}")
+        else:
+            console.print(f"  [red]✗ Failed:[/red] {res.error}")
+    except Exception as e:
+        console.print(f"  [red]✗ Failed:[/red] {e}")
+
+
+def _do_save_graph(client: RpsClient, args: str) -> None:
+    tokens = _parse_paths(args)
+    if len(tokens) < 2:
+        console.print("[dim]Usage: save-graph <graph_id|name> <file.json>[/dim]")
+        return
+    gid, filepath = _resolve(tokens[0]), tokens[1]
+    try:
+        res = client.save_graph(gid, file_path=filepath)
+        if res.success:
+            console.print(
+                f"  [green]✓ Saved[/green] {gid} -> {filepath} "
+                f"({res.saved_plugin_states} plugin state(s))"
+            )
+        else:
+            console.print(f"  [red]✗ Save failed:[/red] {res.error}")
+    except Exception as e:
+        console.print(f"  [red]✗ Save failed:[/red] {e}")
+
+
+def _do_load_graph(client: RpsClient, args: str) -> None:
+    tokens = _parse_paths(args)
+    if not tokens:
+        console.print("[dim]Usage: load-graph <file.json> [strategy][/dim]")
+        return
+    filepath = tokens[0]
+    strategy = tokens[1] if len(tokens) > 1 else ""
+    try:
+        res = client.load_graph(file_path=filepath, activate=True, strategy=strategy)
+        if res.success:
+            console.print(
+                f"  [green]✓ Loaded[/green] {res.graph_id} "
+                f"(slices={res.slice_count}, restored_states={res.restored_plugin_states})"
+            )
+        else:
+            console.print(f"  [red]✗ Load failed:[/red] {res.error}")
+    except Exception as e:
+        console.print(f"  [red]✗ Load failed:[/red] {e}")

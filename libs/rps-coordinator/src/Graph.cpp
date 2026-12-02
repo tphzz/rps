@@ -61,6 +61,20 @@ std::vector<std::string> Graph::nodeIds() const {
 
 std::string Graph::addEdge(const std::string& sourceNodeId, uint32_t sourcePort,
                             const std::string& destNodeId, uint32_t destPort) {
+    auto edgeId = std::format("e{}", m_nextEdgeId++);
+    return addEdgeWithId(edgeId, sourceNodeId, sourcePort, destNodeId, destPort);
+}
+
+std::string Graph::addEdgeWithId(const std::string& edgeId,
+                                  const std::string& sourceNodeId, uint32_t sourcePort,
+                                  const std::string& destNodeId, uint32_t destPort) {
+    if (edgeId.empty()) {
+        throw std::invalid_argument("Edge id must not be empty");
+    }
+    if (std::ranges::any_of(m_edges, [&](const Edge& e) { return e.id == edgeId; })) {
+        throw std::invalid_argument(std::format("Edge '{}' already exists in graph", edgeId));
+    }
+
     auto* src = findNode(sourceNodeId);
     if (!src) {
         throw std::invalid_argument(
@@ -82,7 +96,22 @@ std::string Graph::addEdge(const std::string& sourceNodeId, uint32_t sourcePort,
             std::format("Destination node '{}' has no input port {}", destNodeId, destPort));
     }
 
-    auto edgeId = std::format("e{}", m_nextEdgeId++);
+    // Keep auto-generated "e<N>" counter strictly ahead of any restored numeric edge IDs
+    if (edgeId.size() > 1 && edgeId[0] == 'e') {
+        uint32_t parsed = 0;
+        bool allDigits = true;
+        for (size_t i = 1; i < edgeId.size(); ++i) {
+            if (edgeId[i] < '0' || edgeId[i] > '9') {
+                allDigits = false;
+                break;
+            }
+            parsed = parsed * 10u + static_cast<uint32_t>(edgeId[i] - '0');
+        }
+        if (allDigits && parsed >= m_nextEdgeId) {
+            m_nextEdgeId = parsed + 1;
+        }
+    }
+
     m_edges.push_back(Edge{edgeId, sourceNodeId, sourcePort, destNodeId, destPort});
     return edgeId;
 }

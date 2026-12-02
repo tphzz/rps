@@ -27,7 +27,13 @@ std::vector<AudioDeviceInfo> Sdl3AudioDevice::enumerateDevices() {
 
             const char* name = SDL_GetAudioDeviceName(ids[i]);
             info.name = name ? name : "Unknown";
-            info.maxOutputChannels = 2;
+            SDL_AudioSpec devSpec{};
+            int sampleFrames = 0;
+            if (SDL_GetAudioDeviceFormat(ids[i], &devSpec, &sampleFrames) && devSpec.channels > 0) {
+                info.maxOutputChannels = static_cast<uint32_t>(devSpec.channels);
+            } else {
+                info.maxOutputChannels = 2;
+            }
             info.maxInputChannels = 0;
             info.isDefault = (i == 0);
             devices.push_back(std::move(info));
@@ -69,8 +75,31 @@ bool Sdl3AudioDevice::open(const AudioDeviceConfig& config,
     spec.format = SDL_AUDIO_F32;
     spec.channels = static_cast<int>(config.numOutputChannels);
 
+    SDL_AudioDeviceID targetDeviceId = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (!config.deviceId.empty()) {
+        bool matched = false;
+        int count = 0;
+        auto* ids = SDL_GetAudioPlaybackDevices(&count);
+        if (ids) {
+            for (int i = 0; i < count; ++i) {
+                std::string idStr = std::to_string(ids[i]);
+                const char* devName = SDL_GetAudioDeviceName(ids[i]);
+                if (config.deviceId == idStr || (devName && config.deviceId == devName)) {
+                    targetDeviceId = ids[i];
+                    matched = true;
+                    break;
+                }
+            }
+            SDL_free(ids);
+        }
+        if (!matched) {
+            spdlog::warn("SDL3AudioDevice: requested device '{}' not found; falling back to default playback device",
+                         config.deviceId);
+        }
+    }
+
     m_stream = SDL_OpenAudioDeviceStream(
-        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+        targetDeviceId,
         &spec,
         sdlAudioCallback,
         this

@@ -3,6 +3,7 @@ add_library(rps-coordinator STATIC
     src/GraphNode.cpp
     src/Graph.cpp
     src/LatencyCalculator.cpp
+    src/PdcInserter.cpp
     src/GraphSerializer.cpp
     src/AudioBuffer.cpp
     src/GraphExecutor.cpp
@@ -36,6 +37,7 @@ if(RPS_BUILD_COORDINATOR_TESTS)
         tests/ChannelFormatTest.cpp
         tests/GraphTest.cpp
         tests/LatencyTest.cpp
+        tests/PdcTest.cpp
         tests/GraphSerializerTest.cpp
         tests/AudioBufferTest.cpp
         tests/GraphExecutorTest.cpp

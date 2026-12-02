@@ -89,7 +89,7 @@ Clang warning suppressions for VST3 SDK code and headers use `CheckCXXCompilerFl
 
 SQLite consumers use `SQLite3::SQLite3`; configuration supplies an alias on CMake versions older than 4.3. This keeps the 3.22 minimum while avoiding the deprecated target name on newer CMake releases.
 
-The existing `RPS_BUILD_COORDINATOR_TESTS` option defaults to `ON`. The coordinator suite is registered as `rps-coordinator-tests` with CTest and has a 120-second timeout. Use `ctest --test-dir <build-dir> -C Release --output-on-failure --no-tests=error`; disable the option to omit both the executable and registration. Export compile commands when configuring Ninja builds for clang-tidy checks.
+The existing `RPS_BUILD_COORDINATOR_TESTS` option defaults to `ON` and builds/registers four CTest suites: `rps-coordinator-tests` (120s timeout), `rps-audio-tests`, `rps-ipc-tests`, and `rps-engine-tests` (60s timeout each). Use `ctest --test-dir <build-dir> -C Release --output-on-failure --no-tests=error`; disable the option to omit all test executables and registrations. Export compile commands when configuring Ninja builds for clang-tidy checks.
 
 Parallel wave completion uses a worker count guarded by the same mutex as the completion wait. Every worker acknowledges each generation after leaving its task loop, including workers that claimed no task. This prevents missed notifications and reuse of state while workers still access the preceding wave. The regression suite exercises consecutive 8/8/4/4-node waves over changing input blocks with 1, 2, and 8 workers. The runner flushes a `[RUN]` line before each test so timeout logs identify the active test.
 
@@ -138,9 +138,9 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 - `libs/rps-coordinator/`: **Graph-based audio engine**:
   - `Graph.hpp/.cpp`: Graph model with typed nodes, edges, ports, channel layouts. Topological sort and wavefront computation.
   - `GraphExecutor.hpp/.cpp`: Parallel wavefront executor with generation-counter thread pool. Zero-allocation hot path via pre-computed O(1) buffer lookups.
-  - `Coordinator.hpp/.cpp`, `GraphSlicer.hpp/.cpp`, & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager and deterministic multi-process slicer. Supports `Performance` (single isolated `rps-pluginhost` worker), `Default` (`sliceHint`-grouped slices), and `CrashIsolation` (one process per `PluginNode`) strategies, rejecting cyclic slice assignments before spawn. Creates a shared external I/O `SharedAudioRing` plus per-boundary `SendNode`/`ReceiveNode` bridge rings, captures child `stderr` diagnostics per slice, and proxies graph-mode `StreamAudio` transparently through the external ring with worker-health monitoring.
-  - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Loads plugins with SEH protection, propagates plugin-reported latencies to `LatencyCalculator` and external `Output` `SharedAudioRing` headers, opens all referenced external and bridge rings, pre-allocates all buffers, pins to P-cores, and runs a zero-allocation multi-endpoint audio loop.
-  - `LatencyCalculator.hpp/.cpp`: Per-output latency tracking through the graph.
+  - `Coordinator.hpp/.cpp`, `GraphSlicer.hpp/.cpp`, & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager, deterministic multi-process slicer, and per-slice protobuf control plane. Supports `Performance`, `Default` (`sliceHint`-grouped), and `CrashIsolation` (one process per `PluginNode`) strategies, rejecting cyclic slice assignments before spawn. Creates a shared external I/O `SharedAudioRing` plus per-boundary `SendNode`/`ReceiveNode` bridge rings, attaches a `StdioPipeConnection` control channel for per-node GUI/state/preset/parameter control and off-RT live graph hot-swaps, captures child `stderr` diagnostics, and proxies graph-mode `StreamAudio` with worker-health monitoring.
+  - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Loads plugins with SEH protection, runs `PdcInserter` for automatic parallel-branch delay compensation, runs the zero-allocation multi-endpoint audio loop on a dedicated P-core RT thread (with atomic block-boundary crossfaded live swaps), and runs control/native-GUI event loops on the E-core main thread.
+  - `LatencyCalculator.hpp/.cpp` & `PdcInserter.hpp/.cpp`: Per-output cumulative latency tracking and automatic circular-buffer `DelayNode` insertion for phase-aligned mixing.
 
 #### Applications
 - `apps/rps-standalone/`: Standalone CLI wrapper. A thin `main.cpp` (~100 lines) that parses CLI args into `ScanConfig` and calls `ScanEngine::runScan()`.
@@ -449,19 +449,20 @@ Audio commands (require `--audio` flag):
 
 ---
 
-## 4. Next Steps
+## 4. Graph Engine Status & Next Steps
 
-The audio engine is currently at Phase 6 (CPU Topology Awareness) of the graph-based multi-plugin hosting plan (see `plans/rps-pluginhost-graph.md`). Remaining phases:
+Phases 1–11 of the graph-based out-of-process audio engine are implemented and covered by CTest (`rps-coordinator-tests`, `rps-audio-tests`, `rps-ipc-tests`, `rps-engine-tests`):
 
-1. **Phase 7: Multi-Process Graph Slicing** — Split large graphs across multiple `rps-pluginhost` worker processes for vendor isolation and crash containment. SendNode/ReceiveNode bridged by SharedAudioRing.
-2. **Phase 8: Dynamic Graph Mutation** — Add/remove/reconfigure nodes and edges in a running graph without stopping audio. Lockfree reader-writer handoff.
-3. **Phase 9: Plugin Delay Compensation (PDC)** — Automatic DelayNode insertion to align paths with different latencies at mixer inputs.
-4. **Phase 10: Session Persistence** — Save/load complete graph state (topology + all plugin state blobs) via gRPC.
-5. **Phase 11: Per-Node GUI** — Open/close individual plugin GUIs within a running graph session.
+1. **Multi-Process Graph Slicing (Phase 7)**: Deterministic `GraphSlicer` (`Performance`, `Default`, `CrashIsolation`), `SendNode`/`ReceiveNode` `SharedAudioRing` bridges, cycle detection, and per-slice `stderr` diagnostics.
+2. **Live Dynamic Mutation (Phase 8 Live)**: Off-RT preparation and atomic block-boundary graph swap (`SwapGraphLive`, `SetNodeGain`) with 64-sample linear crossfade and off-RT plan/plugin retirement.
+3. **Plugin Delay Compensation & DSP Fidelity (Phase 9)**: Automatic `PdcInserter` + zero-allocation circular-buffer `DelayNode`, ITU-R BS.775-3 speaker-layout-aware downmix matrices, and `ScopedNoAlloc` RT allocation traps in CTest.
+4. **Session Persistence (Phase 10)**: `SaveGraph` / `LoadGraph` gRPC RPCs serializing complete graph topology, edge IDs, strategy, and base64-encoded live plugin state blobs.
+5. **Per-Node Control & GUI (Phase 11)**: Bidirectional `StdioPipeConnection` control plane per `ProcessSlice` powering `OpenGraphNodeGui`, `CloseGraphNodeGui`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets`.
 
-Other goals:
-- **OS-Specific Scanners**: AU (macOS), LV2 (Linux/Windows) scanner implementations.
+Remaining long-term goals:
+- **Remote Low-Latency Audio**: Optional UDP transport alongside gRPC `StreamAudio` for LAN/remote hosting.
 - **Authentication**: Optional TLS/token auth for remote gRPC connections.
+- **Additional Plugin Hosting Formats**: Extend `rps-pluginhost` beyond VST3/CLAP (e.g., AU on macOS, LV2 on Linux).
 
 ## Distribution validation
 

@@ -141,6 +141,40 @@ public:
     /// Return diagnostic summary (slice IDs and recent stderr) for any non-running slices.
     std::string getSliceDiagnostics(const std::string& graphId) const;
 
+    // -- Per-node control plane (Phases 10 & 11D) --
+
+    /// Look up the ProcessSlice owning @p nodeId in an active out-of-process graph.
+    std::shared_ptr<ProcessSlice> getSliceForNode(const std::string& graphId,
+                                                  const std::string& nodeId) const;
+
+    /// Send a fire-and-forget HostCommand to the slice owning @p nodeId.
+    bool sendNodeCommand(const std::string& graphId,
+                         const std::string& nodeId,
+                         rps::host::HostCommand cmd);
+
+    /// Send a request HostCommand to the slice owning @p nodeId and await its reply.
+    std::optional<rps::host::HostEvent> sendNodeRequest(const std::string& graphId,
+                                                        const std::string& nodeId,
+                                                        rps::host::HostCommand cmd,
+                                                        uint32_t timeoutMs = 10000);
+
+    /// Subscribe to streaming HostEvents for @p nodeId on its owning slice.
+    bool subscribeNodeEvents(const std::string& graphId,
+                             const std::string& nodeId,
+                             ProcessSlice::EventCallback cb);
+
+    /// Unsubscribe from streaming HostEvents for @p nodeId.
+    void unsubscribeNodeEvents(const std::string& graphId, const std::string& nodeId);
+
+    // -- Live dynamic mutation (Slice 5) --
+
+    /// Replace an active single-slice graph's topology atomically off the audio thread.
+    /// Validates @p updatedGraph, prepares the new execution plan in the worker process
+    /// (with linear crossfade at the next block boundary), and commits it if successful.
+    /// Throws std::runtime_error on validation failure or worker rejection (leaving the
+    /// currently running graph intact).
+    void swapActiveGraph(const std::string& graphId, Graph updatedGraph);
+
 private:
     struct ManagedGraph {
         Graph                       graph;
@@ -151,7 +185,8 @@ private:
         SliceResult                 sliceResult;
         std::string                 audioShmName; // External SHM audio ring name (out-of-process)
         std::unique_ptr<rps::audio::SharedAudioRing> audioRing;  // External I/O ring
-        std::vector<ProcessSlice>   slices;       // Child rps-pluginhost processes
+        std::vector<std::shared_ptr<ProcessSlice>> slices;       // Child rps-pluginhost processes
+        std::unordered_map<std::string, size_t> nodeToSlice;     // nodeId -> index into slices
         std::vector<std::unique_ptr<rps::audio::SharedAudioRing>> bridges;  // Inter-slice bridges
     };
 

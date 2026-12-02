@@ -48,6 +48,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC"
 endif()
 
 # Register tests from subdirectories without introducing a second test option.
+option(RPS_BUILD_COORDINATOR_TESTS "Build RPS unit tests" ON)
 enable_testing()
 
 # MSVC global flags (applied to ALL targets, including third-party):

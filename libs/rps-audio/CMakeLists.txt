@@ -14,3 +14,16 @@ target_link_libraries(rps-audio
         rps_warnings
         spdlog::spdlog
 )
+
+if(RPS_BUILD_COORDINATOR_TESTS)
+    add_executable(rps-audio-tests
+        tests/SharedAudioRingTest.cpp
+    )
+    target_link_libraries(rps-audio-tests
+        PRIVATE
+            rps-audio
+            rps_warnings
+    )
+    add_test(NAME rps-audio-tests COMMAND rps-audio-tests)
+    set_tests_properties(rps-audio-tests PROPERTIES TIMEOUT 60)
+endif()

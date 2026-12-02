@@ -135,6 +135,12 @@ json::object nodeToJson(const GraphNode& node) {
                 config["bypass"] = node.gainConfig->bypass;
             }
             break;
+        case NodeType::Delay:
+            if (node.delayConfig) {
+                config["layout"] = layoutToJson(node.delayConfig->layout);
+                config["delaySamples"] = static_cast<int64_t>(node.delayConfig->delaySamples);
+            }
+            break;
     }
     obj["config"] = std::move(config);
     return obj;
@@ -269,6 +275,18 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
             return node;
         }
+        case NodeType::Delay: {
+            DelayNodeConfig c;
+            if (config.contains("layout")) c.layout = layoutFromJson(config.at("layout").as_object());
+            if (config.contains("delaySamples")) {
+                c.delaySamples = static_cast<uint32_t>(config.at("delaySamples").as_int64());
+            }
+            auto node = createDelayNode(id, c);
+            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
+            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
+            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            return node;
+        }
     }
     throw std::runtime_error(std::format("Unhandled node type: '{}'", typeStr));
 }
@@ -345,6 +363,13 @@ Graph GraphSerializer::fromJson(const std::string& jsonStr) {
             auto srcPort = static_cast<uint32_t>(edgeObj.at("sourcePort").as_int64());
             auto dstId = json::value_to<std::string>(edgeObj.at("destNodeId"));
             auto dstPort = static_cast<uint32_t>(edgeObj.at("destPort").as_int64());
+            if (edgeObj.contains("id")) {
+                auto edgeId = json::value_to<std::string>(edgeObj.at("id"));
+                if (!edgeId.empty()) {
+                    graph.addEdgeWithId(edgeId, srcId, srcPort, dstId, dstPort);
+                    continue;
+                }
+            }
             graph.addEdge(srcId, srcPort, dstId, dstPort);
         }
     }

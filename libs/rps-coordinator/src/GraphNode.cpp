@@ -23,6 +23,7 @@ constexpr std::array kNodeTypeTable = {
     NodeTypeEntry{NodeType::Receive,        "receive"},
     NodeTypeEntry{NodeType::SidechainInput, "sidechain_input"},
     NodeTypeEntry{NodeType::Gain,           "gain"},
+    NodeTypeEntry{NodeType::Delay,          "delay"},
 };
 
 PortDescriptor makePort(uint32_t index, PortDirection dir, const ChannelLayout& layout) {
@@ -160,6 +161,17 @@ GraphNode createGainNode(const std::string& id, const GainNodeConfig& config) {
     node.id = id;
     node.type = NodeType::Gain;
     node.gainConfig = config;
+    node.inputPorts.push_back(makePort(0, PortDirection::Input, config.layout));
+    node.outputPorts.push_back(makePort(0, PortDirection::Output, config.layout));
+    return node;
+}
+
+GraphNode createDelayNode(const std::string& id, const DelayNodeConfig& config) {
+    GraphNode node;
+    node.id = id;
+    node.type = NodeType::Delay;
+    node.delayConfig = config;
+    node.latencySamples = config.delaySamples;
     node.inputPorts.push_back(makePort(0, PortDirection::Input, config.layout));
     node.outputPorts.push_back(makePort(0, PortDirection::Output, config.layout));
     return node;

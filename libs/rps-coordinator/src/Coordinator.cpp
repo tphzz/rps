@@ -85,9 +85,10 @@ const Coordinator::ManagedGraph& Coordinator::findGraph(const std::string& graph
 void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
     mg.executor.reset();
     for (auto& slice : mg.slices) {
-        slice.terminate();
+        if (slice) slice->terminate();
     }
     mg.slices.clear();
+    mg.nodeToSlice.clear();
 
     mg.audioRing.reset();
     if (!mg.audioShmName.empty()) {
@@ -292,10 +293,10 @@ void Coordinator::activateGraph(const std::string& graphId,
 
             stampExternalIoShm(mg.sliceResult.slices[0], ioShmName);
             auto graphJson = GraphSerializer::toJson(mg.sliceResult.slices[0]);
-            ProcessSlice ps;
-            ps.setSliceId(std::format("{}_0", graphId));
-            if (!ps.launch(m_hostBinaryPath, graphJson, {ioShmName})) {
-                auto diag = ps.recentStderrSummary();
+            auto ps = std::make_shared<ProcessSlice>();
+            ps->setSliceId(std::format("{}_0", graphId));
+            if (!ps->launch(m_hostBinaryPath, graphJson, {ioShmName}, /*enableControlPlane=*/true)) {
+                auto diag = ps->recentStderrSummary();
                 teardownManagedGraph(mg);
                 if (!diag.empty()) {
                     throw std::runtime_error(std::format(
@@ -303,6 +304,9 @@ void Coordinator::activateGraph(const std::string& graphId,
                 }
                 throw std::runtime_error(std::format(
                     "Failed to launch rps-pluginhost for graph '{}'", graphId));
+            }
+            for (const auto& [nid, _] : mg.sliceResult.slices[0].nodes()) {
+                mg.nodeToSlice[nid] = 0;
             }
             mg.slices.push_back(std::move(ps));
         } else if (hasPlugins && !pluginCallback) {
@@ -382,10 +386,10 @@ void Coordinator::activateGraph(const std::string& graphId,
             // Serialize the subgraph to JSON (every Input/Output/Send/Receive node carries its shmName)
             auto sliceJson = GraphSerializer::toJson(slice);
 
-            ProcessSlice ps;
-            ps.setSliceId(std::format("{}_{}", graphId, i));
-            if (!ps.launch(m_hostBinaryPath, sliceJson, {})) {
-                auto diag = ps.recentStderrSummary();
+            auto ps = std::make_shared<ProcessSlice>();
+            ps->setSliceId(std::format("{}_{}", graphId, i));
+            if (!ps->launch(m_hostBinaryPath, sliceJson, {}, /*enableControlPlane=*/true)) {
+                auto diag = ps->recentStderrSummary();
                 spdlog::error("  Failed to launch slice {}: {}", i, diag);
                 teardownManagedGraph(mg);
                 if (!diag.empty()) {
@@ -396,6 +400,9 @@ void Coordinator::activateGraph(const std::string& graphId,
                     "Failed to launch process for slice {}", i));
             }
 
+            for (const auto& [nid, _] : slice.nodes()) {
+                mg.nodeToSlice[nid] = i;
+            }
             mg.slices.push_back(std::move(ps));
         }
 
@@ -522,7 +529,7 @@ bool Coordinator::isGraphRunning(const std::string& graphId) const {
     }
     if (!it->second.slices.empty()) {
         for (const auto& slice : it->second.slices) {
-            if (!slice.isRunning()) {
+            if (!slice || !slice->isRunning()) {
                 return false;
             }
         }
@@ -539,16 +546,140 @@ std::string Coordinator::getSliceDiagnostics(const std::string& graphId) const {
     }
     std::string summary;
     for (const auto& slice : it->second.slices) {
-        if (!slice.isRunning()) {
+        if (!slice || !slice->isRunning()) {
             if (!summary.empty()) summary += "; ";
-            summary += std::format("slice '{}' stopped", slice.sliceId());
-            auto err = slice.recentStderrSummary();
-            if (!err.empty()) {
-                summary += std::format(" (stderr: {})", err);
+            if (slice) {
+                summary += std::format("slice '{}' stopped", slice->sliceId());
+                auto err = slice->recentStderrSummary();
+                if (!err.empty()) {
+                    summary += std::format(" (stderr: {})", err);
+                }
             }
         }
     }
     return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Per-node control plane
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<ProcessSlice> Coordinator::getSliceForNode(
+    const std::string& graphId, const std::string& nodeId) const {
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it == m_graphs.end() || it->second.state != GraphState::Active) {
+        return nullptr;
+    }
+    auto mapIt = it->second.nodeToSlice.find(nodeId);
+    if (mapIt == it->second.nodeToSlice.end()) {
+        return nullptr;
+    }
+    const size_t idx = mapIt->second;
+    if (idx >= it->second.slices.size()) {
+        return nullptr;
+    }
+    return it->second.slices[idx];
+}
+
+bool Coordinator::sendNodeCommand(const std::string& graphId,
+                                   const std::string& nodeId,
+                                   rps::host::HostCommand cmd) {
+    auto slice = getSliceForNode(graphId, nodeId);
+    if (!slice) return false;
+    cmd.set_node_id(nodeId);
+    return slice->sendCommand(cmd);
+}
+
+std::optional<rps::host::HostEvent> Coordinator::sendNodeRequest(
+    const std::string& graphId,
+    const std::string& nodeId,
+    rps::host::HostCommand cmd,
+    uint32_t timeoutMs) {
+    auto slice = getSliceForNode(graphId, nodeId);
+    if (!slice) return std::nullopt;
+    cmd.set_node_id(nodeId);
+    return slice->sendRequest(std::move(cmd), timeoutMs);
+}
+
+bool Coordinator::subscribeNodeEvents(const std::string& graphId,
+                                       const std::string& nodeId,
+                                       ProcessSlice::EventCallback cb) {
+    auto slice = getSliceForNode(graphId, nodeId);
+    if (!slice) return false;
+    slice->subscribeNodeEvents(nodeId, std::move(cb));
+    return true;
+}
+
+void Coordinator::unsubscribeNodeEvents(const std::string& graphId,
+                                         const std::string& nodeId) {
+    auto slice = getSliceForNode(graphId, nodeId);
+    if (slice) {
+        slice->unsubscribeNodeEvents(nodeId);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live dynamic mutation (Slice 5)
+// ---------------------------------------------------------------------------
+
+void Coordinator::swapActiveGraph(const std::string& graphId, Graph updatedGraph) {
+    auto val = updatedGraph.validate();
+    if (!val.valid) {
+        std::string errors;
+        for (const auto& e : val.errors) errors += e.message + "; ";
+        throw std::runtime_error(std::format("Live graph swap validation failed: {}", errors));
+    }
+
+    std::shared_ptr<ProcessSlice> targetSlice;
+    std::string ioShmName;
+
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        if (mg.state != GraphState::Active) {
+            throw std::runtime_error("Cannot live-swap an inactive graph");
+        }
+        if (mg.executor) {
+            mg.graph = std::move(updatedGraph);
+            auto newExec = std::make_unique<GraphExecutor>();
+            newExec->prepare(mg.graph);
+            mg.executor = std::move(newExec);
+            return;
+        }
+        if (mg.slices.size() != 1) {
+            throw std::runtime_error(
+                "Live graph swap is currently supported on single-slice active graphs; "
+                "deactivate and reactivate for multi-slice topology changes");
+        }
+        targetSlice = mg.slices[0];
+        ioShmName = mg.audioShmName;
+    }
+
+    Graph wireGraph = updatedGraph;
+    stampExternalIoShm(wireGraph, ioShmName);
+
+    rps::host::HostCommand cmd;
+    cmd.mutable_swap_graph()->set_graph_json(GraphSerializer::toJson(wireGraph));
+    auto reply = targetSlice->sendRequest(std::move(cmd), 15000);
+    if (!reply || !reply->has_swap_graph_result() || !reply->swap_graph_result().success()) {
+        std::string err = (reply && reply->has_swap_graph_result())
+            ? reply->swap_graph_result().error()
+            : "worker did not respond to swap request";
+        throw std::runtime_error(std::format("Live graph swap failed: {}", err));
+    }
+
+    // Commit updated graph & node-to-slice map under mutex
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it != m_graphs.end() && it->second.state == GraphState::Active) {
+        it->second.graph = std::move(updatedGraph);
+        it->second.nodeToSlice.clear();
+        for (const auto& [nid, _] : it->second.graph.nodes()) {
+            it->second.nodeToSlice[nid] = 0;
+        }
+    }
+    spdlog::info("Coordinator: live-swapped active graph '{}'", graphId);
 }
 
 } // namespace rps::coordinator

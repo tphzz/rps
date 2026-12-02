@@ -86,6 +86,7 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
     m_portBuffers.clear();
     m_inputBufferLookup.clear();
     m_nodeOutputBuffer.clear();
+    m_delayStates.clear();
 
     m_order = graph.topologicalSort();
     if (m_order.empty() && graph.nodeCount() > 0) {
@@ -126,6 +127,27 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
         if (bufIt != m_portBuffers.end()) {
             m_inputBufferLookup[edge.destNodeId][edge.destPort] = &bufIt->second;
         }
+    }
+
+    // 3. Pre-allocate circular delay lines for DelayNodes (zero allocations on audio thread)
+    for (const auto& [id, node] : graph.nodes()) {
+        if (node.type != NodeType::Delay) continue;
+        uint32_t delaySamples = node.delayConfig ? node.delayConfig->delaySamples : node.latencySamples;
+        uint32_t channels = 2;
+        if (!node.outputPorts.empty()) {
+            uint32_t ec = node.outputPorts[0].layout.effectiveChannelCount();
+            if (ec > 0) channels = ec;
+        }
+        DelayState state;
+        state.delaySamples = delaySamples;
+        state.writePos = 0;
+        if (delaySamples > 0) {
+            state.channelRings.resize(channels);
+            for (auto& ring : state.channelRings) {
+                ring.assign(delaySamples, 0.0f);
+            }
+        }
+        m_delayStates.emplace(id, std::move(state));
     }
 
     // Decide: parallel or serial?
@@ -270,6 +292,10 @@ void GraphExecutor::processNode(const std::string& nodeId) {
 
         case NodeType::Downmix:
             processDownmixNode(*node);
+            break;
+
+        case NodeType::Delay:
+            processDelayNode(*node);
             break;
     }
 }
@@ -419,23 +445,154 @@ void GraphExecutor::processDownmixNode(const GraphNode& node) {
 
     outBuf->clear();
 
-    uint32_t inCh = input->numChannels();
-    uint32_t outCh = outBuf->numChannels();
-    uint32_t blockSize = input->blockSize();
+    const uint32_t inCh = input->numChannels();
+    const uint32_t outCh = outBuf->numChannels();
+    const uint32_t blockSize = input->blockSize();
+    const ChannelFormat inFmt = node.downmixConfig
+        ? node.downmixConfig->inputLayout.format
+        : ChannelFormat::Custom;
+
+    // ITU-R BS.775-3 coefficients (-3.01 dB center/surround, -6.02 dB height; LFE omitted)
+    constexpr double kInvSqrt2 = 0.70710678118654752440;
+    constexpr double kHalf     = 0.5;
+
+    // Helper: accumulate stereo fold-down for a single sample using ITU-R BS.775-3 layout maps
+    auto foldSampleToStereo = [&](uint32_t s, double& lOut, double& rOut) -> bool {
+        lOut = 0.0;
+        rOut = 0.0;
+        switch (inFmt) {
+            case ChannelFormat::Stereo:
+                if (inCh < 2) return false;
+                lOut = input->channel(0)[s];
+                rOut = input->channel(1)[s];
+                return true;
+            case ChannelFormat::Stereo_2_1: // L, R, LFE
+                if (inCh < 3) return false;
+                lOut = input->channel(0)[s];
+                rOut = input->channel(1)[s];
+                return true;
+            case ChannelFormat::LCR: // L, C, R
+                if (inCh < 3) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s];
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s];
+                return true;
+            case ChannelFormat::LCRS: // L, C, R, Cs
+                if (inCh < 4) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s] + kHalf * input->channel(3)[s];
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s] + kHalf * input->channel(3)[s];
+                return true;
+            case ChannelFormat::Quad: // L, R, Ls, Rs
+                if (inCh < 4) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(2)[s];
+                rOut = input->channel(1)[s] + kInvSqrt2 * input->channel(3)[s];
+                return true;
+            case ChannelFormat::Surround_5_0: // L, C, R, Ls, Rs
+                if (inCh < 5) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s] + kInvSqrt2 * input->channel(3)[s];
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s] + kInvSqrt2 * input->channel(4)[s];
+                return true;
+            case ChannelFormat::Surround_5_1: // L, C, R, LFE, Ls, Rs
+                if (inCh < 6) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s] + kInvSqrt2 * input->channel(4)[s];
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s] + kInvSqrt2 * input->channel(5)[s];
+                return true;
+            case ChannelFormat::Surround_6_1: // L, C, R, LFE, Ls, Rs, Cs
+                if (inCh < 7) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * input->channel(4)[s] + kHalf * input->channel(6)[s];
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * input->channel(5)[s] + kHalf * input->channel(6)[s];
+                return true;
+            case ChannelFormat::Surround_7_1: // L, C, R, LFE, Ls, Rs, Lss, Rss
+                if (inCh < 8) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * (static_cast<double>(input->channel(4)[s]) + input->channel(6)[s]);
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * (static_cast<double>(input->channel(5)[s]) + input->channel(7)[s]);
+                return true;
+            case ChannelFormat::Atmos_5_1_2: // 5.1 + Ltf, Rtf
+            case ChannelFormat::Atmos_5_1_4: // 5.1 + Ltf, Rtf, Ltr, Rtr
+                if (inCh < 8) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s] + kInvSqrt2 * input->channel(4)[s];
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s] + kInvSqrt2 * input->channel(5)[s];
+                for (uint32_t h = 6; h + 1 < inCh; h += 2) {
+                    lOut += kHalf * input->channel(h)[s];
+                    rOut += kHalf * input->channel(h + 1)[s];
+                }
+                return true;
+            case ChannelFormat::Atmos_7_1_2: // 7.1 + 2 height
+            case ChannelFormat::Atmos_7_1_4: // 7.1 + 4 height
+            case ChannelFormat::Atmos_7_1_6: // 7.1 + 6 height
+                if (inCh < 10) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * (static_cast<double>(input->channel(4)[s]) + input->channel(6)[s]);
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * (static_cast<double>(input->channel(5)[s]) + input->channel(7)[s]);
+                for (uint32_t h = 8; h + 1 < inCh; h += 2) {
+                    lOut += kHalf * input->channel(h)[s];
+                    rOut += kHalf * input->channel(h + 1)[s];
+                }
+                return true;
+            case ChannelFormat::Atmos_9_1_4: // 7.1 + Lw, Rw + 4 height
+            case ChannelFormat::Atmos_9_1_6: // 7.1 + Lw, Rw + 6 height
+                if (inCh < 14) return false;
+                lOut = input->channel(0)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * (static_cast<double>(input->channel(4)[s]) + input->channel(6)[s] + input->channel(8)[s]);
+                rOut = input->channel(2)[s] + kInvSqrt2 * input->channel(1)[s]
+                     + kInvSqrt2 * (static_cast<double>(input->channel(5)[s]) + input->channel(7)[s] + input->channel(9)[s]);
+                for (uint32_t h = 10; h + 1 < inCh; h += 2) {
+                    lOut += kHalf * input->channel(h)[s];
+                    rOut += kHalf * input->channel(h + 1)[s];
+                }
+                return true;
+            default:
+                return false;
+        }
+    };
 
     if (outCh == 2 && inCh > 2) {
-        float scale = 1.0f / static_cast<float>(std::max(1u, (inCh + 1) / 2));
         float* outL = outBuf->channel(0);
         float* outR = outBuf->channel(1);
-
+        double probeL = 0.0, probeR = 0.0;
+        if (blockSize > 0 && foldSampleToStereo(0, probeL, probeR)) {
+            outL[0] = static_cast<float>(probeL);
+            outR[0] = static_cast<float>(probeR);
+            for (uint32_t s = 1; s < blockSize; ++s) {
+                double lVal = 0.0, rVal = 0.0;
+                foldSampleToStereo(s, lVal, rVal);
+                outL[s] = static_cast<float>(lVal);
+                outR[s] = static_cast<float>(rVal);
+            }
+            return;
+        }
+        // Fallback for Custom / Ambisonics: energy-normalized even/odd stereo fold
+        const double scale = 1.0 / std::sqrt(static_cast<double>(std::max(1u, (inCh + 1) / 2)));
         for (uint32_t ch = 0; ch < inCh; ++ch) {
             const float* src = input->channel(ch);
             float* dst = (ch % 2 == 0) ? outL : outR;
             for (uint32_t s = 0; s < blockSize; ++s) {
-                double acc = static_cast<double>(dst[s])
-                           + static_cast<double>(src[s]) * static_cast<double>(scale);
-                dst[s] = static_cast<float>(acc);
+                dst[s] = static_cast<float>(static_cast<double>(dst[s]) + static_cast<double>(src[s]) * scale);
             }
+        }
+    } else if (outCh == 1 && inCh > 1) {
+        float* outM = outBuf->channel(0);
+        double probeL = 0.0, probeR = 0.0;
+        if (blockSize > 0 && foldSampleToStereo(0, probeL, probeR)) {
+            outM[0] = static_cast<float>(kInvSqrt2 * (probeL + probeR));
+            for (uint32_t s = 1; s < blockSize; ++s) {
+                double lVal = 0.0, rVal = 0.0;
+                foldSampleToStereo(s, lVal, rVal);
+                outM[s] = static_cast<float>(kInvSqrt2 * (lVal + rVal));
+            }
+            return;
+        }
+        const double scale = 1.0 / std::sqrt(static_cast<double>(inCh));
+        for (uint32_t s = 0; s < blockSize; ++s) {
+            double acc = 0.0;
+            for (uint32_t ch = 0; ch < inCh; ++ch) {
+                acc += static_cast<double>(input->channel(ch)[s]) * scale;
+            }
+            outM[s] = static_cast<float>(acc);
         }
     } else {
         uint32_t copy = std::min(inCh, outCh);
@@ -444,6 +601,48 @@ void GraphExecutor::processDownmixNode(const GraphNode& node) {
                       outBuf->channel(ch));
         }
     }
+}
+
+void GraphExecutor::processDelayNode(const GraphNode& node) {
+    auto* input = getInputBuffer(node.id, 0);
+    if (!input) return;
+
+    auto outIt = m_nodeOutputBuffer.find(node.id);
+    if (outIt == m_nodeOutputBuffer.end()) return;
+    auto* outBuf = outIt->second;
+
+    auto stateIt = m_delayStates.find(node.id);
+    if (stateIt == m_delayStates.end() || stateIt->second.delaySamples == 0) {
+        outBuf->copyFrom(*input);
+        return;
+    }
+
+    auto& state = stateIt->second;
+    const uint32_t delayLen = state.delaySamples;
+    const uint32_t blockSize = input->blockSize();
+    const uint32_t channels = std::min({
+        input->numChannels(),
+        outBuf->numChannels(),
+        static_cast<uint32_t>(state.channelRings.size())
+    });
+
+    const uint32_t startPos = state.writePos;
+    uint32_t endPos = startPos;
+    for (uint32_t ch = 0; ch < channels; ++ch) {
+        const float* inCh = input->channel(ch);
+        float* outCh = outBuf->channel(ch);
+        float* ring = state.channelRings[ch].data();
+        uint32_t pos = startPos;
+        for (uint32_t s = 0; s < blockSize; ++s) {
+            outCh[s] = ring[pos];
+            ring[pos] = inCh[s];
+            if (++pos == delayLen) {
+                pos = 0;
+            }
+        }
+        endPos = pos;
+    }
+    state.writePos = endPos;
 }
 
 } // namespace rps::coordinator
