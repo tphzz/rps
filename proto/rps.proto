@@ -77,6 +77,9 @@ service RpsService {
   // Get summary info about a graph.
   rpc GetGraphInfo(GetGraphInfoRequest) returns (GetGraphInfoResponse);
 
+  // List all graphs managed by the server.
+  rpc ListGraphs(ListGraphsRequest) returns (ListGraphsResponse);
+
   // ---------------------------------------------------------------------------
   // Chain convenience API (Phase 8)
   // ---------------------------------------------------------------------------
@@ -553,6 +556,7 @@ message GraphNodeMsg {
 message CreateGraphRequest {
   uint32 sample_rate = 1;         // e.g. 48000
   uint32 block_size = 2;          // e.g. 128
+  string name = 3;                // Optional user-friendly graph name
 }
 
 message CreateGraphResponse {
@@ -626,6 +630,12 @@ message GetGraphInfoResponse {
   string name = 7;                // User-assigned graph name (may be empty)
 }
 
+message ListGraphsRequest {}
+
+message ListGraphsResponse {
+  repeated GetGraphInfoResponse graphs = 1;
+}
+
 // ---------------------------------------------------------------------------
 // Chain API messages (Phase 8)
 // ---------------------------------------------------------------------------
@@ -661,6 +671,7 @@ message DestroyChainResponse {}
 
 message GetGraphDetailRequest {
   string graph_id = 1;
+  string preview_strategy = 2;    // Optional when inactive: preview slicing for "performance"|"default"|"crash_isolation"
 }
 
 message GraphNodeDetail {
@@ -672,6 +683,18 @@ message GraphNodeDetail {
   uint32 output_channels = 6;     // Channel count of first output port
   uint32 input_port_count = 7;    // Number of input ports (valid indices: 0..N-1)
   uint32 output_port_count = 8;   // Number of output ports (valid indices: 0..N-1)
+  // Live developer telemetry & node configuration
+  uint32 latency_samples = 9;             // Own latency (live plugin latency or DelayNode samples)
+  uint32 cumulative_latency_samples = 10; // Cumulative path latency at this node's output
+  string slice_hint = 11;                 // User slice_hint for "default" strategy
+  int32 slice_index = 12;                 // Assigned slice index (-1 if unassigned)
+  string channel_format = 13;             // Primary layout format string (e.g. "stereo", "5.1")
+  string shm_name = 14;                   // SHM name (input/output/sidechain/send/receive)
+  float gain_value = 15;                  // GainNode linear gain
+  bool gain_mute = 16;                    // GainNode mute state
+  bool gain_bypass = 17;                  // GainNode bypass state
+  uint32 delay_samples = 18;              // DelayNode configured samples
+  repeated float mixer_input_gains = 19;  // MixerNode per-input gains
 }
 
 message GraphEdgeDetail {
@@ -680,6 +703,43 @@ message GraphEdgeDetail {
   uint32 source_port = 3;
   string dest_node_id = 4;
   uint32 dest_port = 5;
+  // Live PDC & cross-slice bridge telemetry
+  uint32 pdc_delay_samples = 6;           // Compensating PDC delay inserted on this edge (0 if none)
+  string pdc_node_id = 7;                 // Synthetic __pdc_* node ID if compensated
+  bool is_cross_slice = 8;                // True if edge crosses a process-slice SHM bridge
+  string bridge_shm_name = 9;             // SHM bridge name when is_cross_slice is true
+  uint32 bridge_latency_samples = 10;     // Cumulative latency published across this bridge
+}
+
+message GraphSliceDetail {
+  uint32 slice_index = 1;
+  string slice_id = 2;
+  string state = 3;                       // "preview", "running", "stopped", "crashed", "in_process"
+  int64 pid = 4;                          // OS process ID (0 when inactive/in-process)
+  repeated string node_ids = 5;           // Logical nodes assigned to this slice
+  string recent_stderr = 6;               // Recent worker stderr diagnostics
+}
+
+message GraphBridgeDetail {
+  string shm_name = 1;
+  uint32 source_slice_index = 2;
+  uint32 dest_slice_index = 3;
+  string source_node_id = 4;
+  uint32 source_port = 5;
+  string dest_node_id = 6;
+  uint32 dest_port = 7;
+  uint32 channel_count = 8;
+  uint32 latency_samples = 9;
+}
+
+message GraphPdcNodeDetail {
+  string pdc_node_id = 1;
+  uint32 delay_samples = 2;
+  string source_node_id = 3;
+  uint32 source_port = 4;
+  string dest_node_id = 5;
+  uint32 dest_port = 6;
+  int32 slice_index = 7;
 }
 
 message GetGraphDetailResponse {
@@ -689,6 +749,15 @@ message GetGraphDetailResponse {
   string strategy = 4;
   repeated GraphNodeDetail nodes = 5;
   repeated GraphEdgeDetail edges = 6;
+  // Live graph-wide telemetry
+  uint32 sample_rate = 7;
+  uint32 block_size = 8;
+  uint32 total_output_latency_samples = 9;
+  string audio_shm_name = 10;
+  uint64 telemetry_generation = 11;
+  repeated GraphSliceDetail slices = 12;
+  repeated GraphBridgeDetail bridges = 13;
+  repeated GraphPdcNodeDetail pdc_nodes = 14;
 }
 
 message RemoveNodeRequest {

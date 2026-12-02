@@ -1,7 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "rps-client"
 version = "0.1.0"
-description = "Python TUI client for RPS Plugin Scanner"
+description = "Python TUI and PySide6 Developer GUI clients for RPS"
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "grpcio>=1.60.0",
@@ -9,7 +13,14 @@ dependencies = [
     "rich>=13.0.0",
     "click>=8.0.0",
     "InquirerPy>=0.3.4",
+    "PySide6>=6.8.0",
+    "numpy>=1.26.0",
+    "soxr>=0.5.0",
 ]
 
 [project.scripts]
 rps-client = "rps_client.__main__:main"
+rps-client-gui = "rps_client_gui.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["rps_client", "rps_client_gui"]

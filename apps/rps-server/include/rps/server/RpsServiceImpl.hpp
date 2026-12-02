@@ -104,6 +104,10 @@ public:
                               const rps::v1::GetGraphInfoRequest* request,
                               rps::v1::GetGraphInfoResponse* response) override;
 
+    grpc::Status ListGraphs(grpc::ServerContext* context,
+                            const rps::v1::ListGraphsRequest* request,
+                            rps::v1::ListGraphsResponse* response) override;
+
     // -- Chain convenience (Phase 8) --
 
     grpc::Status CreateChain(grpc::ServerContext* context,

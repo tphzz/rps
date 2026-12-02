@@ -1,6 +1,7 @@
 #include <rps/coordinator/Coordinator.hpp>
 #include <rps/coordinator/GraphSerializer.hpp>
 #include <rps/coordinator/LatencyCalculator.hpp>
+#include <rps/coordinator/PdcInserter.hpp>
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -444,6 +445,355 @@ GraphInfo Coordinator::getGraphInfo(const std::string& graphId) {
     info.sliceCount = static_cast<uint32_t>(mg.sliceResult.slices.size());
     info.strategy = mg.strategy;
     return info;
+}
+
+std::vector<GraphInfo> Coordinator::listGraphs() const {
+    std::lock_guard lock(m_mutex);
+    std::vector<GraphInfo> result;
+    result.reserve(m_graphs.size());
+    for (const auto& [graphId, mg] : m_graphs) {
+        GraphInfo info;
+        info.graphId = graphId;
+        info.name = mg.name;
+        info.state = mg.state;
+        info.nodeCount = static_cast<uint32_t>(mg.graph.nodeCount());
+        info.edgeCount = static_cast<uint32_t>(mg.graph.edges().size());
+        info.sliceCount = static_cast<uint32_t>(mg.sliceResult.slices.size());
+        info.strategy = mg.strategy;
+        result.push_back(std::move(info));
+    }
+    std::sort(result.begin(), result.end(),
+              [](const GraphInfo& a, const GraphInfo& b) { return a.graphId < b.graphId; });
+    return result;
+}
+
+GraphTelemetry Coordinator::getGraphTelemetry(
+    const std::string& graphId,
+    std::optional<SlicingStrategy> previewStrategy) const {
+
+    // Snapshot coordinator state under lock so we never hold m_mutex across IPC calls.
+    Graph graphCopy;
+    GraphState state = GraphState::Inactive;
+    SlicingStrategy strategy = SlicingStrategy::Performance;
+    SliceResult sliceResultCopy;
+    std::vector<std::shared_ptr<ProcessSlice>> slicesCopy;
+    std::unordered_map<std::string, size_t> nodeToSliceCopy;
+    std::string audioShmName;
+    bool hasPublishedOutputLat = false;
+    uint32_t publishedOutputLat = 0;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> bridgeRingInfo; // shm -> {lat, ch}
+
+    {
+        std::lock_guard lock(m_mutex);
+        const auto& mg = findGraph(graphId);
+        graphCopy = mg.graph;
+        state = mg.state;
+        strategy = mg.strategy;
+        sliceResultCopy = mg.sliceResult;
+        slicesCopy = mg.slices;
+        nodeToSliceCopy = mg.nodeToSlice;
+        audioShmName = mg.audioShmName;
+
+        if (mg.state == GraphState::Active && mg.audioRing) {
+            uint32_t lat = 0;
+            uint32_t gen = 0;
+            if (mg.audioRing->readPublishedLatency(lat, gen)) {
+                hasPublishedOutputLat = true;
+                publishedOutputLat = lat;
+            }
+        }
+        for (const auto& ring : mg.bridges) {
+            if (!ring) continue;
+            uint32_t lat = 0;
+            uint32_t gen = 0;
+            (void)ring->readPublishedLatency(lat, gen);
+            bridgeRingInfo[ring->name()] = {lat, ring->header().numChannels};
+        }
+    }
+
+    GraphTelemetry telemetry;
+    telemetry.sampleRate = graphCopy.config().sampleRate;
+    telemetry.blockSize = graphCopy.config().blockSize;
+    telemetry.audioShmName = audioShmName;
+
+    auto findLogicalEdgeId = [&](const std::string& srcNode, uint32_t srcPort,
+                                 const std::string& dstNode, uint32_t dstPort) -> std::string {
+        for (const auto& e : graphCopy.edges()) {
+            if (e.sourceNodeId == srcNode && e.sourcePort == srcPort &&
+                e.destNodeId == dstNode && e.destPort == dstPort) {
+                return e.id;
+            }
+        }
+        return {};
+    };
+
+    // Seed baseline own latencies from graph definitions (e.g. DelayNode::delaySamples)
+    for (const auto& [nid, node] : graphCopy.nodes()) {
+        uint32_t own = node.latencySamples;
+        if (node.type == NodeType::Delay && node.delayConfig) {
+            own = node.delayConfig->delaySamples;
+        }
+        telemetry.nodeOwnLatency[nid] = own;
+        telemetry.nodeSliceIndex[nid] = -1;
+    }
+
+    // Helper: inspect SliceResult bridges to build BridgeTelemetry & logical-endpoint maps
+    struct EndpointRef {
+        std::string nodeId;
+        uint32_t port = 0;
+    };
+    std::unordered_map<std::string, EndpointRef> receiveToOrigSrc;
+    std::unordered_map<std::string, EndpointRef> sendToOrigDst;
+
+    auto populateBridgesFromSliceResult = [&](const SliceResult& sr) {
+        for (const auto& br : sr.bridges) {
+            BridgeTelemetry bt;
+            bt.shmName = br.shmName;
+            bt.sourceSliceIndex = br.sourceSlice;
+            bt.destSliceIndex = br.destSlice;
+
+            if (br.sourceSlice < sr.slices.size()) {
+                const auto& srcSlice = sr.slices[br.sourceSlice];
+                auto inEdges = srcSlice.edgesTo(br.sendNodeId);
+                if (!inEdges.empty()) {
+                    bt.sourceNodeId = inEdges[0]->sourceNodeId;
+                    bt.sourcePort = inEdges[0]->sourcePort;
+                }
+                if (const auto* sendNode = srcSlice.findNode(br.sendNodeId);
+                    sendNode && sendNode->sendConfig) {
+                    bt.channelCount = sendNode->sendConfig->layout.effectiveChannelCount();
+                }
+            }
+            if (br.destSlice < sr.slices.size()) {
+                const auto& dstSlice = sr.slices[br.destSlice];
+                auto outEdges = dstSlice.edgesFrom(br.receiveNodeId);
+                if (!outEdges.empty()) {
+                    bt.destNodeId = outEdges[0]->destNodeId;
+                    bt.destPort = outEdges[0]->destPort;
+                }
+            }
+
+            if (auto it = bridgeRingInfo.find(br.shmName); it != bridgeRingInfo.end()) {
+                bt.latencySamples = it->second.first;
+                if (it->second.second > 0) bt.channelCount = it->second.second;
+            }
+
+            if (!bt.sourceNodeId.empty()) {
+                receiveToOrigSrc[br.receiveNodeId] = {bt.sourceNodeId, bt.sourcePort};
+            }
+            if (!bt.destNodeId.empty()) {
+                sendToOrigDst[br.sendNodeId] = {bt.destNodeId, bt.destPort};
+            }
+
+            if (const auto edgeId = findLogicalEdgeId(
+                    bt.sourceNodeId, bt.sourcePort, bt.destNodeId, bt.destPort);
+                !edgeId.empty()) {
+                auto& et = telemetry.edgeTelemetry[edgeId];
+                et.isCrossSlice = true;
+                et.bridgeShmName = bt.shmName;
+                et.bridgeLatencySamples = bt.latencySamples;
+            }
+
+            telemetry.bridges.push_back(std::move(bt));
+        }
+    };
+
+    if (state == GraphState::Active && !slicesCopy.empty()) {
+        // Active out-of-process graph: query live metrics from every running worker slice
+        populateBridgesFromSliceResult(sliceResultCopy);
+
+        // Build slice records + logical node ownership
+        telemetry.slices.resize(slicesCopy.size());
+        for (size_t i = 0; i < slicesCopy.size(); ++i) {
+            auto& st = telemetry.slices[i];
+            st.sliceIndex = static_cast<uint32_t>(i);
+            const auto& ps = slicesCopy[i];
+            if (ps) {
+                st.sliceId = ps->sliceId();
+                st.pid = ps->pid();
+                st.recentStderr = ps->recentStderrSummary();
+                if (ps->isRunning()) {
+                    st.state = "running";
+                } else if (ps->state() == ProcessSlice::State::Crashed) {
+                    st.state = "crashed";
+                } else {
+                    st.state = "stopped";
+                }
+            }
+        }
+
+        for (const auto& [nid, sliceIdx] : nodeToSliceCopy) {
+            if (!graphCopy.findNode(nid)) continue; // Skip synthetic Send/Receive nodes
+            telemetry.nodeSliceIndex[nid] = static_cast<int32_t>(sliceIdx);
+            if (sliceIdx < telemetry.slices.size()) {
+                telemetry.slices[sliceIdx].nodeIds.push_back(nid);
+            }
+        }
+        for (auto& st : telemetry.slices) {
+            std::sort(st.nodeIds.begin(), st.nodeIds.end());
+        }
+
+        uint32_t maxOutputCum = 0;
+        for (size_t i = 0; i < slicesCopy.size(); ++i) {
+            const auto& ps = slicesCopy[i];
+            if (!ps || !ps->isRunning()) continue;
+
+            rps::host::HostCommand cmd;
+            cmd.mutable_get_slice_metrics();
+            auto resp = ps->sendRequest(std::move(cmd), 1500);
+            if (!resp || !resp->has_slice_metrics()) continue;
+
+            const auto& sm = resp->slice_metrics();
+            telemetry.telemetryGeneration += sm.plan_generation();
+
+            for (const auto& nm : sm.nodes()) {
+                if (nm.is_pdc_node()) continue;
+                if (!graphCopy.findNode(nm.node_id())) continue;
+                telemetry.nodeOwnLatency[nm.node_id()] = nm.own_latency_samples();
+                telemetry.nodeCumulativeLatency[nm.node_id()] = nm.cumulative_latency_samples();
+                if (const auto* gNode = graphCopy.findNode(nm.node_id());
+                    gNode && gNode->type == NodeType::Output) {
+                    maxOutputCum = std::max(maxOutputCum, nm.cumulative_latency_samples());
+                }
+            }
+
+            for (const auto& pdc : sm.pdc_insertions()) {
+                std::string logicalSrc = pdc.source_node_id();
+                uint32_t logicalSrcPort = pdc.source_port();
+                std::string logicalDst = pdc.dest_node_id();
+                uint32_t logicalDstPort = pdc.dest_port();
+
+                if (auto it = receiveToOrigSrc.find(logicalSrc); it != receiveToOrigSrc.end()) {
+                    logicalSrc = it->second.nodeId;
+                    logicalSrcPort = it->second.port;
+                }
+                if (auto it = sendToOrigDst.find(logicalDst); it != sendToOrigDst.end()) {
+                    logicalDst = it->second.nodeId;
+                    logicalDstPort = it->second.port;
+                }
+
+                PdcNodeTelemetry pt;
+                pt.pdcNodeId = pdc.pdc_node_id();
+                pt.delaySamples = pdc.delay_samples();
+                pt.sourceNodeId = logicalSrc;
+                pt.sourcePort = logicalSrcPort;
+                pt.destNodeId = logicalDst;
+                pt.destPort = logicalDstPort;
+                pt.sliceIndex = static_cast<int32_t>(i);
+                telemetry.pdcNodes.push_back(std::move(pt));
+
+                if (const auto edgeId = findLogicalEdgeId(
+                        logicalSrc, logicalSrcPort, logicalDst, logicalDstPort);
+                    !edgeId.empty()) {
+                    auto& et = telemetry.edgeTelemetry[edgeId];
+                    et.pdcDelaySamples = pdc.delay_samples();
+                    et.pdcNodeId = pdc.pdc_node_id();
+                }
+            }
+        }
+
+        telemetry.totalOutputLatencySamples = hasPublishedOutputLat ? publishedOutputLat : maxOutputCum;
+        return telemetry;
+    }
+
+    // Inactive or in-process graph: compute non-mutating preview of slicing + PDC
+    const SlicingStrategy effStrategy =
+        (state == GraphState::Inactive && previewStrategy.has_value())
+            ? *previewStrategy
+            : strategy;
+    const std::string sliceStateLabel = (state == GraphState::Active) ? "in_process" : "preview";
+
+    const auto val = graphCopy.validate();
+    if (val.valid) {
+        // Preview slicing
+        SliceResult previewSr = sliceGraph(graphCopy, effStrategy, graphId + "_preview");
+        if (previewSr.hasSliceCycle()) {
+            previewSr = sliceGraph(graphCopy, SlicingStrategy::Performance, graphId + "_preview");
+        }
+        populateBridgesFromSliceResult(previewSr);
+
+        telemetry.slices.resize(previewSr.slices.size());
+        for (size_t i = 0; i < previewSr.slices.size(); ++i) {
+            auto& st = telemetry.slices[i];
+            st.sliceIndex = static_cast<uint32_t>(i);
+            st.sliceId = std::format("{}_{}", graphId, i);
+            st.state = sliceStateLabel;
+            for (const auto& [nid, _] : previewSr.slices[i].nodes()) {
+                if (!graphCopy.findNode(nid)) continue;
+                telemetry.nodeSliceIndex[nid] = static_cast<int32_t>(i);
+                st.nodeIds.push_back(nid);
+            }
+            std::sort(st.nodeIds.begin(), st.nodeIds.end());
+        }
+
+        // Preview PDC + cumulative latencies on a copy of the full graph
+        Graph pdcCopy = graphCopy;
+        auto pdcRes = PdcInserter::insert(pdcCopy, /*alignOutputs=*/true);
+        telemetry.totalOutputLatencySamples = pdcRes.maxOutputLatency;
+
+        std::unordered_map<std::string, uint32_t> cumLat;
+        for (const auto& nid : pdcCopy.topologicalSort()) {
+            const auto* node = pdcCopy.findNode(nid);
+            if (!node) continue;
+
+            uint32_t maxIn = 0;
+            for (const auto* edge : pdcCopy.edgesTo(nid)) {
+                if (auto it = cumLat.find(edge->sourceNodeId); it != cumLat.end()) {
+                    maxIn = std::max(maxIn, it->second);
+                }
+            }
+            uint32_t own = 0;
+            if (node->type == NodeType::Plugin) {
+                own = node->latencySamples;
+            } else if (node->type == NodeType::Delay) {
+                own = node->delayConfig ? node->delayConfig->delaySamples : node->latencySamples;
+            }
+            cumLat[nid] = maxIn + own;
+
+            if (nid.starts_with("__pdc_") && node->delayConfig) {
+                const auto inEdges = pdcCopy.edgesTo(nid);
+                const auto outEdges = pdcCopy.edgesFrom(nid);
+                if (!inEdges.empty() && !outEdges.empty()) {
+                    const auto& srcN = inEdges[0]->sourceNodeId;
+                    const auto srcP = inEdges[0]->sourcePort;
+                    const auto& dstN = outEdges[0]->destNodeId;
+                    const auto dstP = outEdges[0]->destPort;
+                    int32_t sIdx = -1;
+                    if (auto sit = telemetry.nodeSliceIndex.find(dstN);
+                        sit != telemetry.nodeSliceIndex.end()) {
+                        sIdx = sit->second;
+                    }
+                    telemetry.pdcNodes.push_back({
+                        nid, node->delayConfig->delaySamples, srcN, srcP, dstN, dstP, sIdx
+                    });
+                    if (const auto edgeId = findLogicalEdgeId(srcN, srcP, dstN, dstP);
+                        !edgeId.empty()) {
+                        auto& et = telemetry.edgeTelemetry[edgeId];
+                        et.pdcDelaySamples = node->delayConfig->delaySamples;
+                        et.pdcNodeId = nid;
+                    }
+                }
+            } else if (graphCopy.findNode(nid)) {
+                telemetry.nodeOwnLatency[nid] = own;
+                telemetry.nodeCumulativeLatency[nid] = cumLat[nid];
+            }
+        }
+
+        // Fill preview bridge latencies from source node cumulative latency
+        for (auto& br : telemetry.bridges) {
+            if (auto it = telemetry.nodeCumulativeLatency.find(br.sourceNodeId);
+                it != telemetry.nodeCumulativeLatency.end()) {
+                br.latencySamples = it->second;
+                if (const auto edgeId = findLogicalEdgeId(
+                        br.sourceNodeId, br.sourcePort, br.destNodeId, br.destPort);
+                    !edgeId.empty()) {
+                    telemetry.edgeTelemetry[edgeId].bridgeLatencySamples = it->second;
+                }
+            }
+        }
+    }
+
+    return telemetry;
 }
 
 uint32_t Coordinator::getOutputLatency(const std::string& graphId,

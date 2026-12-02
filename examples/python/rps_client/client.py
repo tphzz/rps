@@ -196,11 +196,13 @@ class RpsClient:
     # -- Graph lifecycle (Phase 8) --
 
     def create_graph(
-        self, sample_rate: int = 48000, block_size: int = 128,
+        self, sample_rate: int = 48000, block_size: int = 128, name: str = "",
     ) -> rps_pb2.CreateGraphResponse:
         """Create a new audio processing graph. Returns response with graph_id."""
         return self._stub.CreateGraph(
-            rps_pb2.CreateGraphRequest(sample_rate=sample_rate, block_size=block_size)
+            rps_pb2.CreateGraphRequest(
+                sample_rate=sample_rate, block_size=block_size, name=name,
+            )
         )
 
     def destroy_graph(self, graph_id: str) -> rps_pb2.DestroyGraphResponse:
@@ -266,6 +268,11 @@ class RpsClient:
             rps_pb2.GetGraphInfoRequest(graph_id=graph_id)
         )
 
+    def list_graphs(self) -> list:
+        """List summary info for all graphs managed by the server."""
+        resp = self._stub.ListGraphs(rps_pb2.ListGraphsRequest())
+        return list(resp.graphs)
+
     # -- Chain convenience (Phase 8) --
 
     def create_chain(
@@ -305,10 +312,12 @@ class RpsClient:
 
     # -- Graph detail & mutation (Phase 11) --
 
-    def get_graph_detail(self, graph_id: str):
-        """Get detailed graph content: nodes and edges."""
+    def get_graph_detail(self, graph_id: str, preview_strategy: str = ""):
+        """Get detailed graph content: nodes, edges, latencies, PDC, slices, and bridges."""
         return self._stub.GetGraphDetail(
-            rps_pb2.GetGraphDetailRequest(graph_id=graph_id)
+            rps_pb2.GetGraphDetailRequest(
+                graph_id=graph_id, preview_strategy=preview_strategy,
+            )
         )
 
     def remove_node(self, graph_id: str, node_id: str):

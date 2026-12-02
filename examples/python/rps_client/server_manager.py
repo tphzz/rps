@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING
 from pathlib import Path
@@ -29,10 +30,12 @@ class ServerManager:
         server_bin: str = "rps-server",
         port: int = 50051,
         db: str | None = None,
+        install_signal_handlers: bool = True,
     ):
         self.server_bin = server_bin
         self.port = port
         self.db = db
+        self._install_signal_handlers = install_signal_handlers
         self._process: subprocess.Popen | None = None
         self._windows_job: WindowsJobObject | None = None
         self._old_sigint_handler = None
@@ -60,10 +63,11 @@ class ServerManager:
         if not scanner_path.exists() or not scanner_path.is_file():
             raise FileNotFoundError(f"Cannot find {scanner_name} alongside rps-server at: {scanner_path}")
 
-        self._old_sigint_handler = signal.getsignal(signal.SIGINT)
-        self._old_sigterm_handler = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
+        if self._install_signal_handlers and threading.current_thread() is threading.main_thread():
+            self._old_sigint_handler = signal.getsignal(signal.SIGINT)
+            self._old_sigterm_handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
 
         cmd = [
             self.server_bin,
@@ -127,12 +131,13 @@ class ServerManager:
 
     def stop(self, in_hurry: bool = False) -> None:
         """Stop the server subprocess gracefully, then forcefully if needed."""
-        if self._old_sigint_handler:
-            signal.signal(signal.SIGINT, self._old_sigint_handler)
-            self._old_sigint_handler = None
-        if self._old_sigterm_handler:
-            signal.signal(signal.SIGTERM, self._old_sigterm_handler)
-            self._old_sigterm_handler = None
+        if threading.current_thread() is threading.main_thread():
+            if self._old_sigint_handler is not None:
+                signal.signal(signal.SIGINT, self._old_sigint_handler)
+                self._old_sigint_handler = None
+            if self._old_sigterm_handler is not None:
+                signal.signal(signal.SIGTERM, self._old_sigterm_handler)
+                self._old_sigterm_handler = None
 
         if self._process is None:
             self._close_windows_job()

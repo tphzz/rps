@@ -8,8 +8,10 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace rps::coordinator {
 
@@ -34,6 +36,62 @@ struct GraphInfo {
     uint32_t          edgeCount = 0;
     uint32_t          sliceCount = 0;
     SlicingStrategy   strategy = SlicingStrategy::Performance;
+};
+
+struct SliceTelemetry {
+    uint32_t                 sliceIndex = 0;
+    std::string              sliceId;
+    std::string              state;       ///< "preview", "running", "stopped", "crashed", "in_process"
+    int64_t                  pid = 0;
+    std::vector<std::string> nodeIds;     ///< Logical nodes owned by this slice
+    std::string              recentStderr;
+};
+
+struct BridgeTelemetry {
+    std::string shmName;
+    uint32_t    sourceSliceIndex = 0;
+    uint32_t    destSliceIndex = 0;
+    std::string sourceNodeId;
+    uint32_t    sourcePort = 0;
+    std::string destNodeId;
+    uint32_t    destPort = 0;
+    uint32_t    channelCount = 2;
+    uint32_t    latencySamples = 0;
+};
+
+struct PdcNodeTelemetry {
+    std::string pdcNodeId;
+    uint32_t    delaySamples = 0;
+    std::string sourceNodeId;
+    uint32_t    sourcePort = 0;
+    std::string destNodeId;
+    uint32_t    destPort = 0;
+    int32_t     sliceIndex = -1;
+};
+
+struct EdgeTelemetry {
+    uint32_t    pdcDelaySamples = 0;
+    std::string pdcNodeId;
+    bool        isCrossSlice = false;
+    std::string bridgeShmName;
+    uint32_t    bridgeLatencySamples = 0;
+};
+
+struct GraphTelemetry {
+    uint32_t    sampleRate = 48000;
+    uint32_t    blockSize = 128;
+    uint32_t    totalOutputLatencySamples = 0;
+    std::string audioShmName;
+    uint64_t    telemetryGeneration = 0;
+
+    std::unordered_map<std::string, uint32_t> nodeOwnLatency;
+    std::unordered_map<std::string, uint32_t> nodeCumulativeLatency;
+    std::unordered_map<std::string, int32_t>  nodeSliceIndex;
+    std::unordered_map<std::string, EdgeTelemetry> edgeTelemetry;
+
+    std::vector<SliceTelemetry>   slices;
+    std::vector<BridgeTelemetry>  bridges;
+    std::vector<PdcNodeTelemetry> pdcNodes;
 };
 
 // ---------------------------------------------------------------------------
@@ -106,6 +164,16 @@ public:
 
     /// Get summary info about a graph.
     GraphInfo getGraphInfo(const std::string& graphId);
+
+    /// List summary info for all graphs currently managed by the coordinator.
+    std::vector<GraphInfo> listGraphs() const;
+
+    /// Collect live (when active) or preview (when inactive) developer telemetry:
+    /// per-node latencies, cumulative latencies, per-edge PDC compensation delays,
+    /// cross-slice SHM bridges, and slice PIDs/states.
+    GraphTelemetry getGraphTelemetry(
+        const std::string& graphId,
+        std::optional<SlicingStrategy> previewStrategy = std::nullopt) const;
 
     /// Get the latency in samples for a specific output node.
     uint32_t getOutputLatency(const std::string& graphId,

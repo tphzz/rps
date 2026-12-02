@@ -455,6 +455,11 @@ bool ProcessSlice::isRunning() const {
     return m_impl->child->running();
 }
 
+int64_t ProcessSlice::pid() const {
+    if (m_state != State::Running || !m_impl || !m_impl->child) return 0;
+    return static_cast<int64_t>(m_impl->child->id());
+}
+
 // ---------------------------------------------------------------------------
 // Terminate
 // ---------------------------------------------------------------------------

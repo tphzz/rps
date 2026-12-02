@@ -54,6 +54,9 @@ public:
     /// Check if the child process is currently running.
     bool isRunning() const;
 
+    /// Get the OS process ID of the child process (0 if not running).
+    int64_t pid() const;
+
     /// Get the current state.
     State state() const { return m_state; }
 

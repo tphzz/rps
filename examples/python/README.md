@@ -1,6 +1,8 @@
-# RPS Python TUI Client
+# RPS Python TUI & PySide6 Developer GUI Clients
 
-A Python command-line client for the RPS Plugin Scanner gRPC server, featuring a rich terminal UI with per-worker progress bars.
+This directory provides two Python clients for the RPS gRPC server:
+- **`rps_client`** — Rich terminal TUI/CLI client (`uv run python -m rps_client`).
+- **`rps_client_gui`** — PySide6 visual developer workbench (`uv run python -m rps_client_gui`) with full `rps_client` parity plus an interactive visual node graph displaying live latencies, PDC delay compensations, cross-slice SHM bridges, and process-slice diagnostics.
 
 ## Setup
 
@@ -79,3 +81,33 @@ uv run python -m rps_client scan --help
 | `--scan` | Single plugin file to scan |
 | `--scan-dir` | Directories to scan (repeatable) |
 | `--verbose`, `-v` | Enable debug logging |
+
+## PySide6 Developer GUI (`rps_client_gui`)
+
+Launch the visual developer workbench (auto-spawns `rps-server` unless `--server` is given):
+
+```bash
+cd examples/python
+uv sync
+uv run rps-client-gui          # or: uv run python -m rps_client_gui
+
+# Connect to an already-running server or override DB/audio defaults
+uv run rps-client-gui --server localhost:50051
+uv run rps-client-gui --db custom.db -sr 48000 -bs 128 -ad sdl3
+```
+
+### Workspaces
+- **Graph Workbench**: Drag-and-drop DSP/I/O nodes (`Input`, `Output`, `Gain`, `Mixer`, `Delay`, `ChannelRouter`, `Downmix`, `SidechainInput`) and scanned VST3/CLAP plugins onto a zoomable/pannable node canvas, wire ports interactively, switch slicing strategies (`performance`, `default`, `crash_isolation`), reconfigure graph sample rate and block size in-place (`SR` / `BS` → `Apply SR/BS`, preserving topology, layout, and plugin states), activate/deactivate, live-edit `GainNode`s (`SetNodeGain`) or hot-swap (`SwapGraphLive`), open per-node native plugin GUIs, inspect/load presets & parameters, save/load graph JSON, run real-time/offline audio with peak meters, and verify phase alignment with **Measure PDC Impulse**.
+  - **Node overlays**: Own latency (`smp` + `ms`), cumulative output latency (`Σ smp`), slice index (`S0`, `S1`, …), and inline `GUI` toggle.
+  - **Edge overlays**: Amber midpoint PDC compensation badges (`PDC +N smp (+X.XX ms)`), dashed cyan cross-slice SHM bridge wires (`SHM • N smp`), and a toggle (`Expand __pdc_* Nodes`) to inspect synthetic PDC `DelayNode` cards inline.
+  - **Slice frames**: Translucent grouping frames showing slice PID, `RUNNING`/`CRASHED`/`PREVIEW` status, and worker `stderr` diagnostics.
+- **Single-Plugin Host**: Headless/GUI plugin hosting with editable `SR`/`BS`/`Ch` presets and in-place `Apply SR/BS/Ch` session reconfiguration (preserving plugin state), live parameters, presets, state save/load, latency/SHM telemetry, and both Shared Memory (`AudioRing`) and gRPC (`StreamAudio`) playback/offline processing.
+- **Audio Harness (Live & Offline WAV Resampling)**: Reads 8/16/24/32-bit PCM, 32/64-bit IEEE float, and `WAVE_FORMAT_EXTENSIBLE` WAV files; automatically adapts channels and resamples via `libsoxr` (`soxr.ResampleStream` live during playback/looping and `soxr.resample` offline) to match the active graph/plugin target sample rate; exports offline processed or standalone converted WAVs (`Resample WAV…`) in selectable `16-bit PCM`, `24-bit PCM`, `32-bit PCM`, or `32-bit Float`.
+- **Scanner & Plugin Library**: Full scanner controls, live per-worker progress bars, worker log/failure output, and searchable catalog with one-click *Add to Graph* / *Open in Single-Plugin Host*.
+
+### Running Offscreen GUI & Live Telemetry Tests
+
+```bash
+cd examples/python
+QT_QPA_PLATFORM=offscreen uv run python -m unittest discover -s tests -v
+```

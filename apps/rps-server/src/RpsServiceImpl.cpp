@@ -771,6 +771,9 @@ grpc::Status RpsServiceImpl::CreateGraph(grpc::ServerContext* /*context*/,
         uint32_t blockSize = request->block_size() > 0 ? request->block_size() : 128;
 
         auto graphId = m_coordinator.createGraph({sampleRate, blockSize});
+        if (!request->name().empty()) {
+            m_coordinator.setGraphName(graphId, request->name());
+        }
         response->set_graph_id(graphId);
         spdlog::info("CreateGraph: id={} sr={} bs={}", graphId, sampleRate, blockSize);
         return grpc::Status::OK;
@@ -901,6 +904,27 @@ grpc::Status RpsServiceImpl::GetGraphInfo(grpc::ServerContext* /*context*/,
     }
 }
 
+grpc::Status RpsServiceImpl::ListGraphs(grpc::ServerContext* /*context*/,
+                                         const rps::v1::ListGraphsRequest* /*request*/,
+                                         rps::v1::ListGraphsResponse* response) {
+    auto graphs = m_coordinator.listGraphs();
+    for (const auto& info : graphs) {
+        auto* g = response->add_graphs();
+        g->set_graph_id(info.graphId);
+        g->set_name(info.name);
+        g->set_state(info.state == coordinator::GraphState::Active ? "active" : "inactive");
+        g->set_node_count(info.nodeCount);
+        g->set_edge_count(info.edgeCount);
+        g->set_slice_count(info.sliceCount);
+        switch (info.strategy) {
+            case coordinator::SlicingStrategy::Performance: g->set_strategy("performance"); break;
+            case coordinator::SlicingStrategy::Default: g->set_strategy("default"); break;
+            case coordinator::SlicingStrategy::CrashIsolation: g->set_strategy("crash_isolation"); break;
+        }
+    }
+    return grpc::Status::OK;
+}
+
 // ---------------------------------------------------------------------------
 // Chain API handlers (Phase 8)
 // ---------------------------------------------------------------------------
@@ -1002,6 +1026,18 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
                                 std::format("Graph '{}' not found", request->graph_id()));
         }
 
+        std::optional<coordinator::SlicingStrategy> previewStrat;
+        if (!request->preview_strategy().empty()) {
+            if (request->preview_strategy() == "default") {
+                previewStrat = coordinator::SlicingStrategy::Default;
+            } else if (request->preview_strategy() == "crash_isolation") {
+                previewStrat = coordinator::SlicingStrategy::CrashIsolation;
+            } else if (request->preview_strategy() == "performance") {
+                previewStrat = coordinator::SlicingStrategy::Performance;
+            }
+        }
+        auto telemetry = m_coordinator.getGraphTelemetry(request->graph_id(), previewStrat);
+
         response->set_graph_id(info.graphId);
         response->set_name(info.name);
         response->set_state(info.state == coordinator::GraphState::Active ? "active" : "inactive");
@@ -1010,23 +1046,79 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
             case coordinator::SlicingStrategy::Default: response->set_strategy("default"); break;
             case coordinator::SlicingStrategy::CrashIsolation: response->set_strategy("crash_isolation"); break;
         }
+        response->set_sample_rate(telemetry.sampleRate);
+        response->set_block_size(telemetry.blockSize);
+        response->set_total_output_latency_samples(telemetry.totalOutputLatencySamples);
+        response->set_audio_shm_name(telemetry.audioShmName);
+        response->set_telemetry_generation(telemetry.telemetryGeneration);
 
-        // Populate nodes
+        // Populate nodes (with live latency, cumulative latency, slice index, and node configs)
         for (const auto& [nodeId, node] : graph->nodes()) {
             auto* nd = response->add_nodes();
             nd->set_node_id(nodeId);
             nd->set_type(std::string(coordinator::nodeTypeToString(node.type)));
+            nd->set_slice_hint(node.sliceHint);
+
+            if (auto it = telemetry.nodeOwnLatency.find(nodeId); it != telemetry.nodeOwnLatency.end()) {
+                nd->set_latency_samples(it->second);
+            } else {
+                nd->set_latency_samples(node.latencySamples);
+            }
+            if (auto it = telemetry.nodeCumulativeLatency.find(nodeId);
+                it != telemetry.nodeCumulativeLatency.end()) {
+                nd->set_cumulative_latency_samples(it->second);
+            }
+            if (auto it = telemetry.nodeSliceIndex.find(nodeId); it != telemetry.nodeSliceIndex.end()) {
+                nd->set_slice_index(it->second);
+            } else {
+                nd->set_slice_index(-1);
+            }
+
             if (node.pluginConfig) {
                 nd->set_plugin_path(node.pluginConfig->pluginPath);
                 nd->set_format(node.pluginConfig->format);
             }
-            nd->set_input_channels(static_cast<uint32_t>(node.inputPorts.size() > 0 ? node.inputPorts[0].layout.channelCount : 0));
-            nd->set_output_channels(static_cast<uint32_t>(node.outputPorts.size() > 0 ? node.outputPorts[0].layout.channelCount : 0));
+            if (node.inputConfig) {
+                nd->set_shm_name(node.inputConfig->shmName);
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.inputConfig->layout.format)));
+            } else if (node.outputConfig) {
+                nd->set_shm_name(node.outputConfig->shmName);
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.outputConfig->layout.format)));
+            } else if (node.sidechainInputConfig) {
+                nd->set_shm_name(node.sidechainInputConfig->shmName);
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.sidechainInputConfig->layout.format)));
+            } else if (node.gainConfig) {
+                nd->set_gain_value(node.gainConfig->gain);
+                nd->set_gain_mute(node.gainConfig->mute);
+                nd->set_gain_bypass(node.gainConfig->bypass);
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.gainConfig->layout.format)));
+            } else if (node.delayConfig) {
+                nd->set_delay_samples(node.delayConfig->delaySamples);
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.delayConfig->layout.format)));
+            } else if (node.mixerConfig) {
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.mixerConfig->outputLayout.format)));
+                for (float g : node.mixerConfig->inputGains) {
+                    nd->add_mixer_input_gains(g);
+                }
+            } else if (node.downmixConfig) {
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.downmixConfig->outputLayout.format)));
+            } else if (node.channelRouterConfig) {
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.channelRouterConfig->outputLayout.format)));
+            } else if (!node.outputPorts.empty()) {
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.outputPorts[0].layout.format)));
+            } else if (!node.inputPorts.empty()) {
+                nd->set_channel_format(std::string(coordinator::channelFormatToString(node.inputPorts[0].layout.format)));
+            }
+
+            nd->set_input_channels(static_cast<uint32_t>(
+                !node.inputPorts.empty() ? node.inputPorts[0].layout.effectiveChannelCount() : 0));
+            nd->set_output_channels(static_cast<uint32_t>(
+                !node.outputPorts.empty() ? node.outputPorts[0].layout.effectiveChannelCount() : 0));
             nd->set_input_port_count(static_cast<uint32_t>(node.inputPorts.size()));
             nd->set_output_port_count(static_cast<uint32_t>(node.outputPorts.size()));
         }
 
-        // Populate edges
+        // Populate edges (with per-edge PDC compensation and cross-slice bridge info)
         for (const auto& edge : graph->edges()) {
             auto* ed = response->add_edges();
             ed->set_edge_id(edge.id);
@@ -1034,10 +1126,58 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
             ed->set_source_port(edge.sourcePort);
             ed->set_dest_node_id(edge.destNodeId);
             ed->set_dest_port(edge.destPort);
+            if (auto it = telemetry.edgeTelemetry.find(edge.id); it != telemetry.edgeTelemetry.end()) {
+                ed->set_pdc_delay_samples(it->second.pdcDelaySamples);
+                ed->set_pdc_node_id(it->second.pdcNodeId);
+                ed->set_is_cross_slice(it->second.isCrossSlice);
+                ed->set_bridge_shm_name(it->second.bridgeShmName);
+                ed->set_bridge_latency_samples(it->second.bridgeLatencySamples);
+            }
         }
 
-        spdlog::debug("GetGraphDetail: graph={} nodes={} edges={}",
-                       request->graph_id(), graph->nodeCount(), graph->edges().size());
+        // Populate slices
+        for (const auto& s : telemetry.slices) {
+            auto* sd = response->add_slices();
+            sd->set_slice_index(s.sliceIndex);
+            sd->set_slice_id(s.sliceId);
+            sd->set_state(s.state);
+            sd->set_pid(s.pid);
+            for (const auto& nid : s.nodeIds) {
+                sd->add_node_ids(nid);
+            }
+            sd->set_recent_stderr(s.recentStderr);
+        }
+
+        // Populate cross-slice bridges
+        for (const auto& b : telemetry.bridges) {
+            auto* bd = response->add_bridges();
+            bd->set_shm_name(b.shmName);
+            bd->set_source_slice_index(b.sourceSliceIndex);
+            bd->set_dest_slice_index(b.destSliceIndex);
+            bd->set_source_node_id(b.sourceNodeId);
+            bd->set_source_port(b.sourcePort);
+            bd->set_dest_node_id(b.destNodeId);
+            bd->set_dest_port(b.destPort);
+            bd->set_channel_count(b.channelCount);
+            bd->set_latency_samples(b.latencySamples);
+        }
+
+        // Populate synthetic PDC nodes
+        for (const auto& p : telemetry.pdcNodes) {
+            auto* pd = response->add_pdc_nodes();
+            pd->set_pdc_node_id(p.pdcNodeId);
+            pd->set_delay_samples(p.delaySamples);
+            pd->set_source_node_id(p.sourceNodeId);
+            pd->set_source_port(p.sourcePort);
+            pd->set_dest_node_id(p.destNodeId);
+            pd->set_dest_port(p.destPort);
+            pd->set_slice_index(p.sliceIndex);
+        }
+
+        spdlog::debug("GetGraphDetail: graph={} nodes={} edges={} slices={} pdc={} totalLat={}",
+                       request->graph_id(), graph->nodeCount(), graph->edges().size(),
+                       telemetry.slices.size(), telemetry.pdcNodes.size(),
+                       telemetry.totalOutputLatencySamples);
         return grpc::Status::OK;
     } catch (const std::exception& e) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND, e.what());

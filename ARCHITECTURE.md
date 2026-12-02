@@ -606,7 +606,8 @@ Plugins such as linear-phase EQs and look-ahead limiters introduce processing la
 3. Aligns multiple independent `OutputNode`s to match the slowest output (`alignOutputs = true`) while leaving `SendNode`s un-equalized so each bridge carries its exact branch latency.
 4. **Cross-slice PDC**: Each slice publishes exact cumulative per-endpoint latencies via lock-free generation-stamped `SharedAudioRing::publishLatency()` on its `SendNode` and `OutputNode` rings; downstream slices read `ReceiveNode` bridge latencies before preparing their PDC plan.
 5. **Runtime latency-change re-compensation**: `Vst3GuiHost` (`kLatencyChanged`) and `ClapGuiHost` (`clap_host_latency::changed()`), plus live polling of plugin and upstream bridge latencies, trigger off-RT PDC recomputation and atomic block-boundary hot-swap with a 64-sample linear crossfade.
-6. `GraphExecutor` also implements speaker-layout-aware ITU-R BS.775-3 downmix matrices (`processDownmixNode`) with 64-bit accumulation.
+6. **Live graph telemetry & preview**: `GraphWorkerMain` snapshots per-node own/cumulative latencies, inserted `__pdc_*` delay mappings, and endpoint latencies off the RT thread and serves them via `GetSliceMetricsCommand`. `Coordinator::getGraphTelemetry()` aggregates live slice metrics (with slice PIDs and SHM bridge latencies) for active graphs, or computes non-mutating `GraphSlicer` + `PdcInserter` previews for inactive graphs, exposed over gRPC via `ListGraphs` and the enriched `GetGraphDetail` response (and visualized in the PySide6 `rps_client_gui` workbench).
+7. `GraphExecutor` also implements speaker-layout-aware ITU-R BS.775-3 downmix matrices (`processDownmixNode`) with 64-bit accumulation.
 
 ### 12.2 Control Plane, Per-Node GUI & Session Persistence (Phases 10 & 11D)
 

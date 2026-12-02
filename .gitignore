@@ -27,7 +27,8 @@ MIOConsole3d.log
 rps-plugins.db-shm
 rps-plugins.db-wal
 # Python example client artifacts
-__pycache__/11
+__pycache__/
+*.py[cod]
 *.egg-info/
 examples/python/.venv/
 examples/python/rps_client/proto/rps_pb2*.py

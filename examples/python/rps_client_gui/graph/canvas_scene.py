@@ -1,0 +1,381 @@
+"""QGraphicsScene managing RPS visual nodes, edges, PDC expansion, and slice containers."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtWidgets import QGraphicsScene, QGraphicsSceneMouseEvent
+
+from rps_client_gui.graph.edge_item import GraphEdgeItem
+from rps_client_gui.graph.layout import compute_layered_layout
+from rps_client_gui.graph.node_item import GraphNodeItem, PortSocketItem
+from rps_client_gui.graph.slice_item import SliceGroupItem
+from rps_client_gui.models import EdgeModel, GraphDetailModel, NodeModel
+
+
+class GraphScene(QGraphicsScene):
+    """Scene hosting GraphNodeItem, GraphEdgeItem, and SliceGroupItem elements."""
+
+    node_selected = Signal(object)       # NodeModel | None
+    edge_selected = Signal(object)       # EdgeModel | None
+    slice_selected = Signal(object)      # SliceModel | None
+    connection_requested = Signal(str, int, str, int)  # src_node, src_port, dst_node, dst_port
+    node_gui_toggled = Signal(str)       # node_id
+    delete_requested = Signal(list, list)  # (node_ids: list[str], edge_ids: list[str])
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSceneRect(-4000.0, -3000.0, 8000.0, 6000.0)
+
+        self._graph: GraphDetailModel | None = None
+        self._node_items: dict[str, GraphNodeItem] = {}
+        self._edge_items: dict[str, GraphEdgeItem] = {}
+        self._slice_items: list[SliceGroupItem] = []
+        self._saved_positions: dict[str, tuple[float, float]] = {}
+        self._open_gui_nodes: set[str] = set()
+        self._validation_errors: dict[str, str] = {}
+
+        self.show_slices = True
+        self.show_expanded_pdc = False
+        self.snap_to_grid = True
+        self.grid_step = 20.0
+
+        # Interactive wire-drag state
+        self._drag_source_socket: PortSocketItem | None = None
+        self._drag_temp_edge: GraphEdgeItem | None = None
+        self._drag_hover_target: PortSocketItem | None = None
+
+        self.selectionChanged.connect(self._on_selection_changed)
+
+    @property
+    def current_graph(self) -> GraphDetailModel | None:
+        return self._graph
+
+    @property
+    def node_items(self) -> dict[str, GraphNodeItem]:
+        return self._node_items
+
+    @property
+    def edge_items(self) -> dict[str, GraphEdgeItem]:
+        return self._edge_items
+
+    @property
+    def slice_items(self) -> list[SliceGroupItem]:
+        return self._slice_items
+
+    def set_open_gui_nodes(self, node_ids: set[str]) -> None:
+        self._open_gui_nodes = set(node_ids)
+        for nid, item in self._node_items.items():
+            if not item.model.is_pdc_node:
+                item.model.gui_open = nid in self._open_gui_nodes
+                item.update()
+
+    def set_validation_errors(self, errors: dict[str, str]) -> None:
+        self._validation_errors = dict(errors)
+        for nid, item in self._node_items.items():
+            item.set_validation_error(self._validation_errors.get(nid, ""))
+
+    def set_show_slices(self, enabled: bool) -> None:
+        self.show_slices = enabled
+        for s_item in self._slice_items:
+            s_item.setVisible(enabled)
+
+    def set_show_expanded_pdc(self, expanded: bool) -> None:
+        if self.show_expanded_pdc == expanded:
+            return
+        self.show_expanded_pdc = expanded
+        if self._graph is not None:
+            self.load_graph(self._graph, reset_positions=False)
+
+    def record_drop_position(self, node_id: str, scene_pos: QPointF) -> None:
+        x, y = self._maybe_snap(scene_pos.x(), scene_pos.y())
+        self._saved_positions[node_id] = (x, y)
+
+    def clear_graph(self) -> None:
+        self._cancel_wire_drag()
+        self._graph = None
+        self._node_items.clear()
+        self._edge_items.clear()
+        self._slice_items.clear()
+        self._saved_positions.clear()
+        self._validation_errors.clear()
+        self.clear()
+
+    def load_graph(self, graph: GraphDetailModel, reset_positions: bool = False) -> None:
+        """Render GraphDetailModel onto the scene, preserving user-dragged positions."""
+        self._cancel_wire_drag()
+        prev_graph_id = self._graph.graph_id if self._graph else None
+        if reset_positions or prev_graph_id != graph.graph_id:
+            self._saved_positions.clear()
+        else:
+            for nid, item in self._node_items.items():
+                p = item.pos()
+                self._saved_positions[nid] = (p.x(), p.y())
+
+        # Preserve selection across periodic telemetry refreshes
+        sel_nodes = {nid for nid, it in self._node_items.items() if it.isSelected()}
+        sel_edges = {eid for eid, it in self._edge_items.items() if it.isSelected()}
+
+        self._graph = graph
+        self._node_items.clear()
+        self._edge_items.clear()
+        self._slice_items.clear()
+        self.blockSignals(True)
+        self.clear()
+
+        # Build visual nodes & edges (either logical+PDC badges OR expanded inline __pdc_* cards)
+        vis_nodes: list[NodeModel] = []
+        for n in graph.nodes:
+            n_copy = NodeModel(**n.__dict__)
+            n_copy.gui_open = n.node_id in self._open_gui_nodes
+            vis_nodes.append(n_copy)
+
+        vis_edges: list[EdgeModel] = []
+        pdc_slice_lookup: dict[str, int] = {p.pdc_node_id: p.slice_index for p in graph.pdc_nodes}
+        node_by_id = {n.node_id: n for n in vis_nodes}
+
+        if self.show_expanded_pdc:
+            for e in graph.edges:
+                if e.pdc_delay_samples > 0:
+                    pdc_id = e.pdc_node_id or f"__pdc_{e.edge_id}"
+                    src_node = node_by_id.get(e.source_node_id)
+                    ch = src_node.output_channels if src_node and src_node.output_channels > 0 else 2
+                    src_cum = src_node.cumulative_latency_samples if src_node else 0
+                    s_idx = pdc_slice_lookup.get(pdc_id, src_node.slice_index if src_node else -1)
+                    pdc_node = NodeModel(
+                        node_id=pdc_id,
+                        node_type="delay",
+                        input_channels=ch,
+                        output_channels=ch,
+                        input_port_count=1,
+                        output_port_count=1,
+                        latency_samples=e.pdc_delay_samples,
+                        cumulative_latency_samples=src_cum + e.pdc_delay_samples,
+                        slice_index=s_idx,
+                        channel_format="stereo" if ch == 2 else f"{ch}ch",
+                        delay_samples=e.pdc_delay_samples,
+                        is_pdc_node=True,
+                    )
+                    vis_nodes.append(pdc_node)
+                    # Split logical edge into (src -> pdc) and (pdc -> dst)
+                    vis_edges.append(
+                        EdgeModel(
+                            edge_id=f"{e.edge_id}__pre",
+                            source_node_id=e.source_node_id,
+                            source_port=e.source_port,
+                            dest_node_id=pdc_id,
+                            dest_port=0,
+                            is_cross_slice=e.is_cross_slice,
+                            bridge_shm_name=e.bridge_shm_name,
+                            bridge_latency_samples=e.bridge_latency_samples,
+                        )
+                    )
+                    vis_edges.append(
+                        EdgeModel(
+                            edge_id=f"{e.edge_id}__post",
+                            source_node_id=pdc_id,
+                            source_port=0,
+                            dest_node_id=e.dest_node_id,
+                            dest_port=e.dest_port,
+                        )
+                    )
+                else:
+                    vis_edges.append(e)
+        else:
+            vis_edges = list(graph.edges)
+
+        # Compute automatic layered layout for any nodes lacking saved coordinates
+        all_ids = [n.node_id for n in vis_nodes]
+        edge_pairs = [(e.source_node_id, e.dest_node_id) for e in vis_edges]
+        type_map = {n.node_id: n.node_type for n in vis_nodes}
+        auto_pos = compute_layered_layout(all_ids, edge_pairs, node_types=type_map)
+
+        for n in vis_nodes:
+            item = GraphNodeItem(
+                n,
+                sample_rate=graph.sample_rate,
+                on_moved=self._on_node_moved,
+                on_gui_toggle=lambda nid: self.node_gui_toggled.emit(nid),
+            )
+            if n.node_id in self._saved_positions:
+                px, py = self._saved_positions[n.node_id]
+            else:
+                px, py = auto_pos.get(n.node_id, (0.0, 0.0))
+                self._saved_positions[n.node_id] = (px, py)
+            item.setPos(px, py)
+            if n.node_id in self._validation_errors:
+                item.set_validation_error(self._validation_errors[n.node_id])
+            if n.node_id in sel_nodes:
+                item.setSelected(True)
+            self.addItem(item)
+            self._node_items[n.node_id] = item
+
+        # Create edges
+        for e in vis_edges:
+            src_item = self._node_items.get(e.source_node_id)
+            dst_item = self._node_items.get(e.dest_node_id)
+            if not src_item or not dst_item:
+                continue
+            src_sock = src_item.get_port_socket("out", e.source_port)
+            dst_sock = dst_item.get_port_socket("in", e.dest_port)
+            if not src_sock or not dst_sock:
+                continue
+            edge_item = GraphEdgeItem(
+                e,
+                sample_rate=graph.sample_rate,
+                source_socket=src_sock,
+                dest_socket=dst_sock,
+                show_pdc_badge=not self.show_expanded_pdc,
+            )
+            if e.edge_id in sel_edges:
+                edge_item.setSelected(True)
+            self.addItem(edge_item)
+            self._edge_items[e.edge_id] = edge_item
+
+        # Create process-slice swimlane frames behind member nodes
+        for s_model in graph.slices:
+            members: list[GraphNodeItem] = []
+            for nid in s_model.node_ids:
+                if nid in self._node_items:
+                    members.append(self._node_items[nid])
+            if self.show_expanded_pdc:
+                for nid, n_item in self._node_items.items():
+                    if n_item.model.is_pdc_node and n_item.model.slice_index == s_model.slice_index:
+                        members.append(n_item)
+            if not members:
+                continue
+            s_item = SliceGroupItem(s_model, members)
+            s_item.setVisible(self.show_slices)
+            self.addItem(s_item)
+            self._slice_items.append(s_item)
+
+        self.blockSignals(False)
+
+    def auto_layout(self) -> None:
+        if self._graph is not None:
+            self.load_graph(self._graph, reset_positions=True)
+
+    def _maybe_snap(self, x: float, y: float) -> tuple[float, float]:
+        if not self.snap_to_grid:
+            return x, y
+        g = self.grid_step
+        return round(x / g) * g, round(y / g) * g
+
+    def _on_node_moved(self, node_item: GraphNodeItem) -> None:
+        p = node_item.pos()
+        self._saved_positions[node_item.model.node_id] = (p.x(), p.y())
+        for edge in self._edge_items.values():
+            if edge.source_socket and edge.source_socket.node_item is node_item or edge.dest_socket and edge.dest_socket.node_item is node_item:
+                edge.update_path()
+        for s_item in self._slice_items:
+            if node_item in s_item.member_items:
+                s_item.recompute_bounds()
+
+    def _on_selection_changed(self) -> None:
+        selected = self.selectedItems()
+        for it in selected:
+            if isinstance(it, GraphNodeItem):
+                self.node_selected.emit(it.model)
+                return
+        for it in selected:
+            if isinstance(it, GraphEdgeItem) and it.model is not None:
+                self.edge_selected.emit(it.model)
+                return
+        for it in selected:
+            if isinstance(it, SliceGroupItem):
+                self.slice_selected.emit(it.model)
+                return
+        self.node_selected.emit(None)
+
+    def delete_selected_items(self) -> None:
+        node_ids: list[str] = []
+        edge_ids: list[str] = []
+        for it in self.selectedItems():
+            if isinstance(it, GraphNodeItem) and not it.model.is_pdc_node:
+                node_ids.append(it.model.node_id)
+            elif isinstance(it, GraphEdgeItem) and it.model is not None:
+                eid = it.model.edge_id
+                if eid.endswith("__pre"):
+                    eid = eid[:-5]
+                elif eid.endswith("__post"):
+                    eid = eid[:-6]
+                if eid not in edge_ids:
+                    edge_ids.append(eid)
+        if node_ids or edge_ids:
+            self.delete_requested.emit(node_ids, edge_ids)
+
+    # --- Interactive wire dragging from PortSocketItem ---
+
+    def _socket_at(self, scene_pos: QPointF) -> PortSocketItem | None:
+        for item in self.items(scene_pos):
+            if isinstance(item, PortSocketItem):
+                return item
+        return None
+
+    def _cancel_wire_drag(self) -> None:
+        if self._drag_hover_target:
+            self._drag_hover_target.set_drop_highlight(False)
+            self._drag_hover_target = None
+        if self._drag_temp_edge:
+            if self._drag_temp_edge.scene() is self:
+                self.removeItem(self._drag_temp_edge)
+            self._drag_temp_edge = None
+        self._drag_source_socket = None
+
+    def mousePressEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            sock = self._socket_at(event.scenePos())
+            if sock is not None and not sock.node_item.model.is_pdc_node:
+                self._drag_source_socket = sock
+                self._drag_temp_edge = GraphEdgeItem(None, source_socket=sock)
+                self._drag_temp_edge.set_temp_end(event.scenePos())
+                self.addItem(self._drag_temp_edge)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if self._drag_temp_edge is not None and self._drag_source_socket is not None:
+            self._drag_temp_edge.set_temp_end(event.scenePos())
+            cand = self._socket_at(event.scenePos())
+            valid_target: PortSocketItem | None = None
+            if (
+                cand is not None
+                and cand.direction != self._drag_source_socket.direction
+                and cand.node_item is not self._drag_source_socket.node_item
+                and not cand.node_item.model.is_pdc_node
+            ):
+                valid_target = cand
+            if self._drag_hover_target is not valid_target:
+                if self._drag_hover_target:
+                    self._drag_hover_target.set_drop_highlight(False)
+                self._drag_hover_target = valid_target
+                if self._drag_hover_target:
+                    self._drag_hover_target.set_drop_highlight(True)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if self._drag_temp_edge is not None and self._drag_source_socket is not None:
+            src = self._drag_source_socket
+            dst = self._drag_hover_target or self._socket_at(event.scenePos())
+            self._cancel_wire_drag()
+            if (
+                dst is not None
+                and dst.direction != src.direction
+                and dst.node_item is not src.node_item
+                and not dst.node_item.model.is_pdc_node
+            ):
+                if src.direction == "out":
+                    out_sock, in_sock = src, dst
+                else:
+                    out_sock, in_sock = dst, src
+                self.connection_requested.emit(
+                    out_sock.node_item.model.node_id,
+                    out_sock.port_index,
+                    in_sock.node_item.model.node_id,
+                    in_sock.port_index,
+                )
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)

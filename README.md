@@ -462,6 +462,16 @@ The gRPC clients spawn the server automatically.
 
 Each example client has its own README.md in its directory.
 
+### PySide6 Developer GUI (`rps_client_gui`)
+
+A PySide6 visual developer workbench lives alongside the Python TUI in `examples/python/rps_client_gui/`, with full `rps_client` parity, interactive visual node-graph authoring, live per-node/per-edge latency and PDC compensation overlays, process-slice diagnostics (PID/state/stderr), single-plugin hosting, and scanner controls:
+
+```bash
+cd examples/python
+uv sync
+uv run python -m rps_client_gui
+```
+
 ### Python TUI Client — Audio Processing
 
 The Python client supports sending audio through plugins via shared memory or gRPC:

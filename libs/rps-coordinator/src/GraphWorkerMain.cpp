@@ -196,6 +196,7 @@ struct LiveAudioPlan {
     std::unordered_map<std::string, AudioBuffer> inputs;
     std::unordered_map<std::string, AudioBuffer> outputs;
     uint32_t maxOutputLatency = 0;
+    rps::host::SliceMetricsResult metricsSnapshot;
 };
 
 /// Load a single PluginNode's plugin binary and initialize audio processing.
@@ -548,6 +549,72 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
     }
     for (auto& ep : plan->outputEndpoints) {
         ep.buffer = &plan->outputs.at(ep.nodeId);
+    }
+
+    // Build off-RT telemetry snapshot of per-node latencies, cumulative latencies,
+    // inserted __pdc_* DelayNodes, and per-endpoint published latencies.
+    {
+        std::unordered_map<std::string, uint32_t> cumLat;
+        const auto topoOrder = plan->graph.topologicalSort();
+        for (const auto& nid : topoOrder) {
+            const auto* node = plan->graph.findNode(nid);
+            if (!node) continue;
+
+            uint32_t maxIn = 0;
+            for (const auto* edge : plan->graph.edgesTo(nid)) {
+                auto it = cumLat.find(edge->sourceNodeId);
+                if (it != cumLat.end()) {
+                    maxIn = std::max(maxIn, it->second);
+                }
+            }
+
+            uint32_t ownLat = 0;
+            switch (node->type) {
+                case NodeType::Plugin:
+                    ownLat = node->latencySamples;
+                    break;
+                case NodeType::Delay:
+                    ownLat = node->delayConfig ? node->delayConfig->delaySamples : node->latencySamples;
+                    break;
+                case NodeType::Receive:
+                    ownLat = node->latencySamples;
+                    break;
+                default:
+                    ownLat = 0;
+                    break;
+            }
+
+            const uint32_t nodeCum = (node->type == NodeType::Receive) ? ownLat : (maxIn + ownLat);
+            cumLat[nid] = nodeCum;
+
+            const bool isPdc = nid.starts_with("__pdc_");
+            auto* nm = plan->metricsSnapshot.add_nodes();
+            nm->set_node_id(nid);
+            nm->set_own_latency_samples(ownLat);
+            nm->set_cumulative_latency_samples(nodeCum);
+            nm->set_is_pdc_node(isPdc);
+
+            if (isPdc && node->delayConfig) {
+                const auto inEdges = plan->graph.edgesTo(nid);
+                const auto outEdges = plan->graph.edgesFrom(nid);
+                if (!inEdges.empty() && !outEdges.empty()) {
+                    auto* pdc = plan->metricsSnapshot.add_pdc_insertions();
+                    pdc->set_pdc_node_id(nid);
+                    pdc->set_source_node_id(inEdges[0]->sourceNodeId);
+                    pdc->set_source_port(inEdges[0]->sourcePort);
+                    pdc->set_dest_node_id(outEdges[0]->destNodeId);
+                    pdc->set_dest_port(outEdges[0]->destPort);
+                    pdc->set_delay_samples(node->delayConfig->delaySamples);
+                }
+            }
+        }
+
+        for (const auto& ep : plan->outputEndpoints) {
+            auto* em = plan->metricsSnapshot.add_endpoints();
+            em->set_node_id(ep.nodeId);
+            em->set_shm_name(ep.shmName);
+            em->set_latency_samples(ep.publishedLatency);
+        }
     }
 
     return plan;
@@ -976,11 +1043,17 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         toDrop.clear();
     };
 
+    // Latest off-RT metrics snapshot (guarded by controlOpMutex, never touched by RT thread)
+    rps::host::SliceMetricsResult latestMetrics = activePlan->metricsSnapshot;
+    latestMetrics.set_plan_generation(1);
+
     // Helper: stage a newly built LiveAudioPlan, wait for the RT thread to swap it in,
     // and only THEN publish its updated endpoint latencies to downstream/external rings.
     auto commitPlanSwap = [&](std::shared_ptr<LiveAudioPlan> nextPlan) {
         std::vector<std::pair<rps::audio::SharedAudioRing*, uint32_t>> toPublish;
+        rps::host::SliceMetricsResult nextMetrics;
         if (nextPlan) {
+            nextMetrics = nextPlan->metricsSnapshot;
             toPublish.reserve(nextPlan->outputEndpoints.size());
             for (const auto& ep : nextPlan->outputEndpoints) {
                 if (ep.ring) {
@@ -1005,6 +1078,8 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         for (const auto& [ring, lat] : toPublish) {
             ring->publishLatency(lat);
         }
+        nextMetrics.set_plan_generation(swapGeneration.load(std::memory_order_acquire) + 1);
+        latestMetrics = std::move(nextMetrics);
         reclaimRetiredPlans();
     };
 
@@ -1167,6 +1242,16 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             } else {
                 evt.mutable_parameter_list();
             }
+            sendEvent(evt);
+            return true;
+        }
+
+        if (cmd.has_get_slice_metrics()) {
+            checkAndRecompensateLatencyLocked();
+            rps::host::HostEvent evt;
+            evt.set_node_id(nodeId);
+            evt.set_request_id(reqId);
+            *evt.mutable_slice_metrics() = latestMetrics;
             sendEvent(evt);
             return true;
         }

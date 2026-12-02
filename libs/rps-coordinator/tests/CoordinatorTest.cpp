@@ -773,3 +773,99 @@ TEST(Coordinator_MultiSliceOutOfProcess_RuntimeLatencyRecompensation) {
     rps::audio::SharedAudioRing::remove(b0Name);
     rps::audio::SharedAudioRing::remove(b1Name);
 }
+
+TEST(Coordinator_ListGraphsAndTelemetryPreview) {
+    Coordinator coord;
+    auto g1 = coord.createGraph({48000, 128});
+    coord.setGraphName(g1, "PDC Diamond");
+    auto g2 = coord.createGraph({96000, 256});
+    coord.setGraphName(g2, "Empty");
+
+    auto listed = coord.listGraphs();
+    ASSERT_EQ(listed.size(), 2u);
+
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    coord.addNode(g1, createInputNode("in", {stereo, ""}));
+    coord.addNode(g1, createDelayNode("delay_wet", {stereo, 24}));
+    coord.addNode(g1, createGainNode("dry_gain", {stereo, 0.5f, false, false}));
+    coord.addNode(g1, createMixerNode("mix", {stereo, 2, {1.0f, 1.0f}}));
+    coord.addNode(g1, createOutputNode("out", {stereo, ""}));
+
+    coord.connectNodes(g1, "in", 0, "delay_wet", 0);
+    coord.connectNodes(g1, "in", 0, "dry_gain", 0);
+    coord.connectNodes(g1, "delay_wet", 0, "mix", 0);
+    auto dryToMixEdge = coord.connectNodes(g1, "dry_gain", 0, "mix", 1);
+    coord.connectNodes(g1, "mix", 0, "out", 0);
+
+    auto tel = coord.getGraphTelemetry(g1);
+    ASSERT_EQ(tel.sampleRate, 48000u);
+    ASSERT_EQ(tel.blockSize, 128u);
+    ASSERT_EQ(tel.totalOutputLatencySamples, 24u);
+    ASSERT_EQ(tel.nodeOwnLatency.at("delay_wet"), 24u);
+    ASSERT_EQ(tel.nodeCumulativeLatency.at("delay_wet"), 24u);
+    ASSERT_EQ(tel.nodeCumulativeLatency.at("dry_gain"), 0u);
+    ASSERT_EQ(tel.nodeCumulativeLatency.at("mix"), 24u);
+    ASSERT_EQ(tel.nodeCumulativeLatency.at("out"), 24u);
+    ASSERT_EQ(tel.pdcNodes.size(), 1u);
+    ASSERT_EQ(tel.pdcNodes[0].delaySamples, 24u);
+    ASSERT_TRUE(tel.edgeTelemetry.contains(dryToMixEdge));
+    ASSERT_EQ(tel.edgeTelemetry.at(dryToMixEdge).pdcDelaySamples, 24u);
+    ASSERT_TRUE(!tel.edgeTelemetry.at(dryToMixEdge).pdcNodeId.empty());
+}
+
+TEST(Coordinator_LiveOutOfProcessTelemetry_PdcAndSlicePid) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::printf(" [SKIP: rps-pluginhost not found]");
+        return;
+    }
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+    auto gid = coord.createGraph({48000, 64});
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+
+    coord.addNode(gid, createInputNode("in", {stereo, ""}));
+    coord.addNode(gid, createDelayNode("delay16", {stereo, 16}));
+    coord.addNode(gid, createGainNode("dry", {stereo, 1.0f, false, false}));
+    coord.addNode(gid, createMixerNode("mix", {stereo, 2, {1.0f, 1.0f}}));
+    coord.addNode(gid, createOutputNode("out", {stereo, ""}));
+
+    coord.connectNodes(gid, "in", 0, "delay16", 0);
+    coord.connectNodes(gid, "in", 0, "dry", 0);
+    coord.connectNodes(gid, "delay16", 0, "mix", 0);
+    auto dryEdge = coord.connectNodes(gid, "dry", 0, "mix", 1);
+    coord.connectNodes(gid, "mix", 0, "out", 0);
+
+    // Activate out-of-process (single slice running real rps-pluginhost.exe)
+    coord.activateGraph(gid, SlicingStrategy::Performance);
+
+    // Wait briefly until the worker publishes latency & answers GetSliceMetricsCommand
+    GraphTelemetry tel;
+    bool gotLive = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        tel = coord.getGraphTelemetry(gid);
+        if (tel.telemetryGeneration >= 1 &&
+            tel.totalOutputLatencySamples == 16u &&
+            tel.edgeTelemetry.contains(dryEdge) &&
+            tel.edgeTelemetry.at(dryEdge).pdcDelaySamples == 16u) {
+            gotLive = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(gotLive);
+    ASSERT_EQ(tel.slices.size(), 1u);
+    ASSERT_EQ(tel.slices[0].state, "running");
+    ASSERT_TRUE(tel.slices[0].pid > 0);
+    ASSERT_EQ(tel.nodeOwnLatency.at("delay16"), 16u);
+    ASSERT_EQ(tel.nodeCumulativeLatency.at("mix"), 16u);
+    ASSERT_EQ(tel.nodeCumulativeLatency.at("out"), 16u);
+    ASSERT_EQ(tel.pdcNodes.size(), 1u);
+    ASSERT_EQ(tel.pdcNodes[0].delaySamples, 16u);
+    ASSERT_EQ(tel.edgeTelemetry.at(dryEdge).pdcDelaySamples, 16u);
+
+    coord.deactivateGraph(gid);
+    coord.destroyGraph(gid);
+}

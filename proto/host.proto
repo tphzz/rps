@@ -20,6 +20,7 @@ message HostCommand {
     GetParametersCommand get_parameters = 7;
     GetPresetsCommand get_presets = 8;
     SwapGraphCommand swap_graph = 9;
+    GetSliceMetricsCommand get_slice_metrics = 12;
   }
   string node_id = 10;       // Empty in single-plugin mode; targets a node ID in graph mode
   uint64 request_id = 11;    // Optional correlation ID echoed in response HostEvent
@@ -40,6 +41,7 @@ message HostEvent {
     rps.v1.PresetLoaded preset_loaded = 10;
     SwapGraphResult swap_graph_result = 11;
     rps.v1.GuiError gui_error = 12;
+    SliceMetricsResult slice_metrics = 13;
   }
   string node_id = 20;       // Originating node ID in graph mode
   uint64 request_id = 21;    // Echoed HostCommand.request_id for request/response matching
@@ -67,6 +69,8 @@ message LoadPresetCommand {
 message SwapGraphCommand {
   string graph_json = 1;     // Updated subgraph JSON to prepare off-RT and swap atomically
 }
+
+message GetSliceMetricsCommand {}
 
 // ---------------------------------------------------------------------------
 // Host → server events
@@ -97,4 +101,33 @@ message LoadPresetResult {
 message SwapGraphResult {
   bool success = 1;
   string error = 2;
+}
+
+message SliceNodeMetric {
+  string node_id = 1;
+  uint32 own_latency_samples = 2;
+  uint32 cumulative_latency_samples = 3;
+  bool is_pdc_node = 4;
+}
+
+message SlicePdcInsertion {
+  string pdc_node_id = 1;
+  string source_node_id = 2;
+  uint32 source_port = 3;
+  string dest_node_id = 4;
+  uint32 dest_port = 5;
+  uint32 delay_samples = 6;
+}
+
+message SliceEndpointLatency {
+  string node_id = 1;
+  string shm_name = 2;
+  uint32 latency_samples = 3;
+}
+
+message SliceMetricsResult {
+  repeated SliceNodeMetric nodes = 1;
+  repeated SlicePdcInsertion pdc_insertions = 2;
+  repeated SliceEndpointLatency endpoints = 3;
+  uint64 plan_generation = 4;
 }

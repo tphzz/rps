@@ -1,0 +1,721 @@
+"""Contextual right-hand Inspector for nodes, edges, slices, latencies, and PDC."""
+
+from __future__ import annotations
+
+import math
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QSlider,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from rps_client_gui.models import (
+    EdgeModel,
+    GraphDetailModel,
+    NodeModel,
+    SliceModel,
+    format_latency,
+)
+from rps_client_gui.theme import mono_font
+
+
+class InspectorWidget(QWidget):
+    """Right-hand developer inspector: Selection details + Slices/PDC/Bridges overview."""
+
+    open_gui_clicked = Signal(str)           # node_id
+    close_gui_clicked = Signal(str)          # node_id
+    save_node_state_clicked = Signal(str)    # node_id
+    load_node_state_clicked = Signal(str)    # node_id
+    refresh_params_clicked = Signal(str)     # node_id
+    refresh_presets_clicked = Signal(str)    # node_id
+    load_preset_clicked = Signal(str, str)   # (node_id, preset_id)
+    gain_changed = Signal(str, float, bool, bool)  # (node_id, linear_gain, mute, bypass)
+    remove_node_clicked = Signal(str)        # node_id
+    disconnect_edge_clicked = Signal(str)    # edge_id
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._graph: GraphDetailModel | None = None
+        self._selected_node: NodeModel | None = None
+        self._selected_edge: EdgeModel | None = None
+        self._selected_slice: SliceModel | None = None
+        self._updating_gain_ui = False
+        self._node_params_cache: dict[str, list[dict]] = {}
+        self._node_presets_cache: dict[str, list[dict]] = {}
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs)
+
+        # --- Tab 1: Selection Inspector ---
+        sel_container = QWidget()
+        sel_layout = QVBoxLayout(sel_container)
+        sel_layout.setContentsMargins(4, 4, 4, 4)
+        self.stack = QStackedWidget()
+        sel_layout.addWidget(self.stack)
+
+        # Page 0: Graph Summary
+        self.page_graph = self._build_graph_summary_page()
+        self.stack.addWidget(self.page_graph)
+
+        # Page 1: Plugin Node Inspector
+        self.page_plugin = self._build_plugin_page()
+        self.stack.addWidget(self.page_plugin)
+
+        # Page 2: Gain Node Inspector
+        self.page_gain = self._build_gain_page()
+        self.stack.addWidget(self.page_gain)
+
+        # Page 3: Generic DSP / Delay / IO / PDC Node Inspector
+        self.page_generic = self._build_generic_node_page()
+        self.stack.addWidget(self.page_generic)
+
+        # Page 4: Edge Inspector
+        self.page_edge = self._build_edge_page()
+        self.stack.addWidget(self.page_edge)
+
+        # Page 5: Slice Inspector
+        self.page_slice = self._build_slice_page()
+        self.stack.addWidget(self.page_slice)
+
+        self.tabs.addTab(sel_container, "Inspector")
+
+        # --- Tab 2: Slices, Bridges & PDC Diagnostics ---
+        diag_container = self._build_diagnostics_tab()
+        self.tabs.addTab(diag_container, "Slices / PDC")
+
+    def _build_graph_summary_page(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.g_id_lbl = QLabel("—")
+        self.g_id_lbl.setFont(mono_font(9.0))
+        self.g_state_lbl = QLabel("—")
+        self.g_strat_lbl = QLabel("—")
+        self.g_audio_lbl = QLabel("—")
+        self.g_lat_lbl = QLabel("—")
+        self.g_lat_lbl.setFont(mono_font(9.0))
+        self.g_lat_lbl.setStyleSheet("color: #FDE68A; font-weight: 600;")
+        self.g_pdc_lbl = QLabel("—")
+        self.g_shm_lbl = QLabel("—")
+        self.g_shm_lbl.setFont(mono_font(8.0))
+        form.addRow("Graph ID:", self.g_id_lbl)
+        form.addRow("State:", self.g_state_lbl)
+        form.addRow("Strategy:", self.g_strat_lbl)
+        form.addRow("Format:", self.g_audio_lbl)
+        form.addRow("Total Output Latency:", self.g_lat_lbl)
+        form.addRow("PDC Delay Nodes:", self.g_pdc_lbl)
+        form.addRow("External SHM:", self.g_shm_lbl)
+        hint = QLabel("Click any Node, Edge, or Slice on the canvas to inspect & control it.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9CA3AF; padding-top: 12px;")
+        form.addRow(hint)
+        return w
+
+    def _build_plugin_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(6)
+
+        info_box = QGroupBox("Plugin Node")
+        form = QFormLayout(info_box)
+        self.p_id_lbl = QLabel("—")
+        self.p_id_lbl.setFont(mono_font(9.0))
+        self.p_fmt_lbl = QLabel("—")
+        self.p_slice_lbl = QLabel("—")
+        self.p_own_lat_lbl = QLabel("—")
+        self.p_own_lat_lbl.setStyleSheet("color: #FDE68A; font-weight: 600;")
+        self.p_cum_lat_lbl = QLabel("—")
+        self.p_cum_lat_lbl.setStyleSheet("color: #93C5FD;")
+        self.p_path_lbl = QLabel("—")
+        self.p_path_lbl.setWordWrap(True)
+        self.p_path_lbl.setFont(mono_font(8.0))
+        form.addRow("Node ID:", self.p_id_lbl)
+        form.addRow("Format:", self.p_fmt_lbl)
+        form.addRow("Slice:", self.p_slice_lbl)
+        form.addRow("Own Latency:", self.p_own_lat_lbl)
+        form.addRow("Cumulative Latency:", self.p_cum_lat_lbl)
+        form.addRow("Path:", self.p_path_lbl)
+        layout.addWidget(info_box)
+
+        # Action buttons
+        btn_row1 = QHBoxLayout()
+        self.p_open_gui_btn = QPushButton("Open Native GUI")
+        self.p_open_gui_btn.setProperty("accent", "primary")
+        self.p_open_gui_btn.clicked.connect(
+            lambda: self._selected_node and self.open_gui_clicked.emit(self._selected_node.node_id)
+        )
+        self.p_close_gui_btn = QPushButton("Close GUI")
+        self.p_close_gui_btn.clicked.connect(
+            lambda: self._selected_node and self.close_gui_clicked.emit(self._selected_node.node_id)
+        )
+        btn_row1.addWidget(self.p_open_gui_btn)
+        btn_row1.addWidget(self.p_close_gui_btn)
+        layout.addLayout(btn_row1)
+
+        btn_row2 = QHBoxLayout()
+        self.p_save_state_btn = QPushButton("Save State…")
+        self.p_save_state_btn.clicked.connect(
+            lambda: self._selected_node and self.save_node_state_clicked.emit(self._selected_node.node_id)
+        )
+        self.p_load_state_btn = QPushButton("Load State…")
+        self.p_load_state_btn.clicked.connect(
+            lambda: self._selected_node and self.load_node_state_clicked.emit(self._selected_node.node_id)
+        )
+        self.p_remove_btn = QPushButton("Remove")
+        self.p_remove_btn.setProperty("accent", "danger")
+        self.p_remove_btn.clicked.connect(
+            lambda: self._selected_node and self.remove_node_clicked.emit(self._selected_node.node_id)
+        )
+        btn_row2.addWidget(self.p_save_state_btn)
+        btn_row2.addWidget(self.p_load_state_btn)
+        btn_row2.addWidget(self.p_remove_btn)
+        layout.addLayout(btn_row2)
+
+        # Sub-tabs for Parameters and Presets
+        sub_tabs = QTabWidget()
+
+        # Parameters tab
+        ptab = QWidget()
+        pl = QVBoxLayout(ptab)
+        pl.setContentsMargins(4, 4, 4, 4)
+        pbar = QHBoxLayout()
+        self.p_param_filter = QLineEdit()
+        self.p_param_filter.setPlaceholderText("Filter parameters…")
+        self.p_param_filter.textChanged.connect(self._render_plugin_params)
+        pbar.addWidget(self.p_param_filter, stretch=1)
+        pref_btn = QPushButton("Refresh")
+        pref_btn.clicked.connect(
+            lambda: self._selected_node and self.refresh_params_clicked.emit(self._selected_node.node_id)
+        )
+        pbar.addWidget(pref_btn)
+        pl.addLayout(pbar)
+
+        self.p_param_table = QTableWidget(0, 4)
+        self.p_param_table.setHorizontalHeaderLabels(["#", "Name", "Value", "Display"])
+        self.p_param_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.p_param_table.setAlternatingRowColors(True)
+        self.p_param_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.p_param_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.p_param_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.p_param_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        pl.addWidget(self.p_param_table)
+        sub_tabs.addTab(ptab, "Parameters")
+
+        # Presets tab
+        prtab = QWidget()
+        prl = QVBoxLayout(prtab)
+        prl.setContentsMargins(4, 4, 4, 4)
+        prbar = QHBoxLayout()
+        self.p_preset_filter = QLineEdit()
+        self.p_preset_filter.setPlaceholderText("Filter presets…")
+        self.p_preset_filter.textChanged.connect(self._render_plugin_presets)
+        prbar.addWidget(self.p_preset_filter, stretch=1)
+        prref_btn = QPushButton("Refresh")
+        prref_btn.clicked.connect(
+            lambda: self._selected_node and self.refresh_presets_clicked.emit(self._selected_node.node_id)
+        )
+        prbar.addWidget(prref_btn)
+        prl.addLayout(prbar)
+
+        self.p_preset_table = QTableWidget(0, 3)
+        self.p_preset_table.setHorizontalHeaderLabels(["#", "Name", "Category"])
+        self.p_preset_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.p_preset_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.p_preset_table.setAlternatingRowColors(True)
+        self.p_preset_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.p_preset_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.p_preset_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.p_preset_table.itemDoubleClicked.connect(lambda _: self._emit_load_selected_preset())
+        prl.addWidget(self.p_preset_table)
+
+        load_pr_btn = QPushButton("Load Selected Preset")
+        load_pr_btn.setProperty("accent", "primary")
+        load_pr_btn.clicked.connect(self._emit_load_selected_preset)
+        prl.addWidget(load_pr_btn)
+        sub_tabs.addTab(prtab, "Presets")
+
+        layout.addWidget(sub_tabs, stretch=1)
+        return w
+
+    def _build_gain_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        box = QGroupBox("Gain Node (Live Control)")
+        form = QFormLayout(box)
+
+        self.gn_id_lbl = QLabel("—")
+        self.gn_id_lbl.setFont(mono_font(9.0))
+        self.gn_lat_lbl = QLabel("—")
+        self.gn_db_lbl = QLabel("0.0 dB")
+        self.gn_db_lbl.setFont(mono_font(9.5))
+
+        self.gn_slider = QSlider(Qt.Orientation.Horizontal)
+        self.gn_slider.setRange(-600, 240)  # -60.0 dB to +24.0 dB in 0.1 dB steps
+        self.gn_slider.setValue(0)
+        self.gn_slider.valueChanged.connect(self._on_gain_slider)
+
+        self.gn_linear_spin = QDoubleSpinBox()
+        self.gn_linear_spin.setRange(0.0, 16.0)
+        self.gn_linear_spin.setDecimals(4)
+        self.gn_linear_spin.setSingleStep(0.05)
+        self.gn_linear_spin.setValue(1.0)
+        self.gn_linear_spin.valueChanged.connect(self._on_gain_spin)
+
+        self.gn_mute_cb = QCheckBox("Mute")
+        self.gn_mute_cb.toggled.connect(self._emit_gain_update)
+        self.gn_bypass_cb = QCheckBox("Bypass")
+        self.gn_bypass_cb.toggled.connect(self._emit_gain_update)
+
+        form.addRow("Node ID:", self.gn_id_lbl)
+        form.addRow("Cumulative Lat:", self.gn_lat_lbl)
+        form.addRow("Gain (dB):", self.gn_db_lbl)
+        form.addRow("Slider:", self.gn_slider)
+        form.addRow("Linear Gain:", self.gn_linear_spin)
+        flags_row = QHBoxLayout()
+        flags_row.addWidget(self.gn_mute_cb)
+        flags_row.addWidget(self.gn_bypass_cb)
+        form.addRow("Flags:", flags_row)
+        layout.addWidget(box)
+
+        rm_btn = QPushButton("Remove Node")
+        rm_btn.setProperty("accent", "danger")
+        rm_btn.clicked.connect(
+            lambda: self._selected_node and self.remove_node_clicked.emit(self._selected_node.node_id)
+        )
+        layout.addWidget(rm_btn)
+        layout.addStretch()
+        return w
+
+    def _build_generic_node_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        box = QGroupBox("Node Details")
+        form = QFormLayout(box)
+        self.gen_id_lbl = QLabel("—")
+        self.gen_id_lbl.setFont(mono_font(9.0))
+        self.gen_type_lbl = QLabel("—")
+        self.gen_layout_lbl = QLabel("—")
+        self.gen_ports_lbl = QLabel("—")
+        self.gen_slice_lbl = QLabel("—")
+        self.gen_own_lat_lbl = QLabel("—")
+        self.gen_own_lat_lbl.setStyleSheet("color: #FDE68A; font-weight: 600;")
+        self.gen_cum_lat_lbl = QLabel("—")
+        self.gen_extra_lbl = QLabel("—")
+        self.gen_extra_lbl.setWordWrap(True)
+        self.gen_extra_lbl.setFont(mono_font(8.5))
+
+        form.addRow("Node ID:", self.gen_id_lbl)
+        form.addRow("Type:", self.gen_type_lbl)
+        form.addRow("Layout:", self.gen_layout_lbl)
+        form.addRow("Ports:", self.gen_ports_lbl)
+        form.addRow("Slice:", self.gen_slice_lbl)
+        form.addRow("Own Latency:", self.gen_own_lat_lbl)
+        form.addRow("Cumulative Lat:", self.gen_cum_lat_lbl)
+        form.addRow("Config:", self.gen_extra_lbl)
+        layout.addWidget(box)
+
+        self.gen_remove_btn = QPushButton("Remove Node")
+        self.gen_remove_btn.setProperty("accent", "danger")
+        self.gen_remove_btn.clicked.connect(
+            lambda: self._selected_node and self.remove_node_clicked.emit(self._selected_node.node_id)
+        )
+        layout.addWidget(self.gen_remove_btn)
+        layout.addStretch()
+        return w
+
+    def _build_edge_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        box = QGroupBox("Edge / Connection Telemetry")
+        form = QFormLayout(box)
+        self.e_id_lbl = QLabel("—")
+        self.e_id_lbl.setFont(mono_font(9.0))
+        self.e_conn_lbl = QLabel("—")
+        self.e_conn_lbl.setFont(mono_font(9.0))
+        self.e_pdc_lbl = QLabel("—")
+        self.e_pdc_lbl.setStyleSheet("color: #FDE68A; font-weight: 600;")
+        self.e_pdc_node_lbl = QLabel("—")
+        self.e_bridge_lbl = QLabel("—")
+        self.e_bridge_lat_lbl = QLabel("—")
+        form.addRow("Edge ID:", self.e_id_lbl)
+        form.addRow("Route:", self.e_conn_lbl)
+        form.addRow("PDC Compensation:", self.e_pdc_lbl)
+        form.addRow("PDC DelayNode:", self.e_pdc_node_lbl)
+        form.addRow("Cross-Slice SHM:", self.e_bridge_lbl)
+        form.addRow("Bridge Latency:", self.e_bridge_lat_lbl)
+        layout.addWidget(box)
+
+        disc_btn = QPushButton("Disconnect Edge")
+        disc_btn.setProperty("accent", "danger")
+        disc_btn.clicked.connect(
+            lambda: self._selected_edge and self.disconnect_edge_clicked.emit(self._selected_edge.edge_id)
+        )
+        layout.addWidget(disc_btn)
+        layout.addStretch()
+        return w
+
+    def _build_slice_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        box = QGroupBox("Process Slice Diagnostics")
+        form = QFormLayout(box)
+        self.s_idx_lbl = QLabel("—")
+        self.s_id_lbl = QLabel("—")
+        self.s_state_lbl = QLabel("—")
+        self.s_pid_lbl = QLabel("—")
+        self.s_nodes_lbl = QLabel("—")
+        self.s_nodes_lbl.setWordWrap(True)
+        form.addRow("Slice Index:", self.s_idx_lbl)
+        form.addRow("Slice ID:", self.s_id_lbl)
+        form.addRow("State:", self.s_state_lbl)
+        form.addRow("Worker PID:", self.s_pid_lbl)
+        form.addRow("Owned Nodes:", self.s_nodes_lbl)
+        layout.addWidget(box)
+
+        layout.addWidget(QLabel("Recent Worker stderr:"))
+        self.s_stderr_edit = QPlainTextEdit()
+        self.s_stderr_edit.setReadOnly(True)
+        self.s_stderr_edit.setFont(mono_font(8.0))
+        layout.addWidget(self.s_stderr_edit, stretch=1)
+        return w
+
+    def _build_diagnostics_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        layout.addWidget(QLabel("Process Slices"))
+        self.slices_table = QTableWidget(0, 5)
+        self.slices_table.setHorizontalHeaderLabels(["#", "Slice ID", "State", "PID", "Nodes"])
+        self.slices_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.slices_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.slices_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.slices_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.slices_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.slices_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.slices_table.itemSelectionChanged.connect(self._on_diag_slice_selected)
+        layout.addWidget(self.slices_table)
+
+        layout.addWidget(QLabel("PDC Delay Compensations"))
+        self.pdc_table = QTableWidget(0, 4)
+        self.pdc_table.setHorizontalHeaderLabels(["PDC Node", "Compensated Edge", "Delay", "Slice"])
+        self.pdc_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.pdc_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.pdc_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.pdc_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.pdc_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.pdc_table)
+
+        layout.addWidget(QLabel("Cross-Slice SHM Bridges"))
+        self.bridges_table = QTableWidget(0, 4)
+        self.bridges_table.setHorizontalHeaderLabels(["SHM Name", "Slices", "Edge", "Latency"])
+        self.bridges_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.bridges_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.bridges_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.bridges_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.bridges_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(self.bridges_table)
+
+        layout.addWidget(QLabel("Selected Slice stderr:"))
+        self.diag_stderr = QPlainTextEdit()
+        self.diag_stderr.setReadOnly(True)
+        self.diag_stderr.setMaximumHeight(95)
+        self.diag_stderr.setFont(mono_font(8.0))
+        layout.addWidget(self.diag_stderr)
+        return w
+
+    # --- Public update methods ---
+
+    def set_graph(self, graph: GraphDetailModel | None) -> None:
+        self._graph = graph
+        if graph is None:
+            self._selected_node = None
+            self._selected_edge = None
+            self._selected_slice = None
+            self.g_id_lbl.setText("—")
+            self.g_state_lbl.setText("—")
+            self.g_strat_lbl.setText("—")
+            self.g_audio_lbl.setText("—")
+            self.g_lat_lbl.setText("—")
+            self.g_pdc_lbl.setText("—")
+            self.g_shm_lbl.setText("—")
+            self.slices_table.setRowCount(0)
+            self.pdc_table.setRowCount(0)
+            self.bridges_table.setRowCount(0)
+            self.stack.setCurrentWidget(self.page_graph)
+            return
+
+        sr = graph.sample_rate
+        self.g_id_lbl.setText(f"{graph.name} ({graph.graph_id})" if graph.name else graph.graph_id)
+        self.g_state_lbl.setText(graph.state.upper())
+        self.g_strat_lbl.setText(graph.strategy)
+        self.g_audio_lbl.setText(f"{sr} Hz / {graph.block_size} smp")
+        self.g_lat_lbl.setText(format_latency(graph.total_output_latency_samples, sr))
+        self.g_pdc_lbl.setText(str(len(graph.pdc_nodes)))
+        self.g_shm_lbl.setText(graph.audio_shm_name or "(inactive)")
+
+        # Populate Slices table
+        self.slices_table.setRowCount(len(graph.slices))
+        for row, s in enumerate(graph.slices):
+            idx_item = QTableWidgetItem(f"S{s.slice_index}")
+            idx_item.setData(Qt.ItemDataRole.UserRole, s)
+            self.slices_table.setItem(row, 0, idx_item)
+            self.slices_table.setItem(row, 1, QTableWidgetItem(s.slice_id))
+            self.slices_table.setItem(row, 2, QTableWidgetItem(s.state.upper()))
+            self.slices_table.setItem(row, 3, QTableWidgetItem(str(s.pid) if s.pid > 0 else "—"))
+            self.slices_table.setItem(row, 4, QTableWidgetItem(", ".join(s.node_ids)))
+
+        # Populate PDC table
+        self.pdc_table.setRowCount(len(graph.pdc_nodes))
+        for row, p in enumerate(graph.pdc_nodes):
+            self.pdc_table.setItem(row, 0, QTableWidgetItem(p.pdc_node_id))
+            self.pdc_table.setItem(
+                row, 1, QTableWidgetItem(f"{p.source_node_id}:{p.source_port} → {p.dest_node_id}:{p.dest_port}")
+            )
+            self.pdc_table.setItem(row, 2, QTableWidgetItem(f"+{format_latency(p.delay_samples, sr)}"))
+            self.pdc_table.setItem(row, 3, QTableWidgetItem(f"S{p.slice_index}" if p.slice_index >= 0 else "—"))
+
+        # Populate Bridges table
+        self.bridges_table.setRowCount(len(graph.bridges))
+        for row, b in enumerate(graph.bridges):
+            self.bridges_table.setItem(row, 0, QTableWidgetItem(b.shm_name))
+            self.bridges_table.setItem(row, 1, QTableWidgetItem(f"S{b.source_slice_index} → S{b.dest_slice_index}"))
+            self.bridges_table.setItem(
+                row, 2, QTableWidgetItem(f"{b.source_node_id}:{b.source_port} → {b.dest_node_id}:{b.dest_port}")
+            )
+            self.bridges_table.setItem(row, 3, QTableWidgetItem(format_latency(b.latency_samples, sr)))
+
+        # Refresh currently inspected item if still present
+        if self._selected_node is not None and not self._selected_node.is_pdc_node:
+            updated = graph.node_map().get(self._selected_node.node_id)
+            if updated:
+                self.inspect_node(updated)
+            else:
+                self.inspect_node(None)
+        elif self._selected_edge is not None:
+            updated_e = graph.edge_map().get(self._selected_edge.edge_id)
+            if updated_e:
+                self.inspect_edge(updated_e)
+            else:
+                self.inspect_node(None)
+
+    def inspect_node(self, node: NodeModel | None) -> None:
+        self._selected_node = node
+        self._selected_edge = None
+        self._selected_slice = None
+        if node is None:
+            self.stack.setCurrentWidget(self.page_graph)
+            return
+
+        sr = self._graph.sample_rate if self._graph else 48000
+        if node.node_type == "plugin":
+            self.p_id_lbl.setText(node.node_id)
+            self.p_fmt_lbl.setText(node.plugin_format.upper())
+            s_txt = f"S{node.slice_index}" if node.slice_index >= 0 else "unassigned"
+            if node.slice_hint:
+                s_txt += f" (hint: {node.slice_hint})"
+            self.p_slice_lbl.setText(s_txt)
+            self.p_own_lat_lbl.setText(format_latency(node.latency_samples, sr))
+            self.p_cum_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
+            self.p_path_lbl.setText(node.plugin_path)
+            is_active = bool(self._graph and self._graph.state == "active")
+            self.p_open_gui_btn.setEnabled(is_active)
+            self.p_close_gui_btn.setEnabled(is_active)
+            self.p_save_state_btn.setEnabled(is_active)
+            self.p_load_state_btn.setEnabled(is_active)
+            self._render_plugin_params()
+            self._render_plugin_presets()
+            self.stack.setCurrentWidget(self.page_plugin)
+        elif node.node_type == "gain":
+            self._updating_gain_ui = True
+            self.gn_id_lbl.setText(node.node_id)
+            self.gn_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
+            lin = max(0.0, node.gain_value)
+            db = -60.0 if lin <= 1e-3 else max(-60.0, min(24.0, 20.0 * math.log10(lin)))
+            self.gn_db_lbl.setText("-inf dB" if lin <= 1e-6 else f"{db:+.1f} dB")
+            self.gn_slider.setValue(round(db * 10))
+            self.gn_linear_spin.setValue(lin)
+            self.gn_mute_cb.setChecked(node.gain_mute)
+            self.gn_bypass_cb.setChecked(node.gain_bypass)
+            self._updating_gain_ui = False
+            self.stack.setCurrentWidget(self.page_gain)
+        else:
+            self.gen_id_lbl.setText(node.node_id)
+            self.gen_type_lbl.setText("synthetic PDC delay" if node.is_pdc_node else node.node_type)
+            self.gen_layout_lbl.setText(f"{node.channel_format} ({node.input_channels}→{node.output_channels}ch)")
+            self.gen_ports_lbl.setText(f"{node.input_port_count} in / {node.output_port_count} out")
+            s_txt = f"S{node.slice_index}" if node.slice_index >= 0 else "—"
+            if node.slice_hint:
+                s_txt += f" (hint: {node.slice_hint})"
+            self.gen_slice_lbl.setText(s_txt)
+            self.gen_own_lat_lbl.setText(format_latency(node.latency_samples, sr))
+            self.gen_cum_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
+            extra_parts = []
+            if node.node_type == "delay" or node.is_pdc_node:
+                extra_parts.append(f"delay_samples = {node.delay_samples}")
+            if node.mixer_input_gains:
+                extra_parts.append("mixer_gains = [" + ", ".join(f"{g:.2f}" for g in node.mixer_input_gains) + "]")
+            if node.shm_name:
+                extra_parts.append(f"shm = {node.shm_name}")
+            self.gen_extra_lbl.setText("\n".join(extra_parts) if extra_parts else "—")
+            self.gen_remove_btn.setEnabled(not node.is_pdc_node)
+            self.stack.setCurrentWidget(self.page_generic)
+
+    def inspect_edge(self, edge: EdgeModel) -> None:
+        self._selected_node = None
+        self._selected_edge = edge
+        self._selected_slice = None
+        sr = self._graph.sample_rate if self._graph else 48000
+        self.e_id_lbl.setText(edge.edge_id)
+        self.e_conn_lbl.setText(f"{edge.source_node_id}:{edge.source_port} → {edge.dest_node_id}:{edge.dest_port}")
+        if edge.pdc_delay_samples > 0:
+            self.e_pdc_lbl.setText(f"+{format_latency(edge.pdc_delay_samples, sr)}")
+            self.e_pdc_node_lbl.setText(edge.pdc_node_id or "—")
+        else:
+            self.e_pdc_lbl.setText("0 smp (aligned)")
+            self.e_pdc_node_lbl.setText("—")
+        if edge.is_cross_slice:
+            self.e_bridge_lbl.setText(edge.bridge_shm_name)
+            self.e_bridge_lat_lbl.setText(format_latency(edge.bridge_latency_samples, sr))
+        else:
+            self.e_bridge_lbl.setText("Intra-slice (zero-copy)")
+            self.e_bridge_lat_lbl.setText("—")
+        self.stack.setCurrentWidget(self.page_edge)
+
+    def inspect_slice(self, s: SliceModel) -> None:
+        self._selected_node = None
+        self._selected_edge = None
+        self._selected_slice = s
+        self.s_idx_lbl.setText(f"S{s.slice_index}")
+        self.s_id_lbl.setText(s.slice_id)
+        self.s_state_lbl.setText(s.state.upper())
+        self.s_pid_lbl.setText(str(s.pid) if s.pid > 0 else "—")
+        self.s_nodes_lbl.setText(", ".join(s.node_ids) or "—")
+        self.s_stderr_edit.setPlainText(s.recent_stderr or "(no stderr captured)")
+        self.stack.setCurrentWidget(self.page_slice)
+
+    # --- Parameter & Preset caches for PluginNodes ---
+
+    def set_node_parameters(self, node_id: str, params: list[dict]) -> None:
+        self._node_params_cache[node_id] = params
+        if self._selected_node and self._selected_node.node_id == node_id:
+            self._render_plugin_params()
+
+    def apply_node_parameter_updates(self, node_id: str, updates: list[dict]) -> None:
+        cached = self._node_params_cache.get(node_id)
+        if not cached:
+            return
+        by_id = {p["id"]: p for p in cached}
+        for u in updates:
+            if u["id"] in by_id:
+                by_id[u["id"]]["value"] = u["value"]
+                by_id[u["id"]]["display"] = u["display"]
+        if self._selected_node and self._selected_node.node_id == node_id:
+            self._render_plugin_params()
+
+    def set_node_presets(self, node_id: str, presets: list[dict]) -> None:
+        self._node_presets_cache[node_id] = presets
+        if self._selected_node and self._selected_node.node_id == node_id:
+            self._render_plugin_presets()
+
+    def _render_plugin_params(self) -> None:
+        if not self._selected_node:
+            return
+        params = self._node_params_cache.get(self._selected_node.node_id, [])
+        q = self.p_param_filter.text().strip().lower()
+        rows = [p for p in params if not (p.get("flags", 0) & 2) and (not q or q in p["name"].lower() or q in p.get("module", "").lower())]
+        self.p_param_table.setRowCount(len(rows))
+        for r, p in enumerate(rows):
+            self.p_param_table.setItem(r, 0, QTableWidgetItem(str(p["index"])))
+            self.p_param_table.setItem(r, 1, QTableWidgetItem(p["name"]))
+            self.p_param_table.setItem(r, 2, QTableWidgetItem(f"{p['value']:.4f}"))
+            self.p_param_table.setItem(r, 3, QTableWidgetItem(p.get("display", "")))
+
+    def _render_plugin_presets(self) -> None:
+        if not self._selected_node:
+            return
+        presets = self._node_presets_cache.get(self._selected_node.node_id, [])
+        q = self.p_preset_filter.text().strip().lower()
+        rows = [p for p in presets if not q or q in p["name"].lower() or q in p.get("category", "").lower()]
+        self.p_preset_table.setRowCount(len(rows))
+        for r, p in enumerate(rows):
+            idx_item = QTableWidgetItem(str(p["index"]))
+            idx_item.setData(Qt.ItemDataRole.UserRole, p["id"])
+            self.p_preset_table.setItem(r, 0, idx_item)
+            self.p_preset_table.setItem(r, 1, QTableWidgetItem(p["name"]))
+            self.p_preset_table.setItem(r, 2, QTableWidgetItem(p.get("category", "")))
+
+    def _emit_load_selected_preset(self) -> None:
+        if not self._selected_node:
+            return
+        row = self.p_preset_table.currentRow()
+        if row < 0:
+            return
+        item = self.p_preset_table.item(row, 0)
+        if item:
+            pid = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            if pid:
+                self.load_preset_clicked.emit(self._selected_node.node_id, pid)
+
+    def _on_gain_slider(self, val: int) -> None:
+        if self._updating_gain_ui:
+            return
+        self._updating_gain_ui = True
+        db = val / 10.0
+        lin = 0.0 if val <= -600 else 10.0 ** (db / 20.0)
+        self.gn_db_lbl.setText("-inf dB" if val <= -600 else f"{db:+.1f} dB")
+        self.gn_linear_spin.setValue(lin)
+        self._updating_gain_ui = False
+        self._emit_gain_update()
+
+    def _on_gain_spin(self, lin: float) -> None:
+        if self._updating_gain_ui:
+            return
+        self._updating_gain_ui = True
+        db = -60.0 if lin <= 1e-3 else max(-60.0, min(24.0, 20.0 * math.log10(lin)))
+        self.gn_db_lbl.setText("-inf dB" if lin <= 1e-6 else f"{db:+.1f} dB")
+        self.gn_slider.setValue(round(db * 10))
+        self._updating_gain_ui = False
+        self._emit_gain_update()
+
+    def _emit_gain_update(self) -> None:
+        if self._updating_gain_ui or not self._selected_node or self._selected_node.node_type != "gain":
+            return
+        self.gain_changed.emit(
+            self._selected_node.node_id,
+            float(self.gn_linear_spin.value()),
+            self.gn_mute_cb.isChecked(),
+            self.gn_bypass_cb.isChecked(),
+        )
+
+    def _on_diag_slice_selected(self) -> None:
+        row = self.slices_table.currentRow()
+        if row < 0:
+            return
+        item = self.slices_table.item(row, 0)
+        if item:
+            s: SliceModel = item.data(Qt.ItemDataRole.UserRole)
+            self.diag_stderr.setPlainText(s.recent_stderr or "(no stderr captured)")
