@@ -18,6 +18,16 @@
 #include <fstream>
 #include <thread>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4100)
@@ -31,6 +41,37 @@
 #endif
 
 namespace rps::server {
+
+namespace {
+/// High-resolution millisecond sleep that avoids Windows's default 15.6 ms timer quantum
+/// (which otherwise throttles 1 ms ring-buffer backpressure waits to 64 blocks/sec).
+void sleepShortMs(uint32_t ms) {
+#ifdef _WIN32
+    struct HighResTimer {
+        HANDLE handle = nullptr;
+        HighResTimer() {
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+            handle = CreateWaitableTimerExW(
+                nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
+        }
+        ~HighResTimer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    static thread_local HighResTimer s_timer;
+    if (s_timer.handle) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(ms) * 10000LL; // 100ns relative interval
+        if (SetWaitableTimer(s_timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(s_timer.handle, INFINITE);
+            return;
+        }
+    }
+#endif
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+} // namespace
 
 RpsServiceImpl::RpsServiceImpl(const std::string& dbPath, const std::string& scannerBin)
     : m_guiManager(boost::filesystem::path(scannerBin).parent_path().string())
@@ -248,6 +289,19 @@ grpc::Status RpsServiceImpl::ShowPluginGui(grpc::ServerContext* /*context*/,
     return grpc::Status::OK;
 }
 
+grpc::Status RpsServiceImpl::SetPluginGuiAlwaysOnTop(
+        grpc::ServerContext* /*context*/,
+        const rps::v1::SetPluginGuiAlwaysOnTopRequest* request,
+        rps::v1::SetPluginGuiAlwaysOnTopResponse* response) {
+    const auto& pluginPath = request->plugin_path();
+    const bool alwaysOnTop = request->always_on_top();
+    const bool ok = m_guiManager.setGuiAlwaysOnTop(pluginPath, alwaysOnTop);
+    response->set_success(ok);
+    spdlog::debug("SetPluginGuiAlwaysOnTop: path={} always_on_top={} success={}",
+                  pluginPath, alwaysOnTop, ok);
+    return grpc::Status::OK;
+}
+
 grpc::Status RpsServiceImpl::ClosePluginSession(grpc::ServerContext* /*context*/,
                                                  const rps::v1::ClosePluginSessionRequest* request,
                                                  rps::v1::ClosePluginSessionResponse* response) {
@@ -347,7 +401,8 @@ grpc::Status RpsServiceImpl::StreamAudio(
         const uint32_t blockBytes = ring->blockSizeBytes();
 
         // --- Audio device for real-time playback (optional) ---
-        constexpr uint32_t kPlaybackRingBlocks = 16;
+        // 64 blocks (~170 ms at 48 kHz / bs=128) absorbs heavy native plugin GUI open spikes.
+        constexpr uint32_t kPlaybackRingBlocks = 64;
         struct PlaybackRing {
             std::vector<float> buffer;
             std::atomic<uint32_t> writePos{0};
@@ -437,17 +492,21 @@ grpc::Status RpsServiceImpl::StreamAudio(
 
                 if (ring->waitForOutput(std::chrono::milliseconds(50))) {
                     while (ring->readOutputBlock(buf.data())) {
-                        // Feed optional SDL3 audio output ring
+                        // Feed optional SDL3 audio output ring (backpressure instead of dropping blocks)
                         if (audioDevice) {
-                            uint32_t wr = playbackRing->writePos.load(std::memory_order_relaxed);
-                            uint32_t rd = playbackRing->readPos.load(std::memory_order_acquire);
-                            if (wr - rd < kPlaybackRingBlocks) {
-                                uint32_t slot = wr % kPlaybackRingBlocks;
-                                std::memcpy(
-                                    playbackRing->buffer.data() + slot * blockFloats,
-                                    buf.data(),
-                                    blockBytes);
-                                playbackRing->writePos.store(wr + 1, std::memory_order_release);
+                            while (!clientDisconnected.load(std::memory_order_relaxed)) {
+                                uint32_t wr = playbackRing->writePos.load(std::memory_order_relaxed);
+                                uint32_t rd = playbackRing->readPos.load(std::memory_order_acquire);
+                                if (wr - rd < kPlaybackRingBlocks) {
+                                    uint32_t slot = wr % kPlaybackRingBlocks;
+                                    std::memcpy(
+                                        playbackRing->buffer.data() + slot * blockFloats,
+                                        buf.data(),
+                                        blockBytes);
+                                    playbackRing->writePos.store(wr + 1, std::memory_order_release);
+                                    break;
+                                }
+                                sleepShortMs(1);
                             }
                         }
 
@@ -487,7 +546,7 @@ grpc::Status RpsServiceImpl::StreamAudio(
                     workerFailed.store(true, std::memory_order_relaxed);
                     return false;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                sleepShortMs(1);
             }
             blocksWritten.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -1399,6 +1458,20 @@ grpc::Status RpsServiceImpl::CloseGraphNodeGui(grpc::ServerContext* /*context*/,
                                         request->node_id(), request->graph_id()));
     }
     spdlog::info("CloseGraphNodeGui: graph={} node={}", request->graph_id(), request->node_id());
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::SetGraphNodeGuiAlwaysOnTop(
+        grpc::ServerContext* /*context*/,
+        const rps::v1::SetGraphNodeGuiAlwaysOnTopRequest* request,
+        rps::v1::SetGraphNodeGuiAlwaysOnTopResponse* response) {
+    rps::host::HostCommand cmd;
+    cmd.mutable_set_gui_always_on_top()->set_always_on_top(request->always_on_top());
+    const bool ok = m_coordinator.sendNodeCommand(
+        request->graph_id(), request->node_id(), std::move(cmd));
+    response->set_success(ok);
+    spdlog::debug("SetGraphNodeGuiAlwaysOnTop: graph={} node={} always_on_top={} success={}",
+                  request->graph_id(), request->node_id(), request->always_on_top(), ok);
     return grpc::Status::OK;
 }
 

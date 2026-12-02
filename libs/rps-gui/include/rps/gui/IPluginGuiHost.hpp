@@ -91,6 +91,10 @@ public:
     /// Request the GUI to close from another thread (e.g. IPC command).
     virtual void requestClose() = 0;
 
+    /// Toggle OS always-on-top ("floating") state for the plugin GUI window.
+    /// Safe to call from any thread; applied on the GUI main thread.
+    virtual void setAlwaysOnTop(bool /*onTop*/) {}
+
     /// Tear down the GUI window and plugin GUI extensions, but keep the plugin loaded.
     /// Called when returning from GUI mode to headless mode.
     virtual void destroyGui() {}

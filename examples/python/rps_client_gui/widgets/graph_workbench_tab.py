@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import array
 import json
+import logging
 import os
 import threading
 
+import grpc
 from PySide6.QtCore import QMimeData, QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import (
@@ -28,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from rps_client.proto import rps_pb2
-from rps_client_gui.backend import RpsBackend
+from rps_client_gui.backend import RpsBackend, allow_foreground_window
 from rps_client_gui.graph.canvas_scene import GraphScene
 from rps_client_gui.graph.canvas_view import MIME_RPS_NODE, GraphView
 from rps_client_gui.graph.dialogs import (
@@ -46,6 +48,8 @@ from rps_client_gui.models import (
 from rps_client_gui.theme import mono_font
 from rps_client_gui.widgets.audio_bar import AudioHarnessWidget
 from rps_client_gui.widgets.inspector_dock import InspectorWidget
+
+logger = logging.getLogger(__name__)
 
 DSP_NODE_PALETTE = [
     ("input", "Input (Audio Source)"),
@@ -93,6 +97,8 @@ class _NodeGuiSignals(QObject):
 class GraphWorkbenchTab(QWidget):
     """Main developer node-graph workbench tab."""
 
+    plugin_gui_opened = Signal()
+
     def __init__(self, backend: RpsBackend, parent: QWidget | None = None):
         super().__init__(parent)
         self.backend = backend
@@ -101,6 +107,8 @@ class GraphWorkbenchTab(QWidget):
         self._current_graph_id: str | None = None
         self._current_detail: GraphDetailModel | None = None
         self._open_gui_nodes: set[str] = set()
+        self._open_gui_titles: dict[str, str] = {}
+        self._node_always_on_top: dict[str, bool] = {}
         self._node_counter = 1
         self._poll_in_flight = False
         self._preserve_positions_once: dict[str, tuple[float, float]] | None = None
@@ -115,7 +123,7 @@ class GraphWorkbenchTab(QWidget):
         self._gui_signals.preset_loaded.connect(self._on_node_preset_loaded)
 
         self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(650)
+        self._poll_timer.setInterval(1200)
         self._poll_timer.timeout.connect(self._poll_live_telemetry)
 
         self._build_ui()
@@ -435,7 +443,7 @@ class GraphWorkbenchTab(QWidget):
         def _done(resp) -> None:
             self._current_graph_id = resp.graph_id
             self._current_detail = None
-            self._open_gui_nodes.clear()
+            self._clear_open_gui_tracking()
             self._preserve_positions_once = saved_positions
             self.backend.log_message.emit(
                 "ok",
@@ -523,7 +531,7 @@ class GraphWorkbenchTab(QWidget):
         gid = self.graph_combo.itemData(idx)
         if gid != self._current_graph_id:
             self._current_graph_id = gid
-            self._open_gui_nodes.clear()
+            self._clear_open_gui_tracking()
             self.val_banner.setVisible(False)
             self.scene.set_validation_errors({})
             self.refresh_current_graph(fit_if_new=True)
@@ -579,6 +587,23 @@ class GraphWorkbenchTab(QWidget):
 
         self.backend.fetch_graph_detail(gid, preview_strategy=preview, on_done=_done)
 
+    @staticmethod
+    def _telemetry_signature(d: GraphDetailModel | None) -> tuple | None:
+        if d is None:
+            return None
+        return (
+            d.graph_id,
+            d.state,
+            d.strategy,
+            d.sample_rate,
+            d.block_size,
+            d.telemetry_generation,
+            d.total_output_latency_samples,
+            tuple((s.slice_index, s.state, s.pid, s.recent_stderr) for s in d.slices),
+            tuple((n.node_id, n.latency_samples, n.cumulative_latency_samples, n.slice_index) for n in d.nodes),
+            tuple((e.edge_id, e.pdc_delay_samples, e.bridge_latency_samples) for e in d.edges),
+        )
+
     def _poll_live_telemetry(self) -> None:
         if (
             not self.autopoll_cb.isChecked()
@@ -595,6 +620,8 @@ class GraphWorkbenchTab(QWidget):
         def _done(detail: GraphDetailModel) -> None:
             self._poll_in_flight = False
             if detail.graph_id != self._current_graph_id:
+                return
+            if self._telemetry_signature(detail) == self._telemetry_signature(self._current_detail):
                 return
             self._current_detail = detail
             self.scene.set_open_gui_nodes(self._open_gui_nodes)
@@ -748,7 +775,7 @@ class GraphWorkbenchTab(QWidget):
             return self.backend.client.destroy_graph(gid)
 
         def _done(_resp) -> None:
-            self._open_gui_nodes.clear()
+            self._clear_open_gui_tracking()
             self._current_graph_id = None
             self._current_detail = None
             self.backend.log_message.emit("warn", f"Destroyed graph '{gid}'")
@@ -790,7 +817,7 @@ class GraphWorkbenchTab(QWidget):
                 self.backend.client.deactivate_graph(gid)
 
             def _done_deact(_):
-                self._open_gui_nodes.clear()
+                self._clear_open_gui_tracking()
                 self.backend.log_message.emit("info", f"Deactivated graph '{gid}'")
                 self.backend.refresh_graphs()
 
@@ -970,9 +997,12 @@ class GraphWorkbenchTab(QWidget):
             and node.node_type == "plugin"
             and self._current_detail is not None
             and self._current_detail.state == "active"
+            and node.node_id not in self._open_gui_nodes
         ):
-            self._fetch_node_params(node.node_id)
-            self._fetch_node_presets(node.node_id)
+            if not self.inspector.has_cached_params(node.node_id):
+                self._fetch_node_params(node.node_id)
+            if not self.inspector.has_cached_presets(node.node_id):
+                self._fetch_node_presets(node.node_id)
 
     def _on_toggle_node_gui(self, node_id: str) -> None:
         if node_id in self._open_gui_nodes:
@@ -988,6 +1018,18 @@ class GraphWorkbenchTab(QWidget):
             return
         gid = self._current_graph_id
         client = self.backend.client
+
+        # Grant the slice's rps-pluginhost process foreground permission on Windows
+        # (both now and shortly after mouse-up so double-click release doesn't steal focus back).
+        slice_pid: int | None = None
+        node_obj = self._current_detail.node_map().get(node_id)
+        if node_obj is not None and node_obj.slice_index >= 0:
+            for sl in self._current_detail.slices:
+                if sl.slice_index == node_obj.slice_index and sl.pid > 0:
+                    slice_pid = sl.pid
+                    break
+        allow_foreground_window(slice_pid)
+        QTimer.singleShot(150, lambda pid=slice_pid: allow_foreground_window(pid))
 
         def _stream() -> None:
             try:
@@ -1041,20 +1083,82 @@ class GraphWorkbenchTab(QWidget):
         gid = self._current_graph_id
         self.backend.run_async(lambda: self.backend.client.close_graph_node_gui(gid, node_id))  # type: ignore[union-attr]
 
+    def _clear_open_gui_tracking(self) -> None:
+        self._open_gui_nodes.clear()
+        self._open_gui_titles.clear()
+        self._node_always_on_top.clear()
+
     def _on_node_gui_opened(self, node_id: str, name: str, w: int, h: int) -> None:
         self._open_gui_nodes.add(node_id)
+        self._node_always_on_top.pop(node_id, None)
+        if name:
+            self._open_gui_titles[node_id] = name
         self.scene.set_open_gui_nodes(self._open_gui_nodes)
         self.backend.log_message.emit("ok", f"GUI opened for '{node_id}': {name} ({w}x{h})")
+        self.plugin_gui_opened.emit()
 
     def _on_node_gui_closed(self, node_id: str, reason: str) -> None:
         self._open_gui_nodes.discard(node_id)
+        self._open_gui_titles.pop(node_id, None)
+        self._node_always_on_top.pop(node_id, None)
         self.scene.set_open_gui_nodes(self._open_gui_nodes)
         self.backend.log_message.emit("info", f"GUI closed for '{node_id}' ({reason})")
 
     def _on_node_gui_error(self, node_id: str, err: str, details: str) -> None:
         self._open_gui_nodes.discard(node_id)
+        self._open_gui_titles.pop(node_id, None)
+        self._node_always_on_top.pop(node_id, None)
         self.scene.set_open_gui_nodes(self._open_gui_nodes)
         self.backend.log_message.emit("err", f"GUI error on '{node_id}': {err} — {details}")
+
+    def set_open_guis_always_on_top(
+        self, always_on_top: bool, *, synchronous: bool = False
+    ) -> int:
+        """Toggle OS always-on-top for open graph plugin GUIs via gRPC (macOS/Linux path)."""
+        if not self.backend.client or not self._current_graph_id or not self._open_gui_nodes:
+            return 0
+        targets = [
+            nid
+            for nid in sorted(self._open_gui_nodes)
+            if self._node_always_on_top.get(nid, False) != always_on_top
+        ]
+        if not targets:
+            return 0
+        for nid in targets:
+            self._node_always_on_top[nid] = always_on_top
+        gid = self._current_graph_id
+        client = self.backend.client
+
+        def _work() -> None:
+            for nid in targets:
+                client.set_graph_node_gui_always_on_top(gid, nid, always_on_top)
+
+        if synchronous:
+            try:
+                _work()
+            except (grpc.RpcError, OSError, RuntimeError) as exc:
+                logger.debug("Ignored set_graph_node_gui_always_on_top error: %s", exc)
+        else:
+            self.backend.run_async(_work, on_error=lambda _msg: None)
+        return len(targets)
+
+    def open_plugin_gui_targets(self) -> tuple[set[int], set[str]]:
+        """Return (worker_pids, window_titles) for currently open native plugin GUI windows."""
+        pids: set[int] = set()
+        titles: set[str] = set()
+        if not self._open_gui_nodes:
+            return pids, titles
+        d = self._current_detail
+        nodes_by_id = d.node_map() if d is not None else {}
+        slice_pid_by_idx = {s.slice_index: s.pid for s in d.slices if s.pid > 0} if d is not None else {}
+        for nid in self._open_gui_nodes:
+            node = nodes_by_id.get(nid)
+            if node is not None and node.slice_index in slice_pid_by_idx:
+                pids.add(slice_pid_by_idx[node.slice_index])
+            title = self._open_gui_titles.get(nid)
+            if title:
+                titles.add(title)
+        return pids, titles
 
     def _on_node_params_received(self, node_id: str, params: list) -> None:
         self.inspector.set_node_parameters(node_id, params)

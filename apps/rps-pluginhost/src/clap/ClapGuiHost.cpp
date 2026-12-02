@@ -463,13 +463,13 @@ bool ClapGuiHost::processAudioBlock(
                                                        std::memory_order_relaxed);
 
     // Lazy start_processing() — MUST be called from the audio thread per CLAP spec.
-    if (!m_processingStarted) {
+    if (!m_processingStarted.load(std::memory_order_acquire)) {
         spdlog::info("start_processing() from audio thread");
         if (!m_plugin->start_processing(m_plugin)) {
             spdlog::error("start_processing() failed");
             return false;
         }
-        m_processingStarted = true;
+        m_processingStarted.store(true, std::memory_order_release);
     }
 
     if (m_hostState->firstProcessCall) {
@@ -619,9 +619,9 @@ void ClapGuiHost::teardownAudioProcessing() {
 
     spdlog::info("ClapGuiHost::teardownAudioProcessing()");
 
-    if (m_plugin && m_processingStarted) {
+    if (m_plugin && m_processingStarted.load(std::memory_order_acquire)) {
         m_plugin->stop_processing(m_plugin);
-        m_processingStarted = false;
+        m_processingStarted.store(false, std::memory_order_release);
     }
     if (m_plugin) {
         m_plugin->deactivate(m_plugin);
@@ -642,6 +642,7 @@ void ClapGuiHost::destroyGui() {
     if (m_gui && m_plugin && m_guiCreated) {
         m_gui->destroy(m_plugin);
         m_guiCreated = false;
+        m_guiWasDestroyed = true;
     }
     m_window.destroy();
     m_gui = nullptr;
@@ -896,12 +897,12 @@ rps::gui::IPluginGuiHost::OpenResult ClapGuiHost::open(const boost::filesystem::
     }
     spdlog::info("  API '{}' is supported", windowApi);
 
-    // On GUI reopen: cycle deactivate→activate before gui->create().
-    // Some plugins (u-he Diva) don't properly reconnect their internal GUI/audio
-    // bindings after gui->destroy() + gui->create() unless a deactivate→activate
-    // cycle refreshes the plugin's internal state.
-    if (m_audioActive) {
-        spdlog::info("  Reactivating plugin before gui->create() (reopen)");
+    // On GUI-only reopen (when no real-time audio thread is actively processing):
+    // cycle deactivate→activate before gui->create() so plugins like u-he Diva
+    // reconnect internal GUI bindings. NEVER call deactivate() while live audio
+    // processing is running on the RT thread (violates CLAP spec & corrupts audio).
+    if (m_guiWasDestroyed && m_audioActive && !m_processingStarted.load(std::memory_order_acquire)) {
+        spdlog::info("  Reactivating plugin before gui->create() (GUI-only reopen)");
         deactivatePlugin();
         activatePlugin();
     }
@@ -1024,6 +1025,7 @@ rps::gui::IPluginGuiHost::OpenResult ClapGuiHost::open(const boost::filesystem::
         });
     }
 
+    m_window.raise();
     return OpenResult{m_pluginName, actualW, actualH};
 }
 
@@ -1185,8 +1187,8 @@ rps::v1::ParameterList ClapGuiHost::getParameters() {
 
     uint32_t count = m_params->count(m_plugin);
     spdlog::info("getParameters: plugin has {} parameters", count);
-    m_cachedParams.clear();
-    m_cachedParams.reserve(count);
+    std::vector<CachedParam> nextCache;
+    nextCache.reserve(count);
 
     for (uint32_t i = 0; i < count; ++i) {
         clap_param_info_t info{};
@@ -1229,7 +1231,12 @@ rps::v1::ParameterList ClapGuiHost::getParameters() {
         p->set_flags(flags);
 
         // Cache for polling
-        m_cachedParams.push_back({p->id(), val});
+        nextCache.push_back({p->id(), val});
+    }
+
+    {
+        std::lock_guard lock(m_paramMutex);
+        m_cachedParams = std::move(nextCache);
     }
 
     return result;
@@ -1241,6 +1248,7 @@ std::vector<rps::gui::ParameterValueUpdate> ClapGuiHost::pollParameterChanges() 
         return updates;
     }
 
+    std::lock_guard lock(m_paramMutex);
     uint32_t count = m_params->count(m_plugin);
 
     // If the parameter count changed (e.g. preset load), reinitialize
@@ -1356,7 +1364,10 @@ rps::host::SetStateResult ClapGuiHost::loadState(const std::string& stateData) {
     }
 
     // Clear cached params so next poll re-queries everything
-    m_cachedParams.clear();
+    {
+        std::lock_guard lock(m_paramMutex);
+        m_cachedParams.clear();
+    }
 
     resp.set_success(true);
     spdlog::info("loadState: state restored successfully");
@@ -1408,7 +1419,10 @@ rps::host::LoadPresetResult ClapGuiHost::loadPreset(const std::string& presetId)
     }
 
     // Clear param cache so we re-read everything
-    m_cachedParams.clear();
+    {
+        std::lock_guard lock(m_paramMutex);
+        m_cachedParams.clear();
+    }
 
     resp.set_success(true);
     spdlog::info("loadPreset: '{}' loaded successfully", preset.name());

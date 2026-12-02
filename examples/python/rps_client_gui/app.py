@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import signal
 import sys
 import time
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from rps_client_gui.backend import ConnectionConfig, RpsBackend
+from rps_client_gui.backend import ConnectionConfig, RpsBackend, float_plugin_windows
 from rps_client_gui.theme import apply_dark_theme, mono_font
 from rps_client_gui.widgets.graph_workbench_tab import GraphWorkbenchTab
 from rps_client_gui.widgets.pluginhost_tab import PluginHostTab
@@ -70,9 +71,24 @@ class MainWindow(QMainWindow):
 
         self.backend = RpsBackend(config, self)
         self._settings = QSettings("tphzz", "rps_client_gui")
+        self._float_plugin_windows = bool(
+            self._settings.value("window/float_plugin_windows", True, type=bool)
+        )
+        # Windows uses a zero-IPC Win32 HWND_TOP Z-order lift; macOS & Linux sync
+        # per-window always-on-top over gRPC while the workbench is active.
+        self._use_ipc_floating = os.name != "nt"
+
+        self._float_timer = QTimer(self)
+        self._float_timer.setSingleShot(True)
+        self._float_timer.setInterval(15)
+        self._float_timer.timeout.connect(self._float_open_plugin_windows)
 
         self._build_menu()
         self._build_central()
+
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
 
         self.backend.log_message.connect(self._append_log)
 
@@ -102,6 +118,17 @@ class MainWindow(QMainWindow):
         act_quit.setShortcut("Ctrl+Q")
         act_quit.triggered.connect(self.close)
         file_menu.addAction(act_quit)
+
+        view_menu = mb.addMenu("&View")
+        self.act_float_plugins = QAction("Float Plugin Windows Above Workbench", self)
+        self.act_float_plugins.setCheckable(True)
+        self.act_float_plugins.setChecked(self._float_plugin_windows)
+        self.act_float_plugins.setToolTip(
+            "Keep open native plugin GUIs above the workbench window when clicking Play/Loop/controls "
+            "(without forcing global Always-on-Top over other apps)"
+        )
+        self.act_float_plugins.toggled.connect(self._on_float_plugins_toggled)
+        view_menu.addAction(self.act_float_plugins)
 
         tools_menu = mb.addMenu("&Tools")
         act_save_path = QAction("Save Running Plugin State by Path…", self)
@@ -142,6 +169,14 @@ class MainWindow(QMainWindow):
         # Cross-tab navigation from Scanner catalog
         self.scanner_tab.add_plugin_to_graph.connect(self._on_add_plugin_to_graph)
         self.scanner_tab.open_plugin_in_host.connect(self._on_open_plugin_in_host)
+
+        # Keep selected WAV file in sync across Graph Workbench and Single-Plugin Host
+        self.graph_tab.audio_bar.wav_path_changed.connect(self.host_tab.audio_bar.set_wav_path)
+        self.host_tab.audio_bar.wav_path_changed.connect(self.graph_tab.audio_bar.set_wav_path)
+
+        # Sync cross-platform floating state whenever a new native plugin GUI opens
+        self.graph_tab.plugin_gui_opened.connect(self._on_plugin_gui_opened)
+        self.host_tab.plugin_gui_opened.connect(self._on_plugin_gui_opened)
 
         v_split.addWidget(self.tabs)
 
@@ -282,8 +317,84 @@ class MainWindow(QMainWindow):
 
         self.backend.run_async(_fetch, _open_dlg)
 
+    def _should_float_plugin_windows(self) -> bool:
+        return (
+            self._float_plugin_windows
+            and self.isActiveWindow()
+            and QApplication.activeModalWidget() is None
+            and QApplication.activePopupWidget() is None
+        )
+
+    def _sync_ipc_floating_state(
+        self, *, force_off: bool = False, synchronous: bool = False
+    ) -> int:
+        desired = False if force_off else self._should_float_plugin_windows()
+        sent = self.graph_tab.set_open_guis_always_on_top(desired, synchronous=synchronous)
+        sent += self.host_tab.set_open_guis_always_on_top(desired, synchronous=synchronous)
+        return sent
+
+    def _on_plugin_gui_opened(self) -> None:
+        if self._use_ipc_floating and self._should_float_plugin_windows():
+            self._sync_ipc_floating_state()
+
+    def _on_float_plugins_toggled(self, checked: bool) -> None:
+        self._float_plugin_windows = checked
+        self._settings.setValue("window/float_plugin_windows", checked)
+        self._settings.sync()
+        if self._use_ipc_floating:
+            self._sync_ipc_floating_state(force_off=not checked)
+        elif checked:
+            self._float_timer.start()
+
+    def _float_open_plugin_windows(self) -> None:
+        if self._use_ipc_floating:
+            self._sync_ipc_floating_state()
+            return
+        if not self._should_float_plugin_windows():
+            return
+        g_pids, g_titles = self.graph_tab.open_plugin_gui_targets()
+        h_pids, h_titles = self.host_tab.open_plugin_gui_targets()
+        pids = g_pids | h_pids
+        titles = g_titles | h_titles
+        if pids or titles:
+            float_plugin_windows(pids, titles)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if self._use_ipc_floating:
+            if etype == QEvent.Type.WindowDeactivate and watched is self:
+                # Immediately drop always-on-top when leaving the workbench so native
+                # OS dialogs (e.g. macOS NSOpenPanel) or Cmd+Tab targets aren't covered.
+                self._sync_ipc_floating_state(force_off=True)
+            elif self._float_plugin_windows and (
+                etype in (QEvent.Type.ApplicationActivate, QEvent.Type.ApplicationDeactivate)
+                or (
+                    etype in (QEvent.Type.WindowActivate, QEvent.Type.Show, QEvent.Type.Hide)
+                    and (watched is self or (isinstance(watched, QWidget) and watched.isWindow()))
+                )
+            ):
+                self._float_timer.start()
+        elif self._float_plugin_windows and etype in (
+            QEvent.Type.WindowActivate,
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.MouseButtonRelease,
+            QEvent.Type.NonClientAreaMouseButtonPress,
+        ):
+            is_own_window = watched is self or (
+                isinstance(watched, QWidget) and watched.window() is self
+            )
+            if is_own_window:
+                self._float_timer.start()
+        return super().eventFilter(watched, event)
+
     def closeEvent(self, event) -> None:
         self._status_timer.stop()
+        self._float_timer.stop()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.removeEventFilter(self)
+        if self._use_ipc_floating:
+            self._sync_ipc_floating_state(force_off=True, synchronous=True)
         self._settings.setValue("window/geometry", self.saveGeometry())
         self.graph_tab.shutdown_cleanup()
         self.host_tab.shutdown_cleanup()

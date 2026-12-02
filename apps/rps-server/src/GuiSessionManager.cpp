@@ -336,6 +336,20 @@ bool GuiSessionManager::showGui(const std::string& pluginPath) {
     return true;
 }
 
+bool GuiSessionManager::setGuiAlwaysOnTop(const std::string& pluginPath, bool alwaysOnTop) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_sessions.find(pluginPath);
+    if (it == m_sessions.end()) {
+        return false;
+    }
+
+    rps::host::HostCommand cmd;
+    cmd.mutable_set_gui_always_on_top()->set_always_on_top(alwaysOnTop);
+    it->second->connection->sendProto(cmd);
+
+    return true;
+}
+
 bool GuiSessionManager::closeSession(const std::string& pluginPath) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_sessions.find(pluginPath);

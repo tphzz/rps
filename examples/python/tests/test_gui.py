@@ -13,7 +13,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, QSettings
 from PySide6.QtWidgets import QApplication
 
 from rps_client.client import RpsClient
@@ -289,6 +289,23 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         win.graph_tab.inspector.inspect_node(graph.node_map()["wet_plugin"])
         self.assertEqual(win.graph_tab.inspector.stack.currentWidget(), win.graph_tab.inspector.page_plugin)
 
+        # Verify in-place parameter cell updates (no table rebuild on 20Hz GUI parameter updates)
+        win.graph_tab.inspector.set_node_parameters(
+            "wet_plugin",
+            [
+                {"id": "p0", "index": 0, "name": "Gain", "module": "", "value": 0.5, "display": "0.0 dB", "flags": 0},
+                {"id": "p1", "index": 1, "name": "Freq", "module": "", "value": 0.25, "display": "440 Hz", "flags": 0},
+            ],
+        )
+        orig_item = win.graph_tab.inspector.p_param_table.item(0, 2)
+        win.graph_tab.inspector.apply_node_parameter_updates(
+            "wet_plugin",
+            [{"id": "p0", "value": 0.75, "display": "+3.0 dB"}],
+        )
+        self.assertIs(win.graph_tab.inspector.p_param_table.item(0, 2), orig_item)
+        self.assertEqual(orig_item.text(), "0.7500")
+        self.assertEqual(win.graph_tab.inspector.p_param_table.item(0, 3).text(), "+3.0 dB")
+
         win.graph_tab.inspector.inspect_node(graph.node_map()["dry_gain"])
         self.assertEqual(win.graph_tab.inspector.stack.currentWidget(), win.graph_tab.inspector.page_gain)
 
@@ -301,20 +318,100 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         win.graph_tab.inspector.inspect_slice(graph.slices[0])
         self.assertEqual(win.graph_tab.inspector.stack.currentWidget(), win.graph_tab.inspector.page_slice)
 
-        # AudioHarnessWidget live WAV format & resampling preview badge
+        # AudioHarnessWidget live WAV format & resampling preview badge + QSettings persistence
         with tempfile.TemporaryDirectory() as tmp:
             wav_p = os.path.join(tmp, "test_44k1_mono.wav")
             zeros = np.zeros((4410, 1), dtype=np.float32)
             write_wav_formatted(wav_p, zeros, 44100, 1, bit_depth=16, sample_format="pcm")
-            harness = AudioHarnessWidget(default_device="")
+            ini_path = os.path.join(tmp, "test_settings.ini")
+            settings1 = QSettings(ini_path, QSettings.Format.IniFormat)
+            harness = AudioHarnessWidget(default_device="", settings=settings1)
             harness.set_config_provider(lambda: (48000, 2))
             harness.wav_edit.setText(wav_p)
             self.assertIn("44.1 kHz", harness.format_info_label.text())
             self.assertIn("48 kHz", harness.format_info_label.text())
             self.assertIn("Live/Offline Resample", harness.format_info_label.text())
             self.assertIn("Ch 1→2", harness.format_info_label.text())
+            settings1.sync()
+
+            # A new AudioHarnessWidget restores the remembered WAV file automatically
+            settings2 = QSettings(ini_path, QSettings.Format.IniFormat)
+            harness2 = AudioHarnessWidget(default_device="", settings=settings2)
+            self.assertEqual(harness2.wav_edit.text(), wav_p)
 
         win.close()
+
+    def test_cross_platform_ipc_floating_state_machine(self) -> None:
+        win = MainWindow(ConnectionConfig(), auto_connect=False)
+        calls: list[tuple] = []
+
+        class _FakeClient:
+            def set_graph_node_gui_always_on_top(self, gid: str, nid: str, on_top: bool):
+                calls.append(("graph", gid, nid, on_top))
+                return rps_pb2.SetGraphNodeGuiAlwaysOnTopResponse(success=True)
+
+            def set_plugin_gui_always_on_top(self, path: str, on_top: bool):
+                calls.append(("plugin", path, on_top))
+                return rps_pb2.SetPluginGuiAlwaysOnTopResponse(success=True)
+
+        win.backend._client = _FakeClient()  # type: ignore[assignment]
+        win._use_ipc_floating = True
+        win._float_plugin_windows = True
+        win.graph_tab._current_graph_id = "graph_0"
+        win.graph_tab._open_gui_nodes = {"plug_a"}
+        win.host_tab._session_active = True
+        win.host_tab._gui_open = True
+        win.host_tab._active_plugin_path = "/plugins/Test.vst3"
+
+        active_state = [True]
+        win.isActiveWindow = lambda: active_state[0]  # type: ignore[method-assign]
+
+        try:
+            # Active workbench -> floats both graph and single-plugin GUIs once
+            self.assertEqual(win._sync_ipc_floating_state(synchronous=True), 2)
+            self.assertEqual(
+                calls,
+                [
+                    ("graph", "graph_0", "plug_a", True),
+                    ("plugin", "/plugins/Test.vst3", True),
+                ],
+            )
+            # Idempotent: repeated sync sends zero redundant RPCs
+            self.assertEqual(win._sync_ipc_floating_state(synchronous=True), 0)
+
+            # Opening a second plugin GUI while active floats only the new node
+            calls.clear()
+            win.graph_tab._on_node_gui_opened("plug_b", "Plugin B", 800, 600)
+            self.assertEqual(win._sync_ipc_floating_state(synchronous=True), 0)  # already synced by signal
+            # Wait for async QThreadPool task from signal
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not calls:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertEqual(calls, [("graph", "graph_0", "plug_b", True)])
+
+            # Workbench deactivated (user switched to plugin or other app) -> drops always-on-top
+            calls.clear()
+            active_state[0] = False
+            self.assertEqual(win._sync_ipc_floating_state(synchronous=True), 3)
+            self.assertEqual(
+                calls,
+                [
+                    ("graph", "graph_0", "plug_a", False),
+                    ("graph", "graph_0", "plug_b", False),
+                    ("plugin", "/plugins/Test.vst3", False),
+                ],
+            )
+
+            # Re-activating with View toggle disabled keeps always-on-top OFF
+            calls.clear()
+            active_state[0] = True
+            win._float_plugin_windows = False
+            self.assertEqual(win._sync_ipc_floating_state(synchronous=True), 0)
+            self.assertEqual(calls, [])
+        finally:
+            win.backend._client = None
+            win.close()
 
 
 class TestLiveGrpcTelemetryE2E(unittest.TestCase):
@@ -477,6 +574,16 @@ class TestLiveGrpcTelemetryE2E(unittest.TestCase):
 
             self.assertAlmostEqual(out_samples[24 * ch + 0], 2.0, places=4)
             self.assertAlmostEqual(out_samples[4 * ch + 0], 0.0, places=4)
+
+            # Verify cross-platform AlwaysOnTop RPCs route cleanly to active slice & missing targets
+            aot_ok = client.set_graph_node_gui_always_on_top(gid, "delay20", True)
+            self.assertTrue(aot_ok.success)
+            aot_off = client.set_graph_node_gui_always_on_top(gid, "delay20", False)
+            self.assertTrue(aot_off.success)
+            aot_missing_node = client.set_graph_node_gui_always_on_top(gid, "no_such_node", True)
+            self.assertFalse(aot_missing_node.success)
+            aot_missing_plug = client.set_plugin_gui_always_on_top("/nonexistent.vst3", True)
+            self.assertFalse(aot_missing_plug.success)
 
             client.destroy_graph(gid)
 

@@ -372,7 +372,7 @@ class IPluginGuiHost {
 - Parameter display.
 - State save/restore controls.
 
-The sidebar uses the **"Stationary Content" pattern** — the plugin editor remains stationary while the sidebar expands/collapses, avoiding the Windows Airspace Problem with child HWND positioning.
+The sidebar uses the **"Stationary Content" pattern** — the plugin editor remains stationary while the sidebar expands/collapses, avoiding the Windows Airspace Problem with child HWND positioning. `SdlWindow` also exposes `raise()` (foreground activation when opening/showing a window) and thread-safe `setAlwaysOnTop(bool)` (dispatched onto the SDL main thread via `SDL_SetWindowAlwaysOnTop` for cross-platform DAW-style floating).
 
 ### 7.3 Audio Processing Path
 
@@ -613,7 +613,7 @@ Plugins such as linear-phase EQs and look-ahead limiters introduce processing la
 
 Each `ProcessSlice` attaches a bidirectional `StdioPipeConnection` control channel (`--control-pipe`, using `node_id` and `request_id` routing in `host.proto`) alongside the shared-memory audio data plane:
 - **Thread separation**: `GraphWorkerMain` runs the real-time audio loop on a dedicated P-core thread while keeping the main thread (pinned to E-cores) available for control commands and native SDL3/plugin GUI event loops.
-- **Per-node RPCs**: `OpenGraphNodeGui`, `CloseGraphNodeGui`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets` route transparently to the slice owning `node_id` across both single-slice and multi-slice graphs.
+- **Per-node RPCs**: `OpenGraphNodeGui`, `CloseGraphNodeGui`, `SetGraphNodeGuiAlwaysOnTop`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets` route transparently to the slice owning `node_id` across both single-slice and multi-slice graphs.
 - **Session persistence**: `SaveGraph` / `LoadGraph` serialize a portable JSON envelope containing graph metadata, strategy, full topology (preserving edge IDs), node/PDC configs, and base64-encoded opaque plugin state blobs queried live from active worker slices.
 
 ### 12.3 Live Dynamic Mutation

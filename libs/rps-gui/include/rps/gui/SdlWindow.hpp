@@ -5,6 +5,7 @@
 #include <vector>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <set>
 #include <map>
@@ -84,6 +85,13 @@ public:
     /// Show a previously hidden SDL window.
     void show();
 
+    /// Raise the window to the foreground and request OS focus.
+    void raise();
+
+    /// Toggle OS always-on-top ("floating") state for this window.
+    /// Safe to call from any thread; applied on the SDL main thread in pollEvents().
+    void setAlwaysOnTop(bool onTop);
+
     /// Get the current window size (excluding sidebar and toolbar).
     void getSize(uint32_t& width, uint32_t& height) const;
 
@@ -132,6 +140,7 @@ private:
     SDL_Window* m_window = nullptr;
     SDL_Renderer* m_renderer = nullptr;
     std::atomic<bool> m_closeRequested{false};
+    std::atomic<int> m_pendingAlwaysOnTop{-1};  // -1 = none, 0 = false, 1 = true
     ResizeCallback m_resizeCb;
 
     // Sidebar state
@@ -156,6 +165,7 @@ private:
     bool m_inProgrammaticResize = false; // Skip left-edge detection during sidebar toggle
     int m_prevWinX = 0;    // Track window X position for left-edge drag detection
     int m_prevWinW = 0;    // Track window width for left-edge drag detection
+    std::chrono::steady_clock::time_point m_lastRenderTime{};
 
     rps::v1::PresetList m_presets;
     int m_selectedPresetIndex = -1;
@@ -173,6 +183,7 @@ private:
 
     void initImGui();
     void shutdownImGui();
+    void applyPendingAlwaysOnTop();
     void renderToolbar(int winW, int winH);
     void renderSidebar();
     void toggleSidebar(bool collapse);

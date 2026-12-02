@@ -33,6 +33,89 @@ class ConnectionConfig:
     audio_device: str = ""
 
 
+def allow_foreground_window(pid: int | None = None) -> None:
+    """Grant a worker process (e.g. rps-pluginhost) Windows foreground-window permission."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        asfw_any = 0xFFFFFFFF
+        target_pid = int(pid) if (pid is not None and pid > 0) else asfw_any
+        user32 = ctypes.windll.user32
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint32]
+        user32.AllowSetForegroundWindow.restype = ctypes.c_int
+        user32.AllowSetForegroundWindow(ctypes.c_uint32(target_pid))
+    except (AttributeError, OSError, ValueError) as exc:
+        logger.debug("AllowSetForegroundWindow failed: %s", exc)
+
+
+def float_plugin_windows(pids: set[int], titles: set[str]) -> int:
+    """Keep open rps-pluginhost windows directly above the workbench without stealing focus,
+    attaching input queues, or using global HWND_TOPMOST over unrelated applications."""
+    if os.name != "nt" or (not pids and not titles):
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+
+        hwnd_top = wintypes.HWND(0)  # HWND_TOP (top of non-topmost Z-order, NOT global topmost)
+        swp_flags = 0x0001 | 0x0002 | 0x0010 | 0x4000  # NOSIZE | NOMOVE | NOACTIVATE | ASYNCWINDOWPOS
+        own_pid = os.getpid()
+
+        matched: list[int] = []
+        enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == own_pid:
+                return True
+            hit = pid.value in pids
+            if not hit and titles:
+                length = user32.GetWindowTextLengthW(hwnd)
+                if 0 < length < 512:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if buf.value in titles:
+                        hit = True
+            if hit:
+                matched.append(hwnd)
+            return True
+
+        user32.EnumWindows(enum_proc_t(_cb), 0)
+        for hwnd in matched:
+            user32.SetWindowPos(hwnd, hwnd_top, 0, 0, 0, 0, swp_flags)
+        return len(matched)
+    except (AttributeError, OSError, ValueError) as exc:
+        logger.debug("float_plugin_windows failed: %s", exc)
+        return 0
+
+
 def find_server_bin() -> str | None:
     """Locate rps-server binary next to examples/python, in CWD, build dirs, or on PATH."""
     names = ["rps-server.exe", "rps-server"] if os.name == "nt" else ["rps-server", "rps-server.exe"]

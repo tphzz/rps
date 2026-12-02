@@ -29,6 +29,9 @@ service RpsService {
   // Show the GUI window for a headless plugin session.
   rpc ShowPluginGui(ShowPluginGuiRequest) returns (ShowPluginGuiResponse);
 
+  // Toggle OS always-on-top floating state for an open plugin GUI window.
+  rpc SetPluginGuiAlwaysOnTop(SetPluginGuiAlwaysOnTopRequest) returns (SetPluginGuiAlwaysOnTopResponse);
+
   // Close the entire plugin session (terminates the host process).
   rpc ClosePluginSession(ClosePluginSessionRequest) returns (ClosePluginSessionResponse);
 
@@ -109,6 +112,9 @@ service RpsService {
 
   // Close a plugin GUI for a specific node within a graph.
   rpc CloseGraphNodeGui(CloseGraphNodeGuiRequest) returns (CloseGraphNodeGuiResponse);
+
+  // Toggle OS always-on-top floating state for an open graph node plugin GUI window.
+  rpc SetGraphNodeGuiAlwaysOnTop(SetGraphNodeGuiAlwaysOnTopRequest) returns (SetGraphNodeGuiAlwaysOnTopResponse);
 
   // Per-node plugin state, preset, and parameter control within an active graph.
   rpc GetGraphNodeState(GetGraphNodeStateRequest) returns (GetPluginStateResponse);
@@ -376,6 +382,15 @@ message ShowPluginGuiRequest {
 }
 
 message ShowPluginGuiResponse {
+  bool success = 1;
+}
+
+message SetPluginGuiAlwaysOnTopRequest {
+  string plugin_path = 1;
+  bool always_on_top = 2;
+}
+
+message SetPluginGuiAlwaysOnTopResponse {
   bool success = 1;
 }
 
@@ -787,6 +802,16 @@ message CloseGraphNodeGuiRequest {
 }
 
 message CloseGraphNodeGuiResponse {}
+
+message SetGraphNodeGuiAlwaysOnTopRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool always_on_top = 3;
+}
+
+message SetGraphNodeGuiAlwaysOnTopResponse {
+  bool success = 1;
+}
 
 // ---------------------------------------------------------------------------
 // Per-node graph control & session persistence messages (Phases 10 & 11D)

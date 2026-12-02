@@ -1043,9 +1043,13 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         toDrop.clear();
     };
 
-    // Latest off-RT metrics snapshot (guarded by controlOpMutex, never touched by RT thread)
+    // Latest off-RT metrics snapshot and per-node parameter/preset caches
+    // (all guarded by controlOpMutex, populated on the main thread so guiIpcThread
+    // never invokes main-thread-only plugin APIs concurrently with runEventLoop).
     rps::host::SliceMetricsResult latestMetrics = activePlan->metricsSnapshot;
     latestMetrics.set_plan_generation(1);
+    std::unordered_map<std::string, rps::v1::ParameterList> cachedNodeParams;
+    std::unordered_map<std::string, rps::v1::PresetList> cachedNodePresets;
 
     // Helper: stage a newly built LiveAudioPlan, wait for the RT thread to swap it in,
     // and only THEN publish its updated endpoint latencies to downstream/external rings.
@@ -1087,12 +1091,18 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     // or silent getLatencySamples() changes) and upstream cross-slice bridge latency updates,
     // then rebuild PDC + hot-swap atomically off the audio thread.
     // Must be called with controlOpMutex held (or via checkAndRecompensateLatency()).
+    // When allowDirectPluginQuery == false (e.g. from guiIpcThread while a native GUI runs on
+    // the main thread), only inspect lock-free consumeLatencyChanged() atomics and SHM bridges
+    // to avoid calling main-thread-only plugin APIs concurrently with GUI rendering.
     std::mutex controlOpMutex;
-    auto checkAndRecompensateLatencyLocked = [&]() {
+    auto checkAndRecompensateLatencyLocked = [&](bool allowDirectPluginQuery = true) {
         bool changed = false;
 
         for (auto& [nid, host] : pluginHosts) {
             const bool signaled = host->consumeLatencyChanged();
+            if (!signaled && !allowDirectPluginQuery) {
+                continue;
+            }
             const uint32_t currentLat = host->getLatencySamples();
             auto it = lastPluginLatencies.find(nid);
             const uint32_t prevLat = (it != lastPluginLatencies.end()) ? it->second : 0;
@@ -1141,9 +1151,9 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         }
     };
 
-    auto checkAndRecompensateLatency = [&]() {
+    auto checkAndRecompensateLatency = [&](bool allowDirectPluginQuery = true) {
         std::lock_guard<std::mutex> opLock(controlOpMutex);
-        checkAndRecompensateLatencyLocked();
+        checkAndRecompensateLatencyLocked(allowDirectPluginQuery);
     };
 
     // Helper: handle synchronous control commands (safe from main thread or guiIpcThread)
@@ -1238,7 +1248,20 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             evt.set_request_id(reqId);
             auto it = pluginHosts.find(nodeId);
             if (it != pluginHosts.end()) {
-                *evt.mutable_parameter_list() = it->second->getParameters();
+                if (activeGuiHost != nullptr) {
+                    // Running on guiIpcThread: never call main-thread-only plugin parameter APIs
+                    // concurrently with runEventLoop(). Return cached snapshot populated on main thread.
+                    auto cit = cachedNodeParams.find(nodeId);
+                    if (cit != cachedNodeParams.end()) {
+                        *evt.mutable_parameter_list() = cit->second;
+                    } else {
+                        evt.mutable_parameter_list();
+                    }
+                } else {
+                    auto plist = it->second->getParameters();
+                    cachedNodeParams[nodeId] = plist;
+                    *evt.mutable_parameter_list() = std::move(plist);
+                }
             } else {
                 evt.mutable_parameter_list();
             }
@@ -1247,7 +1270,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         }
 
         if (cmd.has_get_slice_metrics()) {
-            checkAndRecompensateLatencyLocked();
+            checkAndRecompensateLatencyLocked(/*allowDirectPluginQuery=*/activeGuiHost == nullptr);
             rps::host::HostEvent evt;
             evt.set_node_id(nodeId);
             evt.set_request_id(reqId);
@@ -1262,7 +1285,18 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             evt.set_request_id(reqId);
             auto it = pluginHosts.find(nodeId);
             if (it != pluginHosts.end()) {
-                *evt.mutable_preset_list() = it->second->getPresets();
+                if (activeGuiHost != nullptr) {
+                    auto cit = cachedNodePresets.find(nodeId);
+                    if (cit != cachedNodePresets.end()) {
+                        *evt.mutable_preset_list() = cit->second;
+                    } else {
+                        evt.mutable_preset_list();
+                    }
+                } else {
+                    auto prl = it->second->getPresets();
+                    cachedNodePresets[nodeId] = prl;
+                    *evt.mutable_preset_list() = std::move(prl);
+                }
             } else {
                 evt.mutable_preset_list();
             }
@@ -1405,13 +1439,23 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     {
                         rps::host::HostEvent paramEvt;
                         paramEvt.set_node_id(nodeId);
-                        *paramEvt.mutable_parameter_list() = guiHost->getParameters();
+                        auto plist = guiHost->getParameters();
+                        {
+                            std::lock_guard<std::mutex> opLock(controlOpMutex);
+                            cachedNodeParams[nodeId] = plist;
+                        }
+                        *paramEvt.mutable_parameter_list() = std::move(plist);
                         sendEvent(paramEvt);
                     }
                     {
                         rps::host::HostEvent presetEvt;
                         presetEvt.set_node_id(nodeId);
-                        *presetEvt.mutable_preset_list() = guiHost->getPresets();
+                        auto prl = guiHost->getPresets();
+                        {
+                            std::lock_guard<std::mutex> opLock(controlOpMutex);
+                            cachedNodePresets[nodeId] = prl;
+                        }
+                        *presetEvt.mutable_preset_list() = std::move(prl);
                         sendEvent(presetEvt);
                     }
 
@@ -1420,13 +1464,17 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     std::thread guiIpcThread([&]() {
                         while (!guiDone.load(std::memory_order_acquire) &&
                                !g_shutdown.load(std::memory_order_relaxed)) {
-                            checkAndRecompensateLatency();
+                            checkAndRecompensateLatency(/*allowDirectPluginQuery=*/false);
                             rps::host::HostCommand guiCmd;
                             if (!ipcConn->receiveProto(guiCmd, 100)) continue;
                             if (guiCmd.has_close_gui()) {
                                 if (guiCmd.node_id().empty() || guiCmd.node_id() == nodeId) {
                                     guiHost->requestClose();
                                     break;
+                                }
+                            } else if (guiCmd.has_set_gui_always_on_top()) {
+                                if (guiCmd.node_id().empty() || guiCmd.node_id() == nodeId) {
+                                    guiHost->setAlwaysOnTop(guiCmd.set_gui_always_on_top().always_on_top());
                                 }
                             } else if (!handleControlCommand(guiCmd, guiHost)) {
                                 if (guiCmd.has_show_gui()) {

@@ -432,6 +432,8 @@ Defined in `proto/rps.proto`:
 | `ListPlugins`    | Unary            | List all scanned plugins from the database                              |
 | `OpenPluginGui`  | Server streaming | Open a plugin GUI, returns `PluginEvent` stream (params, presets, audio) |
 | `ClosePluginGui` | Unary            | Close a running plugin GUI                                              |
+| `SetPluginGuiAlwaysOnTop` | Unary   | Toggle OS always-on-top floating state for an open plugin GUI window    |
+| `SetGraphNodeGuiAlwaysOnTop` | Unary | Toggle OS always-on-top floating state for an open graph node GUI window |
 | `GetPluginState` | Unary            | Save the complete state of a running plugin as a binary blob            |
 | `SetPluginState` | Unary            | Restore a plugin's state from a previously saved blob                   |
 | `LoadPreset`     | Unary            | Load a preset by ID on a running plugin GUI                             |
@@ -464,7 +466,7 @@ Each example client has its own README.md in its directory.
 
 ### PySide6 Developer GUI (`rps_client_gui`)
 
-A PySide6 visual developer workbench lives alongside the Python TUI in `examples/python/rps_client_gui/`, with full `rps_client` parity, interactive visual node-graph authoring, live per-node/per-edge latency and PDC compensation overlays, process-slice diagnostics (PID/state/stderr), single-plugin hosting, and scanner controls:
+A PySide6 visual developer workbench lives alongside the Python TUI in `examples/python/rps_client_gui/`, with full `rps_client` parity, interactive visual node-graph authoring, live per-node/per-edge latency and PDC compensation overlays, process-slice diagnostics (PID/state/stderr), single-plugin hosting, cross-platform DAW-style floating for open native plugin windows (*View → Float Plugin Windows Above Workbench*), and scanner controls:
 
 ```bash
 cd examples/python

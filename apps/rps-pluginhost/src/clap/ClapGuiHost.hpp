@@ -3,7 +3,9 @@
 #include <rps/gui/IPluginGuiHost.hpp>
 #include <rps/gui/SdlWindow.hpp>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 // Forward declarations
@@ -37,6 +39,7 @@ public:
         std::function<void(const std::string& reason)> closedCb,
         std::function<void(std::vector<rps::gui::ParameterValueUpdate>)> paramChangeCb = nullptr) override;
     void requestClose() override;
+    void setAlwaysOnTop(bool onTop) override { m_window.setAlwaysOnTop(onTop); }
     void destroyGui() override;
     std::string getPluginName() const override { return m_pluginName; }
     rps::v1::ParameterList getParameters() override;
@@ -88,6 +91,7 @@ private:
     // Host callbacks storage
     std::string m_pluginName;
     bool m_guiCreated = false;
+    bool m_guiWasDestroyed = false;
     bool m_canResize = false;
 
     // Parameter polling state — cached values for change detection
@@ -96,6 +100,7 @@ private:
         double lastValue = 0.0;
     };
     std::vector<CachedParam> m_cachedParams;
+    std::mutex m_paramMutex;
 
     // Preset discovery
     const clap_plugin_preset_load* m_presetLoad = nullptr;
@@ -117,7 +122,7 @@ private:
     const clap_plugin_audio_ports* m_audioPorts = nullptr;
     const clap_plugin_latency* m_latencyExt = nullptr;
     bool m_audioActive = false;
-    bool m_processingStarted = false;  // start_processing() must be called from audio thread
+    std::atomic<bool> m_processingStarted{false};  // start_processing() must be called from audio thread
     uint32_t m_activateSampleRate = 48000;  // Stored for re-activation after deactivate
     uint32_t m_activateBlockSize = 256;
     uint32_t m_audioInputChannels = 0;

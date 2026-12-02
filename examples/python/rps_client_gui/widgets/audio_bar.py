@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QSettings, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -161,6 +161,7 @@ class AudioHarnessWidget(QWidget):
     """Reusable audio transport & offline WAV processor with live/offline resampling and bit-depth export."""
 
     impulse_verify_requested = Signal()
+    wav_path_changed = Signal(str)
 
     def __init__(
         self,
@@ -168,11 +169,18 @@ class AudioHarnessWidget(QWidget):
         allow_shm: bool = False,
         show_impulse_btn: bool = False,
         default_device: str = "sdl3",
+        settings: QSettings | None = None,
+        persist_settings: bool = True,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self._allow_shm = allow_shm
         self._default_device = default_device
+        self._settings = settings if settings is not None else (
+            QSettings("tphzz", "rps_client_gui") if persist_settings else None
+        )
+        self._last_wav_dir = ""
+        self._restoring_settings = False
         self._signals = _AudioSignals(self)
         self._signals.levels.connect(self._on_levels)
         self._signals.status.connect(self._on_status)
@@ -187,6 +195,7 @@ class AudioHarnessWidget(QWidget):
         self._config_provider: Callable[[], tuple[int, int]] | None = None
 
         self._build_ui(show_impulse_btn)
+        self._restore_settings()
 
     @property
     def log_signal(self) -> Signal:
@@ -286,7 +295,7 @@ class AudioHarnessWidget(QWidget):
         self.resample_combo.setToolTip(
             "Live & offline libsoxr sample-rate conversion to match target graph/plugin sample rate"
         )
-        self.resample_combo.currentIndexChanged.connect(lambda _: self.refresh_format_info())
+        self.resample_combo.currentIndexChanged.connect(self._on_resample_changed)
         row1.addWidget(self.resample_combo)
 
         row1.addWidget(QLabel("Out Bit Depth:"))
@@ -294,7 +303,7 @@ class AudioHarnessWidget(QWidget):
         for label, depth, fmt in OUTPUT_WAV_FORMATS:
             self.format_combo.addItem(label, (depth, fmt))
         self.format_combo.setToolTip("Bit depth / sample format for Offline Process & Resample WAV export")
-        self.format_combo.currentIndexChanged.connect(lambda _: self.refresh_format_info())
+        self.format_combo.currentIndexChanged.connect(self._on_format_changed)
         row1.addWidget(self.format_combo)
 
         if self._allow_shm:
@@ -375,6 +384,61 @@ class AudioHarnessWidget(QWidget):
 
         root.addLayout(row2)
 
+    def _restore_settings(self) -> None:
+        if self._settings is None:
+            return
+        self._restoring_settings = True
+        try:
+            saved_dir = str(self._settings.value("audio/last_wav_dir", "") or "")
+            if saved_dir and os.path.isdir(saved_dir):
+                self._last_wav_dir = saved_dir
+
+            saved_wav = str(self._settings.value("audio/last_wav_path", "") or "")
+            if saved_wav and os.path.isfile(saved_wav):
+                self._last_wav_dir = os.path.dirname(saved_wav)
+                self.wav_edit.setText(saved_wav)
+
+            saved_q = str(self._settings.value("audio/resample_quality", "") or "")
+            if saved_q:
+                idx = self.resample_combo.findData(saved_q)
+                if idx >= 0:
+                    self.resample_combo.setCurrentIndex(idx)
+
+            saved_fmt = str(self._settings.value("audio/output_format", "") or "")
+            if saved_fmt:
+                idx = self.format_combo.findText(saved_fmt)
+                if idx >= 0:
+                    self.format_combo.setCurrentIndex(idx)
+        finally:
+            self._restoring_settings = False
+        self.refresh_format_info()
+
+    def set_wav_path(self, path: str) -> None:
+        """Programmatically set the WAV path without causing feedback loops across tabs."""
+        if self.wav_edit.text().strip() == path:
+            return
+        prev = self._restoring_settings
+        self._restoring_settings = True
+        try:
+            self.wav_edit.setText(path)
+            if path and os.path.isfile(path):
+                self._last_wav_dir = os.path.dirname(path)
+        finally:
+            self._restoring_settings = prev
+        self.refresh_format_info()
+
+    def _on_resample_changed(self, _idx: int) -> None:
+        if self._settings is not None and not self._restoring_settings:
+            self._settings.setValue("audio/resample_quality", self.selected_resample_quality())
+            self._settings.sync()
+        self.refresh_format_info()
+
+    def _on_format_changed(self, _idx: int) -> None:
+        if self._settings is not None and not self._restoring_settings:
+            self._settings.setValue("audio/output_format", self.format_combo.currentText())
+            self._settings.sync()
+        self.refresh_format_info()
+
     def _on_source_changed(self, text: str) -> None:
         is_wav = text == "WAV File"
         self.wav_edit.setEnabled(is_wav)
@@ -383,13 +447,30 @@ class AudioHarnessWidget(QWidget):
         self.refresh_format_info()
 
     def _browse_wav(self) -> None:
+        cur = self.wav_edit.text().strip()
+        start_dir = ""
+        if cur:
+            cand = cur if os.path.isdir(cur) else os.path.dirname(cur)
+            if cand and os.path.isdir(cand):
+                start_dir = cand
+        if not start_dir and self._last_wav_dir and os.path.isdir(self._last_wav_dir):
+            start_dir = self._last_wav_dir
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select WAV Audio File", "", "WAV Files (*.wav);;All Files (*)"
+            self, "Select WAV Audio File", start_dir, "WAV Files (*.wav);;All Files (*)"
         )
         if path:
             self.wav_edit.setText(path)
 
-    def _on_wav_path_changed(self, _text: str) -> None:
+    def _on_wav_path_changed(self, text: str) -> None:
+        path = text.strip()
+        if path and os.path.isfile(path):
+            self._last_wav_dir = os.path.dirname(path)
+            if self._settings is not None and not self._restoring_settings:
+                self._settings.setValue("audio/last_wav_path", path)
+                self._settings.setValue("audio/last_wav_dir", self._last_wav_dir)
+                self._settings.sync()
+            if not self._restoring_settings:
+                self.wav_path_changed.emit(path)
         self.refresh_format_info()
 
     def refresh_format_info(self) -> None:
@@ -593,6 +674,24 @@ class AudioHarnessWidget(QWidget):
                                 break
                             yield blk
 
+                lead_blocks = max(8, min(20, int(0.06 / block_dur))) if block_dur > 0 else 10
+                meter_interval = 1.0 / 30.0
+                last_meter_emit = 0.0
+                hold_l = 0.0
+                hold_r = 0.0
+
+                def _emit_meter(block_data: bytes) -> None:
+                    nonlocal last_meter_emit, hold_l, hold_r
+                    pl, pr = compute_peak_stereo(block_data, ch)
+                    hold_l = max(hold_l, pl)
+                    hold_r = max(hold_r, pr)
+                    now_m = time.monotonic()
+                    if now_m - last_meter_emit >= meter_interval:
+                        self._signals.levels.emit(hold_l, hold_r)
+                        hold_l = 0.0
+                        hold_r = 0.0
+                        last_meter_emit = now_m
+
                 if use_shm:
                     ring: AudioRing = target["audio_ring"]
                     while not self._stop_event.is_set():
@@ -611,9 +710,8 @@ class AudioHarnessWidget(QWidget):
                                 out_blk = ring.read_output_block()
                                 if out_blk is None:
                                     break
-                                pl, pr = compute_peak_stereo(out_blk, ch)
-                                self._signals.levels.emit(pl, pr)
-                            target_t = loop_t0 + (sent - 4) * block_dur
+                                _emit_meter(out_blk)
+                            target_t = loop_t0 + (sent - lead_blocks) * block_dur
                             now = time.monotonic()
                             if now < target_t:
                                 self._stop_event.wait(target_t - now)
@@ -632,10 +730,14 @@ class AudioHarnessWidget(QWidget):
                                 if self._stop_event.is_set():
                                     return
                                 yield blk
-                                target_t = loop_t0 + (i - 3) * block_dur
+                                target_t = loop_t0 + (i - lead_blocks) * block_dur
                                 now = time.monotonic()
                                 if now < target_t:
                                     self._stop_event.wait(target_t - now)
+                                elif now - target_t > 0.12:
+                                    # Re-anchor after a transient stall (e.g. plugin GUI init)
+                                    # so we never burst-flood catch-up blocks into the server ring.
+                                    loop_t0 = now - i * block_dur
 
                         if target["mode"] == "graph":
                             resp_iter = client.stream_graph_audio(
@@ -647,8 +749,7 @@ class AudioHarnessWidget(QWidget):
                         for out_msg in resp_iter:
                             if self._stop_event.is_set():
                                 break
-                            pl, pr = compute_peak_stereo(out_msg.audio_data, ch)
-                            self._signals.levels.emit(pl, pr)
+                            _emit_meter(out_msg.audio_data)
                         if not looped:
                             break
                 elapsed = time.monotonic() - t0

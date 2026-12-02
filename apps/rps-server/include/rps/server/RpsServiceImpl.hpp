@@ -46,6 +46,10 @@ public:
                                const rps::v1::ShowPluginGuiRequest* request,
                                rps::v1::ShowPluginGuiResponse* response) override;
 
+    grpc::Status SetPluginGuiAlwaysOnTop(grpc::ServerContext* context,
+                                         const rps::v1::SetPluginGuiAlwaysOnTopRequest* request,
+                                         rps::v1::SetPluginGuiAlwaysOnTopResponse* response) override;
+
     grpc::Status ClosePluginSession(grpc::ServerContext* context,
                                     const rps::v1::ClosePluginSessionRequest* request,
                                     rps::v1::ClosePluginSessionResponse* response) override;
@@ -139,6 +143,10 @@ public:
     grpc::Status CloseGraphNodeGui(grpc::ServerContext* context,
                                    const rps::v1::CloseGraphNodeGuiRequest* request,
                                    rps::v1::CloseGraphNodeGuiResponse* response) override;
+
+    grpc::Status SetGraphNodeGuiAlwaysOnTop(grpc::ServerContext* context,
+                                            const rps::v1::SetGraphNodeGuiAlwaysOnTopRequest* request,
+                                            rps::v1::SetGraphNodeGuiAlwaysOnTopResponse* response) override;
 
     grpc::Status GetGraphNodeState(grpc::ServerContext* context,
                                    const rps::v1::GetGraphNodeStateRequest* request,

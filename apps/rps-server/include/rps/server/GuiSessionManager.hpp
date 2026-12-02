@@ -60,6 +60,9 @@ public:
     /// Show the GUI for an existing headless session.
     bool showGui(const std::string& pluginPath);
 
+    /// Toggle OS always-on-top floating state for an open GUI window.
+    bool setGuiAlwaysOnTop(const std::string& pluginPath, bool alwaysOnTop);
+
     /// Close the entire session (terminates the host process).
     bool closeSession(const std::string& pluginPath);
 

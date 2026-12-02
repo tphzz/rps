@@ -76,6 +76,8 @@ void SdlWindow::destroy() {
     m_xembedSent = false;
 #endif
     m_closeRequested.store(false, std::memory_order_relaxed);
+    m_pendingAlwaysOnTop.store(-1, std::memory_order_relaxed);
+    m_lastRenderTime = {};
     // Flush any stale quit/close events so they don't affect the next window
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
 }
@@ -89,6 +91,46 @@ void SdlWindow::hide() {
 void SdlWindow::show() {
     if (m_window) {
         SDL_ShowWindow(m_window);
+        raise();
+    }
+}
+
+void SdlWindow::raise() {
+    if (!m_window) return;
+    SDL_ShowWindow(m_window);
+    SDL_RaiseWindow(m_window);
+#ifdef _WIN32
+    SDL_PropertiesID props = SDL_GetWindowProperties(m_window);
+    if (props) {
+        auto* hwnd = static_cast<HWND>(
+            SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+        if (hwnd) {
+            if (IsIconic(hwnd)) {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+    }
+#endif
+}
+
+void SdlWindow::setAlwaysOnTop(bool onTop) {
+    m_pendingAlwaysOnTop.store(onTop ? 1 : 0, std::memory_order_release);
+    // Push a user event to wake SDL_WaitEventTimeout immediately on the main thread.
+    SDL_Event event{};
+    event.type = SDL_EVENT_USER;
+    event.user.code = 1;
+    SDL_PushEvent(&event);
+}
+
+void SdlWindow::applyPendingAlwaysOnTop() {
+    const int pending = m_pendingAlwaysOnTop.exchange(-1, std::memory_order_acq_rel);
+    if (pending != -1 && m_window) {
+        const bool enable = (pending != 0);
+        if (!SDL_SetWindowAlwaysOnTop(m_window, enable)) {
+            spdlog::warn("SDL_SetWindowAlwaysOnTop({}) failed: {}", enable, SDL_GetError());
+        }
     }
 }
 
@@ -100,6 +142,7 @@ void SdlWindow::create(const std::string& title, uint32_t width, uint32_t height
     // m_closeRequested stays true from a previous close — without resetting it,
     // pollEvents() would return false immediately on the second open.
     m_closeRequested.store(false, std::memory_order_relaxed);
+    m_pendingAlwaysOnTop.store(-1, std::memory_order_relaxed);
 #ifdef __linux__
     m_x11PluginChild = 0;
     m_x11Display = nullptr;
@@ -352,6 +395,8 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
         return false;
     }
 
+    applyPendingAlwaysOnTop();
+
     // Block on the OS message queue for up to 16ms (~60Hz).
     SDL_Event event;
     if (SDL_WaitEventTimeout(&event, 16)) {
@@ -404,9 +449,17 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
         } while (SDL_PollEvent(&event));
     }
 
-    // Render toolbar/sidebar if ImGui active and plugin container exists
+    applyPendingAlwaysOnTop();
+
+    // Render toolbar/sidebar if ImGui active and plugin container exists,
+    // throttled to ~60Hz so rapid mouse motion never triggers 500+ Hz ImGui redraws.
     if (m_imguiInitialized && m_renderer && hasPluginChild()) {
-        renderSidebar();
+        const auto now = std::chrono::steady_clock::now();
+        if (m_lastRenderTime.time_since_epoch().count() == 0 ||
+            now - m_lastRenderTime >= std::chrono::milliseconds(16)) {
+            renderSidebar();
+            m_lastRenderTime = now;
+        }
     }
 
     return true;

@@ -57,6 +57,8 @@ class InspectorWidget(QWidget):
         self._selected_slice: SliceModel | None = None
         self._updating_gain_ui = False
         self._node_params_cache: dict[str, list[dict]] = {}
+        self._node_params_by_id: dict[str, dict[str, dict]] = {}
+        self._param_row_map: dict[str, int] = {}
         self._node_presets_cache: dict[str, list[dict]] = {}
 
         self._build_ui()
@@ -619,22 +621,37 @@ class InspectorWidget(QWidget):
 
     # --- Parameter & Preset caches for PluginNodes ---
 
+    def has_cached_params(self, node_id: str) -> bool:
+        return node_id in self._node_params_cache
+
+    def has_cached_presets(self, node_id: str) -> bool:
+        return node_id in self._node_presets_cache
+
     def set_node_parameters(self, node_id: str, params: list[dict]) -> None:
         self._node_params_cache[node_id] = params
+        self._node_params_by_id[node_id] = {p["id"]: p for p in params}
         if self._selected_node and self._selected_node.node_id == node_id:
             self._render_plugin_params()
 
     def apply_node_parameter_updates(self, node_id: str, updates: list[dict]) -> None:
-        cached = self._node_params_cache.get(node_id)
-        if not cached:
+        by_id = self._node_params_by_id.get(node_id)
+        if not by_id:
             return
-        by_id = {p["id"]: p for p in cached}
+        is_selected = self._selected_node is not None and self._selected_node.node_id == node_id
         for u in updates:
-            if u["id"] in by_id:
-                by_id[u["id"]]["value"] = u["value"]
-                by_id[u["id"]]["display"] = u["display"]
-        if self._selected_node and self._selected_node.node_id == node_id:
-            self._render_plugin_params()
+            pid = u["id"]
+            if pid in by_id:
+                by_id[pid]["value"] = u["value"]
+                by_id[pid]["display"] = u["display"]
+            if is_selected:
+                row = self._param_row_map.get(pid)
+                if row is not None:
+                    val_item = self.p_param_table.item(row, 2)
+                    if val_item is not None:
+                        val_item.setText(f"{u['value']:.4f}")
+                    disp_item = self.p_param_table.item(row, 3)
+                    if disp_item is not None:
+                        disp_item.setText(u["display"])
 
     def set_node_presets(self, node_id: str, presets: list[dict]) -> None:
         self._node_presets_cache[node_id] = presets
@@ -647,12 +664,18 @@ class InspectorWidget(QWidget):
         params = self._node_params_cache.get(self._selected_node.node_id, [])
         q = self.p_param_filter.text().strip().lower()
         rows = [p for p in params if not (p.get("flags", 0) & 2) and (not q or q in p["name"].lower() or q in p.get("module", "").lower())]
-        self.p_param_table.setRowCount(len(rows))
-        for r, p in enumerate(rows):
-            self.p_param_table.setItem(r, 0, QTableWidgetItem(str(p["index"])))
-            self.p_param_table.setItem(r, 1, QTableWidgetItem(p["name"]))
-            self.p_param_table.setItem(r, 2, QTableWidgetItem(f"{p['value']:.4f}"))
-            self.p_param_table.setItem(r, 3, QTableWidgetItem(p.get("display", "")))
+        self._param_row_map.clear()
+        self.p_param_table.setUpdatesEnabled(False)
+        try:
+            self.p_param_table.setRowCount(len(rows))
+            for r, p in enumerate(rows):
+                self._param_row_map[p["id"]] = r
+                self.p_param_table.setItem(r, 0, QTableWidgetItem(str(p["index"])))
+                self.p_param_table.setItem(r, 1, QTableWidgetItem(p["name"]))
+                self.p_param_table.setItem(r, 2, QTableWidgetItem(f"{p['value']:.4f}"))
+                self.p_param_table.setItem(r, 3, QTableWidgetItem(p.get("display", "")))
+        finally:
+            self.p_param_table.setUpdatesEnabled(True)
 
     def _render_plugin_presets(self) -> None:
         if not self._selected_node:
@@ -660,13 +683,17 @@ class InspectorWidget(QWidget):
         presets = self._node_presets_cache.get(self._selected_node.node_id, [])
         q = self.p_preset_filter.text().strip().lower()
         rows = [p for p in presets if not q or q in p["name"].lower() or q in p.get("category", "").lower()]
-        self.p_preset_table.setRowCount(len(rows))
-        for r, p in enumerate(rows):
-            idx_item = QTableWidgetItem(str(p["index"]))
-            idx_item.setData(Qt.ItemDataRole.UserRole, p["id"])
-            self.p_preset_table.setItem(r, 0, idx_item)
-            self.p_preset_table.setItem(r, 1, QTableWidgetItem(p["name"]))
-            self.p_preset_table.setItem(r, 2, QTableWidgetItem(p.get("category", "")))
+        self.p_preset_table.setUpdatesEnabled(False)
+        try:
+            self.p_preset_table.setRowCount(len(rows))
+            for r, p in enumerate(rows):
+                idx_item = QTableWidgetItem(str(p["index"]))
+                idx_item.setData(Qt.ItemDataRole.UserRole, p["id"])
+                self.p_preset_table.setItem(r, 0, idx_item)
+                self.p_preset_table.setItem(r, 1, QTableWidgetItem(p["name"]))
+                self.p_preset_table.setItem(r, 2, QTableWidgetItem(p.get("category", "")))
+        finally:
+            self.p_preset_table.setUpdatesEnabled(True)
 
     def _emit_load_selected_preset(self) -> None:
         if not self._selected_node:

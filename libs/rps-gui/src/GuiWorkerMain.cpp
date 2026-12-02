@@ -834,6 +834,12 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                 host->requestClose();
                                 break;
                             }
+                            if (guiCmd.has_set_gui_always_on_top()) {
+                                const bool onTop = guiCmd.set_gui_always_on_top().always_on_top();
+                                spdlog::debug("Received SetGuiAlwaysOnTopCommand({}) via IPC", onTop);
+                                host->setAlwaysOnTop(onTop);
+                                continue;
+                            }
                             if (guiCmd.has_close_session()) {
                                 spdlog::info("Received CloseSessionCommand via IPC (during GUI)");
                                 host->requestClose();

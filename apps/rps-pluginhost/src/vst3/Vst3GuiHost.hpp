@@ -49,6 +49,7 @@ public:
         std::function<void(const std::string& reason)> closedCb,
         std::function<void(std::vector<rps::gui::ParameterValueUpdate>)> paramChangeCb = nullptr) override;
     void requestClose() override;
+    void setAlwaysOnTop(bool onTop) override { m_window.setAlwaysOnTop(onTop); }
     void destroyGui() override;
     std::string getPluginName() const override { return m_pluginName; }
     rps::v1::ParameterList getParameters() override;
@@ -113,10 +114,12 @@ private:
         double lastValue = 0.0; // Last known plain-scale value
     };
     std::vector<CachedParam> m_cachedParams;
+    std::mutex m_paramMutex;
 
-    // Preset list (populated by getPresets)
+    // Preset list (populated once by getPresets, enriched asynchronously)
     rps::v1::PresetList m_presets;
     std::mutex m_presetMutex;
+    bool m_presetsLoaded = false;
     std::atomic<bool> m_presetsEnriched{false};
     std::thread m_presetEnrichThread;
 

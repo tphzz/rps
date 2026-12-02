@@ -21,6 +21,7 @@ message HostCommand {
     GetPresetsCommand get_presets = 8;
     SwapGraphCommand swap_graph = 9;
     GetSliceMetricsCommand get_slice_metrics = 12;
+    SetGuiAlwaysOnTopCommand set_gui_always_on_top = 13;
   }
   string node_id = 10;       // Empty in single-plugin mode; targets a node ID in graph mode
   uint64 request_id = 11;    // Optional correlation ID echoed in response HostEvent
@@ -71,6 +72,10 @@ message SwapGraphCommand {
 }
 
 message GetSliceMetricsCommand {}
+
+message SetGuiAlwaysOnTopCommand {
+  bool always_on_top = 1;
+}
 
 // ---------------------------------------------------------------------------
 // Host → server events

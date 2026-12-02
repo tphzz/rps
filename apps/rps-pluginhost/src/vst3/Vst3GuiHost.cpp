@@ -231,26 +231,28 @@ private:
 // ---------------------------------------------------------------------------
 class ConnectionProxy : public U::ImplementsNonDestroyable<U::Directly<IConnectionPoint>> {
 public:
-    void setPeer(IConnectionPoint* peer) { m_peer = peer; }
-    bool hasPeer() const { return m_peer != nullptr; }
+    void setPeer(IConnectionPoint* peer) { m_peer.store(peer, std::memory_order_release); }
+    bool hasPeer() const { return m_peer.load(std::memory_order_acquire) != nullptr; }
 
     tresult PLUGIN_API connect(IConnectionPoint* /*other*/) override {
         return kResultTrue;
     }
     tresult PLUGIN_API disconnect(IConnectionPoint* /*other*/) override {
-        m_peer = nullptr;
+        m_peer.store(nullptr, std::memory_order_release);
         return kResultTrue;
     }
     tresult PLUGIN_API notify(IMessage* message) override {
-        if (!m_peer || m_inNotify) return kResultOk;
-        m_inNotify = true;
-        auto result = m_peer->notify(message);
-        m_inNotify = false;
+        auto* peer = m_peer.load(std::memory_order_acquire);
+        thread_local const ConnectionProxy* s_activeProxy = nullptr;
+        if (!peer || s_activeProxy == this) return kResultOk;
+        const ConnectionProxy* prev = s_activeProxy;
+        s_activeProxy = this;
+        auto result = peer->notify(message);
+        s_activeProxy = prev;
         return result;
     }
 private:
-    IConnectionPoint* m_peer = nullptr;
-    bool m_inNotify = false;  // reentrancy guard
+    std::atomic<IConnectionPoint*> m_peer{nullptr};
 };
 
 // ---------------------------------------------------------------------------
@@ -850,6 +852,37 @@ void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
     // 5b. Set component handler so the controller can report parameter changes
     m_controller->setComponentHandler(&m_hostState->componentHandler);
 
+    // 5c. Connect component <-> controller via ConnectionProxy and sync initial state
+    //     HERE in loadPlugin(), BEFORE setupAudioProcessing() / audioThread starts.
+    //     Only connect IConnectionPoint when component and controller are separate COM
+    //     objects (per VST3 spec; SingleComponentEffect already shares state directly).
+    //     Connecting or disconnecting IConnectionPoint while process() is actively
+    //     running on the RT audio thread mutates internal plugin peers and causes crashes.
+    {
+        FUnknownPtr<FUnknown> compIdentity(m_component);
+        FUnknownPtr<FUnknown> ctrlIdentity(m_controller);
+        const bool isSeparateController = (compIdentity.get() != ctrlIdentity.get());
+        if (isSeparateController) {
+            FUnknownPtr<IConnectionPoint> componentCP(m_component);
+            FUnknownPtr<IConnectionPoint> controllerCP(m_controller);
+            if (componentCP && controllerCP) {
+                m_hostState->componentProxy.setPeer(componentCP);
+                m_hostState->controllerProxy.setPeer(controllerCP);
+                controllerCP->connect(&m_hostState->componentProxy);
+                componentCP->connect(&m_hostState->controllerProxy);
+                spdlog::info("  Component and controller connected via ConnectionProxy");
+            }
+        }
+
+        auto* stream = new MemoryStream();
+        if (m_component->getState(stream) == kResultTrue) {
+            stream->seek(0, IBStream::kIBSeekSet, nullptr);
+            m_controller->setComponentState(stream);
+            spdlog::info("  Initial component state synced to controller ({} bytes)", stream->getSize());
+        }
+        stream->release();
+    }
+
     spdlog::info("  Plugin loaded successfully: '{}'", m_pluginName);
 }
 
@@ -864,22 +897,11 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
         loadPlugin(pluginPath);
     }
 
-    // Connect component and controller via IConnectionPoint.
-    // Direct connection is needed during initialization — JUCE plugins
-    // require messages like 'JuceVST3EditController' to flow during
-    // createView(). After view creation, we switch to ConnectionProxy.
-    // IMPORTANT: keep componentCP/controllerCP alive for the proxy switch below.
-    FUnknownPtr<IConnectionPoint> componentCP(m_component);
-    FUnknownPtr<IConnectionPoint> controllerCP(m_controller);
-    if (componentCP && controllerCP) {
-        componentCP->connect(controllerCP);
-        controllerCP->connect(componentCP);
-        spdlog::info("  Component and controller connected (direct)");
-    }
-
-    // Sync component state to controller
-    // Some plugins crash during createView() without this.
-    {
+    // Sync component state to controller ONLY when audio is not actively running.
+    // When m_audioActive is true, initial state was already synced in loadPlugin()
+    // (and loadState/loadPreset sync it explicitly); calling getState() concurrently
+    // with RT process() locks or crashes plugins that share DSP state.
+    if (!m_audioActive) {
         auto* stream = new MemoryStream();
         if (m_component->getState(stream) == kResultTrue) {
             stream->seek(0, IBStream::kIBSeekSet, nullptr);
@@ -931,20 +953,6 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
         throw std::runtime_error("IEditController::createView(kEditor) returned nullptr for " + m_pluginName);
     }
     spdlog::info("  Editor view created");
-
-    // Switch to ConnectionProxy for the event loop.
-    // Uses the SAME componentCP/controllerCP from above so disconnect() matches.
-    if (componentCP && controllerCP) {
-        componentCP->disconnect(controllerCP);
-        controllerCP->disconnect(componentCP);
-        // componentProxy forwards messages FROM controller TO component
-        m_hostState->componentProxy.setPeer(componentCP);
-        controllerCP->connect(&m_hostState->componentProxy);
-        // controllerProxy forwards messages FROM component TO controller
-        m_hostState->controllerProxy.setPeer(controllerCP);
-        componentCP->connect(&m_hostState->controllerProxy);
-        spdlog::info("  Switched to ConnectionProxy (message forwarding with reentrancy guard)");
-    }
 
     // 7. Check platform type support
 #ifdef _WIN32
@@ -1055,6 +1063,7 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
             auto resp = loadPreset(presetId);
             if (resp.success()) {
                 spdlog::info("Sidebar: preset loaded successfully");
+                std::lock_guard lock(m_paramMutex);
                 m_cachedParams.clear();  // Force full re-poll
             } else {
                 spdlog::warn("Sidebar: preset load failed: {}", resp.error());
@@ -1062,10 +1071,11 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
         });
     }
 
-    // 15. Activate the audio processor (AFTER view attachment)
-    //     Some plugins (e.g. UAD) tie their GUI state to the processing state.
-    //     Done after view creation to avoid interfering with createView().
-    {
+    // 15. Activate the audio processor ONLY if audio processing is NOT already active.
+    //     When setupAudioProcessing() already configured and started the real-time
+    //     audio thread, calling setupProcessing(44100, 512) / setActive(true) here
+    //     violates the VST3 spec and clobbers the live sample rate & block size!
+    if (!m_audioActive) {
         m_processor = m_component;
         if (m_processor) {
             ProcessSetup setup{};
@@ -1076,9 +1086,13 @@ rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::
             m_processor->setupProcessing(setup);
         }
         m_component->setActive(true);
-        spdlog::info("  Audio processor activated");
+        spdlog::info("  Audio processor activated (GUI-only fallback)");
+    } else {
+        spdlog::info("  Audio processor already active ({}Hz, bs={}) — skipping fallback activation",
+                     m_sampleRate, m_audioBlockSize);
     }
 
+    m_window.raise();
     return OpenResult{m_pluginName, w, h};
 }
 
@@ -1201,8 +1215,8 @@ rps::v1::ParameterList Vst3GuiHost::getParameters() {
 
     int32 count = m_controller->getParameterCount();
     spdlog::info("getParameters: plugin has {} parameters", count);
-    m_cachedParams.clear();
-    m_cachedParams.reserve(count);
+    std::vector<CachedParam> nextCache;
+    nextCache.reserve(static_cast<size_t>(std::max<int32>(count, 0)));
 
     for (int32 i = 0; i < count; ++i) {
         Steinberg::Vst::ParameterInfo info{};
@@ -1250,7 +1264,12 @@ rps::v1::ParameterList Vst3GuiHost::getParameters() {
         p->set_flags(flags);
 
         // Cache for polling
-        m_cachedParams.push_back({p->id(), info.id, plainValue});
+        nextCache.push_back({p->id(), info.id, plainValue});
+    }
+
+    {
+        std::lock_guard lock(m_paramMutex);
+        m_cachedParams = std::move(nextCache);
     }
 
     return result;
@@ -1262,6 +1281,7 @@ std::vector<rps::gui::ParameterValueUpdate> Vst3GuiHost::pollParameterChanges() 
         return updates;
     }
 
+    std::lock_guard lock(m_paramMutex);
     for (size_t i = 0; i < m_cachedParams.size(); ++i) {
         auto& cached = m_cachedParams[i];
         double normValue = m_controller->getParamNormalized(cached.paramId);
@@ -1407,7 +1427,10 @@ rps::host::SetStateResult Vst3GuiHost::loadState(const std::string& stateData) {
     }
 
     // Clear cached params so next poll re-queries everything
-    m_cachedParams.clear();
+    {
+        std::lock_guard lock(m_paramMutex);
+        m_cachedParams.clear();
+    }
 
     resp.set_success(true);
     spdlog::info("loadState: state restored successfully");
@@ -1415,8 +1438,17 @@ rps::host::SetStateResult Vst3GuiHost::loadState(const std::string& stateData) {
 }
 
 rps::v1::PresetList Vst3GuiHost::getPresets() {
-    m_presets.clear_presets();
+    // Fast path: return cached snapshot without rescanning disk or racing with enrichment thread.
+    {
+        std::lock_guard lock(m_presetMutex);
+        if (m_presetsLoaded) {
+            return m_presets;
+        }
+    }
+
+    rps::v1::PresetList discovered;
     uint32_t globalIndex = 0;
+    bool hasFilePresets = false;
 
     // --- Source 1: IUnitInfo program lists ---
     if (m_controller) {
@@ -1436,7 +1468,7 @@ rps::v1::PresetList Vst3GuiHost::getPresets() {
                     String128 programName{};
                     if (unitInfo->getProgramName(listInfo.id, pi, programName) != kResultTrue) continue;
 
-                    auto* preset = m_presets.add_presets();
+                    auto* preset = discovered.add_presets();
                     preset->set_id(std::to_string(listInfo.id) + ":" + std::to_string(pi));
                     preset->set_name(vst3String128ToUtf8(programName));
                     preset->set_index(globalIndex++);
@@ -1539,10 +1571,11 @@ rps::v1::PresetList Vst3GuiHost::getPresets() {
             auto ext = entry.path().extension().string();
             if (ext != ".vstpreset" && ext != ".VSTPRESET") continue;
 
-            auto* preset = m_presets.add_presets();
+            auto* preset = discovered.add_presets();
             preset->set_id("file:" + entry.path().string());
             preset->set_name(entry.path().stem().string());
             preset->set_index(globalIndex++);
+            hasFilePresets = true;
 
             // Derive category from relative subdirectory path
             auto relPath = std::filesystem::relative(entry.path().parent_path(), dir, ec);
@@ -1554,17 +1587,30 @@ rps::v1::PresetList Vst3GuiHost::getPresets() {
         }
     }
 
-    spdlog::info("getPresets: {} total preset(s) found", m_presets.presets_size());
+    spdlog::info("getPresets: {} total preset(s) found", discovered.presets_size());
 
-    // Launch async enrichment for file-based presets (Phase 2)
-    // This parses MetaInfo chunks to fill in category/author.
-    if (m_presetEnrichThread.joinable()) {
-        m_presetEnrichThread.join();
+    // Store under mutex and take a safe snapshot before spawning background enrichment.
+    rps::v1::PresetList snapshot;
+    bool shouldLaunchEnrich = false;
+    {
+        std::lock_guard lock(m_presetMutex);
+        if (!m_presetsLoaded) {
+            m_presets = std::move(discovered);
+            m_presetsLoaded = true;
+            shouldLaunchEnrich = hasFilePresets;
+        }
+        snapshot = m_presets;
     }
-    m_presetsEnriched.store(false, std::memory_order_relaxed);
-    m_presetEnrichThread = std::thread([this]() { enrichPresetsFromFiles(); });
 
-    return m_presets;
+    if (shouldLaunchEnrich) {
+        if (m_presetEnrichThread.joinable()) {
+            m_presetEnrichThread.join();
+        }
+        m_presetsEnriched.store(false, std::memory_order_relaxed);
+        m_presetEnrichThread = std::thread([this]() { enrichPresetsFromFiles(); });
+    }
+
+    return snapshot;
 }
 
 rps::v1::PresetList Vst3GuiHost::getEnrichedPresets() {
@@ -1575,16 +1621,36 @@ rps::v1::PresetList Vst3GuiHost::getEnrichedPresets() {
 
 void Vst3GuiHost::enrichPresetsFromFiles() {
     spdlog::info("enrichPresetsFromFiles: starting background MetaInfo parsing...");
-    int enriched = 0;
 
-    std::lock_guard lock(m_presetMutex);
+    // Snapshot file paths under lock so we NEVER hold m_presetMutex during slow disk I/O.
+    struct PendingEnrich {
+        int index = 0;
+        std::string filePath;
+        bool needCategory = false;
+        bool needCreator = false;
+    };
+    std::vector<PendingEnrich> work;
+    {
+        std::lock_guard lock(m_presetMutex);
+        work.reserve(static_cast<size_t>(m_presets.presets_size()));
+        for (int i = 0; i < m_presets.presets_size(); ++i) {
+            const auto& preset = m_presets.presets(i);
+            if (!preset.id().starts_with("file:")) continue;
+            if (!preset.category().empty() && !preset.creator().empty()) continue;
+            work.push_back({i, preset.id().substr(5), preset.category().empty(), preset.creator().empty()});
+        }
+    }
 
-    for (int i = 0; i < m_presets.presets_size(); ++i) {
-        auto* preset = m_presets.mutable_presets(i);
-        // Only process file-based presets
-        if (!preset->id().starts_with("file:")) continue;
-        auto filePath = preset->id().substr(5);
+    struct EnrichedPatch {
+        int index = 0;
+        std::string category;
+        std::string creator;
+    };
+    std::vector<EnrichedPatch> patches;
+    patches.reserve(work.size());
 
+    for (const auto& item : work) {
+        const auto& filePath = item.filePath;
         try {
             std::ifstream file(filePath, std::ios::binary | std::ios::ate);
             if (!file) continue;
@@ -1636,10 +1702,6 @@ void Vst3GuiHost::enrichPresetsFromFiles() {
             file.seekg(infoOffset);
             file.read(xml.data(), infoSize);
 
-            // Parse XML attributes with simple string matching
-            // Lines look like: <Attribute id="PlugInCategory" value="Fx|EQ" type="string" />
-            bool updated = false;
-
             auto extractAttr = [&](const std::string& xmlStr, const std::string& attrId) -> std::string {
                 std::string needle = "id=\"" + attrId + "\"";
                 auto pos = xmlStr.find(needle);
@@ -1652,30 +1714,41 @@ void Vst3GuiHost::enrichPresetsFromFiles() {
                 return xmlStr.substr(valPos, endPos - valPos);
             };
 
-            // Category: try PlugInCategory, then MusicalInstrument, then MusicalStyle
-            if (preset->category().empty()) {
+            EnrichedPatch patch;
+            patch.index = item.index;
+            if (item.needCategory) {
                 auto cat = extractAttr(xml, "PlugInCategory");
                 if (cat.empty()) cat = extractAttr(xml, "MusicalInstrument");
                 if (cat.empty()) cat = extractAttr(xml, "MusicalStyle");
-                if (!cat.empty()) {
-                    preset->set_category(cat);
-                    updated = true;
-                }
+                patch.category = std::move(cat);
             }
-
-            // Author: no standard key, but some presets use "Author" or "PlugInName"
-            if (preset->creator().empty()) {
-                auto author = extractAttr(xml, "Author");
-                if (!author.empty()) {
-                    preset->set_creator(author);
-                    updated = true;
-                }
+            if (item.needCreator) {
+                patch.creator = extractAttr(xml, "Author");
             }
-
-            if (updated) ++enriched;
-
+            if (!patch.category.empty() || !patch.creator.empty()) {
+                patches.push_back(std::move(patch));
+            }
         } catch (const std::exception& e) {
             spdlog::debug("enrichPresetsFromFiles: error reading {}: {}", filePath, e.what());
+        }
+    }
+
+    int enriched = 0;
+    if (!patches.empty()) {
+        std::lock_guard lock(m_presetMutex);
+        for (const auto& patch : patches) {
+            if (patch.index < 0 || patch.index >= m_presets.presets_size()) continue;
+            auto* preset = m_presets.mutable_presets(patch.index);
+            bool updated = false;
+            if (!patch.category.empty() && preset->category().empty()) {
+                preset->set_category(patch.category);
+                updated = true;
+            }
+            if (!patch.creator.empty() && preset->creator().empty()) {
+                preset->set_creator(patch.creator);
+                updated = true;
+            }
+            if (updated) ++enriched;
         }
     }
 
@@ -1807,7 +1880,10 @@ rps::host::LoadPresetResult Vst3GuiHost::loadPreset(const std::string& presetId)
             stream->release();
         }
 
-        m_cachedParams.clear();
+        {
+            std::lock_guard lock(m_paramMutex);
+            m_cachedParams.clear();
+        }
         resp.set_success(true);
         spdlog::info("loadPreset: .vstpreset loaded successfully");
         return resp;
@@ -2077,7 +2153,10 @@ rps::host::LoadPresetResult Vst3GuiHost::loadPreset(const std::string& presetId)
     }
 
     // Clear cached params so next poll re-queries everything
-    m_cachedParams.clear();
+    {
+        std::lock_guard lock(m_paramMutex);
+        m_cachedParams.clear();
+    }
 
     resp.set_success(true);
     spdlog::info("loadPreset: program {} loaded", programIndex);

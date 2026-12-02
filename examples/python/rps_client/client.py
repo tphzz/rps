@@ -113,6 +113,16 @@ class RpsClient:
             rps_pb2.ShowPluginGuiRequest(plugin_path=plugin_path)
         )
 
+    def set_plugin_gui_always_on_top(
+        self, plugin_path: str, always_on_top: bool
+    ) -> rps_pb2.SetPluginGuiAlwaysOnTopResponse:
+        """Toggle OS always-on-top floating state for an open plugin GUI window."""
+        return self._stub.SetPluginGuiAlwaysOnTop(
+            rps_pb2.SetPluginGuiAlwaysOnTopRequest(
+                plugin_path=plugin_path, always_on_top=always_on_top
+            )
+        )
+
     def close_plugin_session(self, plugin_path: str) -> rps_pb2.ClosePluginSessionResponse:
         """Close the entire plugin session (terminates the host process)."""
         return self._stub.ClosePluginSession(
@@ -350,6 +360,16 @@ class RpsClient:
         """Request closing a graph node's plugin GUI."""
         return self._stub.CloseGraphNodeGui(
             rps_pb2.CloseGraphNodeGuiRequest(graph_id=graph_id, node_id=node_id)
+        )
+
+    def set_graph_node_gui_always_on_top(
+        self, graph_id: str, node_id: str, always_on_top: bool
+    ) -> rps_pb2.SetGraphNodeGuiAlwaysOnTopResponse:
+        """Toggle OS always-on-top floating state for an open graph node plugin GUI window."""
+        return self._stub.SetGraphNodeGuiAlwaysOnTop(
+            rps_pb2.SetGraphNodeGuiAlwaysOnTopRequest(
+                graph_id=graph_id, node_id=node_id, always_on_top=always_on_top
+            )
         )
 
     def get_graph_node_state(self, graph_id: str, node_id: str):

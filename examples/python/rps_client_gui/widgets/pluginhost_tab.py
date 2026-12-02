@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from rps_client.rps_audio import AudioRing
-from rps_client_gui.backend import RpsBackend
+from rps_client_gui.backend import RpsBackend, allow_foreground_window
 from rps_client_gui.models import PluginEntry, format_latency
 from rps_client_gui.theme import mono_font
 from rps_client_gui.widgets.audio_bar import AudioHarnessWidget
@@ -50,6 +50,8 @@ class _HostStreamSignals(QObject):
 class PluginHostTab(QWidget):
     """Single-plugin headless/GUI session host with SHM & gRPC audio, state, params, and presets."""
 
+    plugin_gui_opened = Signal()
+
     def __init__(self, backend: RpsBackend, parent: QWidget | None = None):
         super().__init__(parent)
         self.backend = backend
@@ -57,12 +59,14 @@ class PluginHostTab(QWidget):
         self._active_plugin_path: str = ""
         self._active_plugin_name: str = ""
         self._gui_open = False
+        self._gui_always_on_top = False
         self._session_active = False
         self._audio_ring: AudioRing | None = None
         self._session_sr = backend.config.sample_rate
         self._session_bs = backend.config.block_size
         self._session_ch = backend.config.channels
         self._params: list[dict] = []
+        self._param_row_map: dict[str, int] = {}
         self._presets: list[dict] = []
         self._restart_after_close = False
         self._pending_restore_state: bytes | None = None
@@ -270,6 +274,43 @@ class PluginHostTab(QWidget):
             except (grpc.RpcError, OSError, RuntimeError) as exc:
                 logger.debug("Ignored close_plugin_session error during cleanup: %s", exc)
         self._session_active = False
+        self._gui_open = False
+        self._gui_always_on_top = False
+
+    def open_plugin_gui_targets(self) -> tuple[set[int], set[str]]:
+        """Return (worker_pids, window_titles) when the single-plugin native GUI is open."""
+        if self._session_active and self._gui_open and self._active_plugin_name:
+            return set(), {self._active_plugin_name}
+        return set(), set()
+
+    def set_open_guis_always_on_top(
+        self, always_on_top: bool, *, synchronous: bool = False
+    ) -> int:
+        """Toggle OS always-on-top for the single-plugin GUI via gRPC (macOS/Linux path)."""
+        if not (
+            self._session_active
+            and self._gui_open
+            and self._active_plugin_path
+            and self.backend.client
+        ):
+            return 0
+        if self._gui_always_on_top == always_on_top:
+            return 0
+        self._gui_always_on_top = always_on_top
+        path = self._active_plugin_path
+        client = self.backend.client
+
+        if synchronous:
+            try:
+                client.set_plugin_gui_always_on_top(path, always_on_top)
+            except (grpc.RpcError, OSError, RuntimeError) as exc:
+                logger.debug("Ignored set_plugin_gui_always_on_top error: %s", exc)
+        else:
+            self.backend.run_async(
+                lambda: client.set_plugin_gui_always_on_top(path, always_on_top),
+                on_error=lambda _msg: None,
+            )
+        return 1
 
     def load_plugin_from_catalog(self, plugin: PluginEntry) -> None:
         self.fmt_combo.setCurrentText("All")
@@ -504,6 +545,7 @@ class PluginHostTab(QWidget):
     def _show_gui(self) -> None:
         if not self.backend.client or not self._active_plugin_path:
             return
+        allow_foreground_window()
         path = self._active_plugin_path
         self.backend.run_async(lambda: self.backend.client.show_plugin_gui(path))  # type: ignore[union-attr]
 
@@ -621,11 +663,14 @@ class PluginHostTab(QWidget):
                 self._show_gui()
         else:
             self._gui_open = True
+            self._gui_always_on_top = False
             self.backend.log_message.emit("ok", f"Native GUI opened: {self._active_plugin_name} ({w}x{h})")
+            self.plugin_gui_opened.emit()
         self._update_controls()
 
     def _on_gui_closed(self, reason: str) -> None:
         self._gui_open = False
+        self._gui_always_on_top = False
         if reason in ("session_ended", "crash"):
             self._session_active = False
             self.audio_bar.stop()
@@ -667,10 +712,18 @@ class PluginHostTab(QWidget):
     def _on_param_updates(self, updates: list[dict]) -> None:
         by_id = {p["id"]: p for p in self._params}
         for u in updates:
-            if u["id"] in by_id:
-                by_id[u["id"]]["value"] = u["value"]
-                by_id[u["id"]]["display"] = u["display"]
-        self._render_params()
+            pid = u["id"]
+            if pid in by_id:
+                by_id[pid]["value"] = u["value"]
+                by_id[pid]["display"] = u["display"]
+            row = self._param_row_map.get(pid)
+            if row is not None:
+                val_item = self.param_table.item(row, 2)
+                if val_item is not None:
+                    val_item.setText(f"{u['value']:.4f}")
+                disp_item = self.param_table.item(row, 3)
+                if disp_item is not None:
+                    disp_item.setText(u["display"])
 
     def _on_preset_list(self, prl: list[dict]) -> None:
         self._presets = prl
@@ -683,6 +736,7 @@ class PluginHostTab(QWidget):
     def _on_stream_ended(self, err: str) -> None:
         self._session_active = False
         self._gui_open = False
+        self._gui_always_on_top = False
         self.audio_bar.stop()
         self._close_audio_ring()
         self._update_controls()
@@ -701,14 +755,20 @@ class PluginHostTab(QWidget):
             if not (p.get("flags", 0) & 2)
             and (not q or q in p["name"].lower() or q in p.get("module", "").lower())
         ]
-        self.param_table.setRowCount(len(rows))
-        for r, p in enumerate(rows):
-            self.param_table.setItem(r, 0, QTableWidgetItem(str(p["index"])))
-            self.param_table.setItem(r, 1, QTableWidgetItem(p["name"]))
-            self.param_table.setItem(r, 2, QTableWidgetItem(f"{p['value']:.4f}"))
-            self.param_table.setItem(r, 3, QTableWidgetItem(p.get("display", "")))
-            self.param_table.setItem(r, 4, QTableWidgetItem(f"{p['min']:.2f} — {p['max']:.2f}"))
-            self.param_table.setItem(r, 5, QTableWidgetItem(p.get("module", "")))
+        self._param_row_map.clear()
+        self.param_table.setUpdatesEnabled(False)
+        try:
+            self.param_table.setRowCount(len(rows))
+            for r, p in enumerate(rows):
+                self._param_row_map[p["id"]] = r
+                self.param_table.setItem(r, 0, QTableWidgetItem(str(p["index"])))
+                self.param_table.setItem(r, 1, QTableWidgetItem(p["name"]))
+                self.param_table.setItem(r, 2, QTableWidgetItem(f"{p['value']:.4f}"))
+                self.param_table.setItem(r, 3, QTableWidgetItem(p.get("display", "")))
+                self.param_table.setItem(r, 4, QTableWidgetItem(f"{p['min']:.2f} — {p['max']:.2f}"))
+                self.param_table.setItem(r, 5, QTableWidgetItem(p.get("module", "")))
+        finally:
+            self.param_table.setUpdatesEnabled(True)
 
     def _render_presets(self) -> None:
         q = self.preset_filter.text().strip().lower()
