@@ -280,14 +280,20 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
 
 /// Build an immutable, pre-allocated LiveAudioPlan off the audio thread.
 /// Reuses existing loaded plugins from @p pluginHosts and already-opened rings from @p rings.
+/// Seeds ReceiveNodes with @p bridgeLatencies (cross-slice PDC), runs PdcInserter,
+/// and publishes exact per-endpoint cumulative latencies to every Output and Send ring.
 std::shared_ptr<LiveAudioPlan> buildAudioPlan(
     Graph graph,
     const std::string& fallbackShm,
     std::unordered_map<std::string, std::unique_ptr<rps::gui::IPluginGuiHost>>& pluginHosts,
-    std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>>& rings) {
+    std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>>& rings,
+    const std::unordered_map<std::string, uint32_t>& bridgeLatencies) {
 
     auto plan = std::make_shared<LiveAudioPlan>();
     plan->graph = std::move(graph);
+
+    // Strip any stale __pdc_* nodes defensively before recomputing PDC
+    PdcInserter::stripPdcNodes(plan->graph);
 
     // Stamp live plugin latencies onto PluginNodes before PDC insertion
     for (const auto& [nodeId, host] : pluginHosts) {
@@ -297,20 +303,28 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
         }
     }
 
-    // Insert PDC DelayNodes on shorter parallel branches
-    auto pdcResult = PdcInserter::insert(plan->graph);
+    // Stamp upstream cross-slice latencies onto ReceiveNodes before PDC insertion
+    for (const auto& [nodeId, lat] : bridgeLatencies) {
+        if (auto* mutableNode = plan->graph.findNodeMut(nodeId);
+            mutableNode && mutableNode->type == NodeType::Receive) {
+            mutableNode->latencySamples = lat;
+        }
+    }
+
+    // Insert PDC DelayNodes on shorter parallel branches AND align multi-output graphs
+    auto pdcResult = PdcInserter::insert(plan->graph, /*alignOutputs=*/true);
     if (pdcResult.insertedCount > 0) {
         report(spdlog::level::info,
                "PDC inserted {} compensating DelayNode(s) (max output latency: {} samples)",
                pdcResult.insertedCount, pdcResult.maxOutputLatency);
     }
 
-    // Compute and report cumulative latencies
+    // Compute and report cumulative latencies (covers both OutputNode and SendNode endpoints)
     auto latencies = LatencyCalculator::compute(plan->graph);
     uint32_t maxOutputLatency = 0;
     for (const auto& [outputId, samples] : latencies) {
         maxOutputLatency = std::max(maxOutputLatency, samples);
-        report(spdlog::level::info, "Output '{}' latency: {} samples ({:.1f} ms at {}Hz)",
+        report(spdlog::level::info, "Endpoint '{}' latency: {} samples ({:.1f} ms at {}Hz)",
                outputId, samples,
                static_cast<double>(samples) * 1000.0 / plan->graph.config().sampleRate,
                plan->graph.config().sampleRate);
@@ -511,8 +525,12 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
     for (auto& ep : plan->outputEndpoints) {
         ep.ring = openRing(ep.shmName);
         ep.ringChannels = ep.ring->header().numChannels;
-        if (ep.useOutputRing && ep.ring) {
-            ep.ring->headerMut().latencySamples = maxOutputLatency;
+        if (ep.ring) {
+            // Publish exact cumulative latency for both OutputNodes and SendNode bridges
+            // so downstream slices and Coordinator::getOutputLatency see live PDC values.
+            auto latIt = latencies.find(ep.nodeId);
+            const uint32_t epLatency = (latIt != latencies.end()) ? latIt->second : maxOutputLatency;
+            ep.ring->publishLatency(epLatency);
         }
     }
 
@@ -707,14 +725,87 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     }, TRUE);
 #endif
 
+    // Keep the clean pre-PDC base graph for runtime latency re-compensation & live swaps
+    Graph baseGraph = graph;
+    PdcInserter::stripPdcNodes(baseGraph);
+
     // Build initial audio plan & open shared memory rings
     const std::string fallbackShm = vm.count("audio-shm")
         ? vm["audio-shm"].as<std::string>()
         : std::string{};
     std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>> rings;
+    std::unordered_map<std::string, uint32_t> lastPluginLatencies;
+    for (const auto& [nid, host] : pluginHosts) {
+        lastPluginLatencies[nid] = host->getLatencySamples();
+    }
+
+    // Cross-slice PDC startup handshake:
+    // Pre-open any ReceiveNode bridge rings and wait briefly for upstream slices in
+    // the DAG to publish their cumulative latencies (or break immediately if audio
+    // data is already queued on a bridge ring, avoiding stalls in synthetic tests).
+    std::unordered_map<std::string, uint32_t> lastBridgeLatencies;
+    std::unordered_map<std::string, uint32_t> lastBridgeGens;
+    std::vector<std::pair<std::string, rps::audio::SharedAudioRing*>> receiveBridgeRings;
+    try {
+        for (const auto& [nid, node] : baseGraph.nodes()) {
+            if (node.type != NodeType::Receive || !node.receiveConfig || node.receiveConfig->shmName.empty()) {
+                continue;
+            }
+            const auto& shmName = node.receiveConfig->shmName;
+            auto it = rings.find(shmName);
+            rps::audio::SharedAudioRing* raw = nullptr;
+            if (it == rings.end()) {
+                report(spdlog::level::info, "Pre-opening bridge ring '{}' for cross-slice PDC", shmName);
+                auto ring = rps::audio::SharedAudioRing::open(shmName);
+                if (ring->header().blockSize != baseGraph.config().blockSize) {
+                    throw std::runtime_error(fmt::format(
+                        "SharedAudioRing '{}' blockSize ({}) does not match graph blockSize ({})",
+                        shmName, ring->header().blockSize, baseGraph.config().blockSize));
+                }
+                raw = ring.get();
+                rings.emplace(shmName, std::move(ring));
+            } else {
+                raw = it->second.get();
+            }
+            receiveBridgeRings.emplace_back(nid, raw);
+            lastBridgeLatencies[nid] = node.latencySamples;
+            lastBridgeGens[nid] = 0;
+        }
+    } catch (const std::exception& e) {
+        report(spdlog::level::err, "Failed to open bridge shared memory: {}", e.what());
+        safeReleasePlugins(pluginHosts);
+        return 1;
+    }
+
+    if (!receiveBridgeRings.empty()) {
+        const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_shutdown.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < waitDeadline) {
+            bool allReady = true;
+            bool anyAudioQueued = false;
+            for (const auto& [nid, ring] : receiveBridgeRings) {
+                uint32_t lat = 0;
+                uint32_t gen = 0;
+                if (ring->readPublishedLatency(lat, gen)) {
+                    lastBridgeLatencies[nid] = lat;
+                    lastBridgeGens[nid] = gen;
+                } else {
+                    allReady = false;
+                    if (ring->hasPendingInput()) {
+                        anyAudioQueued = true;
+                    }
+                }
+            }
+            if (allReady || anyAudioQueued) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
     std::shared_ptr<LiveAudioPlan> activePlan;
     try {
-        activePlan = buildAudioPlan(std::move(graph), fallbackShm, pluginHosts, rings);
+        activePlan = buildAudioPlan(baseGraph, fallbackShm, pluginHosts, rings, lastBridgeLatencies);
     } catch (const std::exception& e) {
         report(spdlog::level::err, "Failed to prepare audio plan: {}", e.what());
         safeReleasePlugins(pluginHosts);
@@ -880,8 +971,89 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         toDrop.clear();
     };
 
-    // Helper: handle synchronous control commands (safe from main thread or guiIpcThread)
+    // Helper: stage a newly built LiveAudioPlan and wait briefly for the RT thread to swap it in.
+    auto commitPlanSwap = [&](std::shared_ptr<LiveAudioPlan> nextPlan) {
+        const uint64_t beforeGen = swapGeneration.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lock(planSwapMutex);
+            pendingPlan = std::move(nextPlan);
+            hasPendingPlan.store(true, std::memory_order_release);
+        }
+        if (hasAudioEndpoints) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (swapGeneration.load(std::memory_order_acquire) == beforeGen &&
+                   std::chrono::steady_clock::now() < deadline &&
+                   !g_shutdown.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        reclaimRetiredPlans();
+    };
+
+    // Helper: detect runtime plugin latency changes (VST3 kLatencyChanged / CLAP latency.changed()
+    // or silent getLatencySamples() changes) and upstream cross-slice bridge latency updates,
+    // then rebuild PDC + hot-swap atomically off the audio thread.
+    // Must be called with controlOpMutex held (or via checkAndRecompensateLatency()).
     std::mutex controlOpMutex;
+    auto checkAndRecompensateLatencyLocked = [&]() {
+        bool changed = false;
+
+        for (auto& [nid, host] : pluginHosts) {
+            const bool signaled = host->consumeLatencyChanged();
+            const uint32_t currentLat = host->getLatencySamples();
+            auto it = lastPluginLatencies.find(nid);
+            const uint32_t prevLat = (it != lastPluginLatencies.end()) ? it->second : 0;
+            if (signaled || currentLat != prevLat) {
+                report(spdlog::level::info,
+                       "Runtime latency change on plugin '{}': {} -> {} samples — recomputing PDC",
+                       nid, prevLat, currentLat);
+                lastPluginLatencies[nid] = currentLat;
+                changed = true;
+            }
+        }
+
+        // Check every ReceiveNode in baseGraph against its bridge ring's published latency
+        for (const auto& [nid, node] : baseGraph.nodes()) {
+            if (node.type != NodeType::Receive || !node.receiveConfig || node.receiveConfig->shmName.empty()) {
+                continue;
+            }
+            auto ringIt = rings.find(node.receiveConfig->shmName);
+            if (ringIt == rings.end() || !ringIt->second) continue;
+
+            uint32_t lat = 0;
+            uint32_t gen = 0;
+            if (ringIt->second->readPublishedLatency(lat, gen)) {
+                const uint32_t prevLat = lastBridgeLatencies.contains(nid) ? lastBridgeLatencies[nid] : 0;
+                const uint32_t prevGen = lastBridgeGens.contains(nid) ? lastBridgeGens[nid] : 0;
+                if (gen != prevGen && lat != prevLat) {
+                    report(spdlog::level::info,
+                           "Cross-slice latency change on ReceiveNode '{}': {} -> {} samples — recomputing PDC",
+                           nid, prevLat, lat);
+                    lastBridgeLatencies[nid] = lat;
+                    lastBridgeGens[nid] = gen;
+                    changed = true;
+                } else if (gen != prevGen) {
+                    lastBridgeGens[nid] = gen;
+                }
+            }
+        }
+
+        if (!changed) return;
+
+        try {
+            auto nextPlan = buildAudioPlan(baseGraph, fallbackShm, pluginHosts, rings, lastBridgeLatencies);
+            commitPlanSwap(std::move(nextPlan));
+        } catch (const std::exception& e) {
+            report(spdlog::level::warn, "Runtime PDC re-compensation failed: {}", e.what());
+        }
+    };
+
+    auto checkAndRecompensateLatency = [&]() {
+        std::lock_guard<std::mutex> opLock(controlOpMutex);
+        checkAndRecompensateLatencyLocked();
+    };
+
+    // Helper: handle synchronous control commands (safe from main thread or guiIpcThread)
     auto handleControlCommand = [&](const rps::host::HostCommand& cmd,
                                     rps::gui::IPluginGuiHost* activeGuiHost) -> bool {
         std::lock_guard<std::mutex> opLock(controlOpMutex);
@@ -927,6 +1099,9 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 const bool ok = resp.success();
                 *evt.mutable_set_state_result() = std::move(resp);
                 sendEvent(evt);
+                if (ok) {
+                    checkAndRecompensateLatencyLocked();
+                }
                 if (ok && activeGuiHost == it->second.get()) {
                     rps::host::HostEvent paramEvt;
                     paramEvt.set_node_id(nodeId);
@@ -954,6 +1129,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 *evt.mutable_load_preset_result() = std::move(resp);
                 sendEvent(evt);
                 if (ok) {
+                    checkAndRecompensateLatencyLocked();
                     rps::host::HostEvent loadedEvt;
                     loadedEvt.set_node_id(nodeId);
                     loadedEvt.mutable_preset_loaded()->set_preset_id(presetId);
@@ -1004,50 +1180,40 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     throw std::runtime_error("Live swap validation failed: " + errs);
                 }
 
+                PdcInserter::stripPdcNodes(newGraph);
+                Graph nextBase = newGraph;
+
                 // Load any newly added PluginNodes off the audio thread
                 std::unordered_set<std::string> keepPlugins;
-                for (const auto& [nid, n] : newGraph.nodes()) {
+                for (const auto& [nid, n] : nextBase.nodes()) {
                     if (n.type != NodeType::Plugin) continue;
                     keepPlugins.insert(nid);
                     bool needLoad = !pluginHosts.contains(nid) ||
                         (n.pluginConfig && pluginPaths[nid] != n.pluginConfig->pluginPath);
                     if (needLoad) {
                         uint32_t lat = 0;
-                        auto newHost = loadPluginForNode(nid, n, newGraph.config(), factory, lat);
+                        auto newHost = loadPluginForNode(nid, n, nextBase.config(), factory, lat);
                         if (!newHost) {
                             throw std::runtime_error(fmt::format("Failed to load plugin for '{}'", nid));
                         }
-                        if (auto* mut = newGraph.findNodeMut(nid)) {
+                        if (auto* mut = nextBase.findNodeMut(nid)) {
                             mut->latencySamples = lat;
                         }
                         pluginPaths[nid] = n.pluginConfig->pluginPath;
+                        lastPluginLatencies[nid] = lat;
                         pluginHosts[nid] = std::move(newHost);
                     }
                 }
 
-                auto nextPlan = buildAudioPlan(std::move(newGraph), fallbackShm, pluginHosts, rings);
-                const uint64_t beforeGen = swapGeneration.load(std::memory_order_acquire);
-                {
-                    std::lock_guard<std::mutex> lock(planSwapMutex);
-                    pendingPlan = std::move(nextPlan);
-                    hasPendingPlan.store(true, std::memory_order_release);
-                }
-
-                // Wait briefly for the RT thread to pick up the new plan before reclaiming removed plugins
-                if (hasAudioEndpoints) {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                    while (swapGeneration.load(std::memory_order_acquire) == beforeGen &&
-                           std::chrono::steady_clock::now() < deadline &&
-                           !g_shutdown.load(std::memory_order_relaxed)) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    }
-                }
-                reclaimRetiredPlans();
+                auto nextPlan = buildAudioPlan(nextBase, fallbackShm, pluginHosts, rings, lastBridgeLatencies);
+                baseGraph = std::move(nextBase);
+                commitPlanSwap(std::move(nextPlan));
 
                 // Safely release any PluginNodes that were removed in the new graph
                 for (auto it = pluginHosts.begin(); it != pluginHosts.end(); ) {
                     if (!keepPlugins.contains(it->first)) {
                         pluginPaths.erase(it->first);
+                        lastPluginLatencies.erase(it->first);
                         safeReleaseOnePlugin(it->first, it->second);
                         it = pluginHosts.erase(it);
                     } else {
@@ -1078,6 +1244,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         report(spdlog::level::info, "Entering graph worker control plane loop...");
         while (!g_shutdown.load(std::memory_order_relaxed)) {
             reclaimRetiredPlans();
+            checkAndRecompensateLatency();
 
             rps::host::HostCommand cmd;
             if (!ipcConn->receiveProto(cmd, 100)) {
@@ -1150,6 +1317,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     std::thread guiIpcThread([&]() {
                         while (!guiDone.load(std::memory_order_acquire) &&
                                !g_shutdown.load(std::memory_order_relaxed)) {
+                            checkAndRecompensateLatency();
                             rps::host::HostCommand guiCmd;
                             if (!ipcConn->receiveProto(guiCmd, 100)) continue;
                             if (guiCmd.has_close_gui()) {
@@ -1210,6 +1378,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         }
         report(spdlog::level::info, "Waiting for shutdown... (Ctrl+C to stop)");
         while (!g_shutdown.load(std::memory_order_relaxed)) {
+            checkAndRecompensateLatency();
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }

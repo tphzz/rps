@@ -55,6 +55,7 @@ public:
         uint32_t numInputChannels, uint32_t numOutputChannels, uint32_t numSamples,
         const std::vector<rps::gui::AutomationEvent>& automation = {}) override;
     uint32_t getLatencySamples() const override;
+    bool consumeLatencyChanged() override;
     void teardownAudioProcessing() override;
     void setToolbarCallbacks(const rps::gui::ToolbarCallbacks& cb) override {
         m_window.setToolbarCallbacks(cb);
@@ -62,6 +63,9 @@ public:
 
     /// Called by the hostGuiRequestResize callback when the plugin requests a resize.
     void onPluginRequestResize(uint32_t width, uint32_t height);
+
+    /// Called by clap_host_latency.changed() when the plugin changes latency at runtime.
+    void onLatencyChanged();
 
 private:
     struct HostState;

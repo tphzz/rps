@@ -598,11 +598,13 @@ This is transparent to the client — they see a unified graph. Slicing is an in
 
 ### 12.1 Plugin Delay Compensation (Phase 9)
 
-Plugins such as linear-phase EQs and look-ahead limiters introduce processing latency. In parallel/diamond topologies, `PdcInserter` runs automatically after plugin latencies are queried:
+Plugins such as linear-phase EQs and look-ahead limiters introduce processing latency. `PdcInserter` runs automatically after plugin latencies are queried (and re-runs whenever a plugin or upstream slice changes latency at runtime):
 1. Traverses the validated DAG in deterministic topological order (`computeWavefronts()`).
-2. At any multi-input convergence node (e.g. `MixerNode`), computes the maximum cumulative incoming latency.
-3. Splices a zero-allocation circular-buffer `DelayNode` onto every shorter branch so all parallel signals arrive phase-aligned.
-4. `GraphExecutor` also implements speaker-layout-aware ITU-R BS.775-3 downmix matrices (`processDownmixNode`) with 64-bit accumulation.
+2. At any multi-input convergence node (e.g. `MixerNode`), splices a zero-allocation circular-buffer `DelayNode` onto every shorter branch so all parallel signals arrive phase-aligned.
+3. Aligns multiple independent `OutputNode`s to match the slowest output (`alignOutputs = true`) while leaving `SendNode`s un-equalized so each bridge carries its exact branch latency.
+4. **Cross-slice PDC**: Each slice publishes exact cumulative per-endpoint latencies via lock-free generation-stamped `SharedAudioRing::publishLatency()` on its `SendNode` and `OutputNode` rings; downstream slices read `ReceiveNode` bridge latencies before preparing their PDC plan.
+5. **Runtime latency-change re-compensation**: `Vst3GuiHost` (`kLatencyChanged`) and `ClapGuiHost` (`clap_host_latency::changed()`), plus live polling of plugin and upstream bridge latencies, trigger off-RT PDC recomputation and atomic block-boundary hot-swap with a 64-sample linear crossfade.
+6. `GraphExecutor` also implements speaker-layout-aware ITU-R BS.775-3 downmix matrices (`processDownmixNode`) with 64-bit accumulation.
 
 ### 12.2 Control Plane, Per-Node GUI & Session Persistence (Phases 10 & 11D)
 

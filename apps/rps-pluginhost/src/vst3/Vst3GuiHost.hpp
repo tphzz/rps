@@ -73,6 +73,7 @@ public:
         uint32_t numInputChannels, uint32_t numOutputChannels, uint32_t numSamples,
         const std::vector<rps::gui::AutomationEvent>& automation = {}) override;
     uint32_t getLatencySamples() const override;
+    bool consumeLatencyChanged() override;
     void teardownAudioProcessing() override;
     void setToolbarCallbacks(const rps::gui::ToolbarCallbacks& cb) override {
         m_window.setToolbarCallbacks(cb);

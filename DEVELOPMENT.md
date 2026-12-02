@@ -455,7 +455,7 @@ Phases 1–11 of the graph-based out-of-process audio engine are implemented and
 
 1. **Multi-Process Graph Slicing (Phase 7)**: Deterministic `GraphSlicer` (`Performance`, `Default`, `CrashIsolation`), `SendNode`/`ReceiveNode` `SharedAudioRing` bridges, cycle detection, and per-slice `stderr` diagnostics.
 2. **Live Dynamic Mutation (Phase 8 Live)**: Off-RT preparation and atomic block-boundary graph swap (`SwapGraphLive`, `SetNodeGain`) with 64-sample linear crossfade and off-RT plan/plugin retirement.
-3. **Plugin Delay Compensation & DSP Fidelity (Phase 9)**: Automatic `PdcInserter` + zero-allocation circular-buffer `DelayNode`, ITU-R BS.775-3 speaker-layout-aware downmix matrices, and `ScopedNoAlloc` RT allocation traps in CTest.
+3. **Plugin Delay Compensation & DSP Fidelity (Phase 9)**: Automatic `PdcInserter` + zero-allocation circular-buffer `DelayNode` with multi-output alignment, cross-slice latency propagation over `SharedAudioRing` headers, runtime latency-change re-compensation (VST3 `kLatencyChanged` / CLAP `host_latency.changed()`), ITU-R BS.775-3 speaker-layout-aware downmix matrices, and `ScopedNoAlloc` RT allocation traps in CTest.
 4. **Session Persistence (Phase 10)**: `SaveGraph` / `LoadGraph` gRPC RPCs serializing complete graph topology, edge IDs, strategy, and base64-encoded live plugin state blobs.
 5. **Per-Node Control & GUI (Phase 11)**: Bidirectional `StdioPipeConnection` control plane per `ProcessSlice` powering `OpenGraphNodeGui`, `CloseGraphNodeGui`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets`.
 

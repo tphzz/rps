@@ -51,8 +51,8 @@ struct AudioSegmentHeader {
     // === Extension points for full DAW (unused in Phase 1) ===
     uint32_t numSidechainInputs = 0;   // Future: sidechain bus count
     uint32_t numSendOutputs = 0;       // Future: send bus count
-    uint32_t latencySamples = 0;       // Reported by plugin chain (future PDC)
-    uint32_t flags = 0;               // Reserved (bypass, mute, etc.)
+    uint32_t latencySamples = 0;       // Reported cumulative latency in samples (PDC)
+    uint32_t flags = 0;                // Bit 0: latency published; bits [31:1]: monotonic generation
 
     // Padding to push atomics to their own cache lines
     uint8_t _reserved[20] = {};
@@ -136,6 +136,17 @@ public:
 
     /// Name of the shared memory segment.
     const std::string& name() const;
+
+    /// Atomically publish cumulative upstream latency (in samples) to the SHM header
+    /// and increment the generation counter in `flags` (bit 0 = ready).
+    void publishLatency(uint32_t latencySamples);
+
+    /// Atomically read published latency and generation from the SHM header.
+    /// Returns false if the upstream producer has not published latency yet.
+    bool readPublishedLatency(uint32_t& outLatency, uint32_t& outGeneration) const;
+
+    /// Non-blocking check whether at least one input block is currently queued.
+    bool hasPendingInput() const;
 
     // === Extension points for future sidechain/send access ===
     // float* sidechainInputBuffer(uint32_t index, uint64_t blockPos);

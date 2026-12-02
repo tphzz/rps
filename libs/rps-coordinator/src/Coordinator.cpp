@@ -450,6 +450,13 @@ uint32_t Coordinator::getOutputLatency(const std::string& graphId,
                                         const std::string& outputNodeId) {
     std::lock_guard lock(m_mutex);
     const auto& mg = findGraph(graphId);
+    if (mg.state == GraphState::Active && mg.audioRing) {
+        uint32_t publishedLat = 0;
+        uint32_t gen = 0;
+        if (mg.audioRing->readPublishedLatency(publishedLat, gen)) {
+            return publishedLat;
+        }
+    }
     auto latencies = LatencyCalculator::compute(mg.graph);
     auto it = latencies.find(outputNodeId);
     if (it == latencies.end()) return 0;

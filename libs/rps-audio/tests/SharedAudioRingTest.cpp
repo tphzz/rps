@@ -164,6 +164,30 @@ void testCrossThreadEventSignaling() {
     rps::audio::SharedAudioRing::remove(name);
 }
 
+void testPublishAndReadLatencyGeneration() {
+    const std::string name = "ta_lat_04";
+    auto server = rps::audio::SharedAudioRing::create(name, 48000, 128, 2, 4);
+    auto client = rps::audio::SharedAudioRing::open(name);
+
+    uint32_t lat = 999, gen = 999;
+    CHECK(!client->readPublishedLatency(lat, gen));
+
+    server->publishLatency(256);
+    CHECK(client->readPublishedLatency(lat, gen));
+    CHECK(lat == 256);
+    CHECK(gen == 1);
+
+    server->publishLatency(512);
+    uint32_t lat2 = 0, gen2 = 0;
+    CHECK(client->readPublishedLatency(lat2, gen2));
+    CHECK(lat2 == 512);
+    CHECK(gen2 == 2);
+
+    client.reset();
+    server.reset();
+    rps::audio::SharedAudioRing::remove(name);
+}
+
 } // namespace
 
 int main() {
@@ -171,6 +195,7 @@ int main() {
     runTest("SharedAudioRing_CreateOpen_HeaderMatch", testCreateOpenHeaderMatch);
     runTest("SharedAudioRing_BackpressureAndBidirectional", testBackpressureAndBidirectional);
     runTest("SharedAudioRing_CrossThread_EventSignaling", testCrossThreadEventSignaling);
+    runTest("SharedAudioRing_PublishAndReadLatencyGeneration", testPublishAndReadLatencyGeneration);
     std::printf("\n  Results: %d passed, %d failed, %d total\n",
                 g_passed, g_failed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;

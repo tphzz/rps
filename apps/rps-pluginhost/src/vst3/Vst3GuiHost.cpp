@@ -188,7 +188,15 @@ public:
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
         spdlog::debug("restartComponent({})", flags);
+        if ((flags & Steinberg::Vst::kLatencyChanged) != 0) {
+            spdlog::info("VST3 plugin signaled kLatencyChanged");
+            m_latencyChanged.store(true, std::memory_order_release);
+        }
         return kResultOk;
+    }
+
+    bool consumeLatencyChanged() {
+        return m_latencyChanged.exchange(false, std::memory_order_acq_rel);
     }
 
     void drainChanges(Steinberg::Vst::ParameterChanges& inputParamChanges) {
@@ -210,6 +218,7 @@ private:
     std::array<PendingParamChange, kParamQueueCapacity> m_paramQueue{};
     std::atomic<size_t> m_paramQueueHead{0}; // written by GUI thread
     std::atomic<size_t> m_paramQueueTail{0}; // read by audio thread
+    std::atomic<bool> m_latencyChanged{false};
 };
 
 // ---------------------------------------------------------------------------
@@ -557,6 +566,10 @@ uint32_t Vst3GuiHost::getLatencySamples() const {
         return m_processor->getLatencySamples();
     }
     return 0;
+}
+
+bool Vst3GuiHost::consumeLatencyChanged() {
+    return m_hostState && m_hostState->componentHandler.consumeLatencyChanged();
 }
 
 void Vst3GuiHost::teardownAudioProcessing() {

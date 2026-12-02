@@ -157,8 +157,12 @@ public:
         return false;
     }
 
-    /// Report the plugin's processing latency in samples (for future PDC).
+    /// Report the plugin's processing latency in samples (for PDC).
     virtual uint32_t getLatencySamples() const { return 0; }
+
+    /// Consume and return true if the plugin signaled a runtime latency change
+    /// (e.g. VST3 restartComponent(kLatencyChanged) or CLAP host_latency.changed()).
+    virtual bool consumeLatencyChanged() { return false; }
 
     /// Deactivate audio processing and release audio resources.
     virtual void teardownAudioProcessing() {}

@@ -545,3 +545,231 @@ TEST(Coordinator_LiveSwap_ActiveSingleSlice) {
 
     coord.deactivateGraph(gId);
 }
+
+// ---------------------------------------------------------------------------
+// Cross-slice PDC: 2-process diamond with asymmetric latency across bridge
+// ---------------------------------------------------------------------------
+
+TEST(Coordinator_MultiSliceOutOfProcess_CrossSlicePdc_ImpulseAligned) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::cout << "  [SKIP] rps-pluginhost binary not found for cross-slice PDC test\n";
+        return;
+    }
+
+    constexpr uint32_t kSampleRate = 48000;
+    constexpr uint32_t kBlockSize = 64;
+    constexpr uint32_t kChannels = 2;
+    constexpr uint32_t kUpstreamDelay = 10;
+    ChannelLayout stereo{ChannelFormat::Stereo, kChannels};
+
+    const std::string ioName = "t_pdc_io";
+    const std::string b0Name = "t_pdc_b0";
+    const std::string b1Name = "t_pdc_b1";
+    auto ioRing = rps::audio::SharedAudioRing::create(ioName, kSampleRate, kBlockSize, kChannels);
+    auto b0Ring = rps::audio::SharedAudioRing::create(b0Name, kSampleRate, kBlockSize, kChannels);
+    auto b1Ring = rps::audio::SharedAudioRing::create(b1Name, kSampleRate, kBlockSize, kChannels);
+
+    // Slice 0: in -> dlyA(10 samples) -> __send_0 (b0), AND in -> __send_1 (b1)
+    Graph slice0({kSampleRate, kBlockSize});
+    slice0.addNode(createInputNode("in", {stereo, ioName}));
+    slice0.addNode(createDelayNode("dlyA", {stereo, kUpstreamDelay}));
+    slice0.addNode(createSendNode("__send_0", {stereo, b0Name}));
+    slice0.addNode(createSendNode("__send_1", {stereo, b1Name}));
+    slice0.addEdge("in", 0, "dlyA", 0);
+    slice0.addEdge("dlyA", 0, "__send_0", 0);
+    slice0.addEdge("in", 0, "__send_1", 0);
+
+    // Slice 1: __recv_0 (b0) -> mixer:0, __recv_1 (b1) -> gainB(1.0) -> mixer:1, mixer -> out
+    // Slice 1 must read b0's published latency (10) & b1's (0) and splice a 10-sample PDC DelayNode!
+    Graph slice1({kSampleRate, kBlockSize});
+    slice1.addNode(createReceiveNode("__recv_0", {stereo, b0Name}));
+    slice1.addNode(createReceiveNode("__recv_1", {stereo, b1Name}));
+    slice1.addNode(createGainNode("gainB", {stereo, 1.0f, false, false}));
+    slice1.addNode(createMixerNode("mixer", {stereo, 2, {1.0f, 1.0f}}));
+    slice1.addNode(createOutputNode("out", {stereo, ioName}));
+    slice1.addEdge("__recv_0", 0, "mixer", 0);
+    slice1.addEdge("__recv_1", 0, "gainB", 0);
+    slice1.addEdge("gainB", 0, "mixer", 1);
+    slice1.addEdge("mixer", 0, "out", 0);
+
+    ProcessSlice ps0, ps1;
+    ps0.setSliceId("test_pdc_0");
+    ps1.setSliceId("test_pdc_1");
+    ASSERT_TRUE(ps0.launch(hostBin.string(), GraphSerializer::toJson(slice0), {}));
+    ASSERT_TRUE(ps1.launch(hostBin.string(), GraphSerializer::toJson(slice1), {}));
+
+    // Wait for Slice 1 to finish cross-slice PDC handshake and publish cumulative latency == 10
+    uint32_t pubLat = 0, pubGen = 0;
+    auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool published = false;
+    while (std::chrono::steady_clock::now() < readyDeadline) {
+        if (ioRing->readPublishedLatency(pubLat, pubGen)) {
+            published = true;
+            break;
+        }
+        ASSERT_TRUE(ps0.isRunning());
+        ASSERT_TRUE(ps1.isRunning());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(published);
+    ASSERT_EQ(pubLat, kUpstreamDelay);
+
+    // Feed unit impulse at frame 5 (block 0) and collect 2 blocks of output
+    std::vector<float> capturedL;
+    for (int b = 0; b < 2; ++b) {
+        std::vector<float> inBlock(kBlockSize * kChannels, 0.0f);
+        if (b == 0) {
+            inBlock[5 * kChannels + 0] = 1.0f;
+            inBlock[5 * kChannels + 1] = 1.0f;
+        }
+        ASSERT_TRUE(ioRing->writeInputBlock(inBlock.data()));
+
+        std::vector<float> outBlock(kBlockSize * kChannels, 0.0f);
+        bool gotOutput = false;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ioRing->waitForOutput(std::chrono::milliseconds(50)) &&
+                ioRing->readOutputBlock(outBlock.data())) {
+                gotOutput = true;
+                break;
+            }
+            ASSERT_TRUE(ps0.isRunning());
+            ASSERT_TRUE(ps1.isRunning());
+        }
+        ASSERT_TRUE(gotOutput);
+        for (uint32_t s = 0; s < kBlockSize; ++s) {
+            capturedL.push_back(outBlock[s * kChannels + 0]);
+        }
+    }
+
+    // Both branches must align at exact frame 5 + 10 = 15 (summing to 2.0, zero comb/echo!)
+    for (size_t i = 0; i < capturedL.size(); ++i) {
+        const float expected = (i == 15) ? 2.0f : 0.0f;
+        ASSERT_NEAR(capturedL[i], expected, 1e-5f);
+    }
+
+    ps0.terminate();
+    ps1.terminate();
+    ioRing.reset();
+    b0Ring.reset();
+    b1Ring.reset();
+    rps::audio::SharedAudioRing::remove(ioName);
+    rps::audio::SharedAudioRing::remove(b0Name);
+    rps::audio::SharedAudioRing::remove(b1Name);
+}
+
+TEST(Coordinator_MultiSliceOutOfProcess_RuntimeLatencyRecompensation) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::cout << "  [SKIP] rps-pluginhost binary not found for runtime PDC test\n";
+        return;
+    }
+
+    constexpr uint32_t kSampleRate = 48000;
+    constexpr uint32_t kBlockSize = 64;
+    constexpr uint32_t kChannels = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kChannels};
+
+    const std::string ioName = "t_rt_io";
+    const std::string b0Name = "t_rt_b0";
+    const std::string b1Name = "t_rt_b1";
+    auto ioRing = rps::audio::SharedAudioRing::create(ioName, kSampleRate, kBlockSize, kChannels);
+    auto b0Ring = rps::audio::SharedAudioRing::create(b0Name, kSampleRate, kBlockSize, kChannels);
+    auto b1Ring = rps::audio::SharedAudioRing::create(b1Name, kSampleRate, kBlockSize, kChannels);
+
+    // Initially upstream reports 0 latency on both bridges
+    b0Ring->publishLatency(0);
+    b1Ring->publishLatency(0);
+
+    Graph slice1({kSampleRate, kBlockSize});
+    slice1.addNode(createReceiveNode("__recv_0", {stereo, b0Name}));
+    slice1.addNode(createReceiveNode("__recv_1", {stereo, b1Name}));
+    slice1.addNode(createMixerNode("mixer", {stereo, 2, {1.0f, 1.0f}}));
+    slice1.addNode(createOutputNode("out", {stereo, ioName}));
+    slice1.addEdge("__recv_0", 0, "mixer", 0);
+    slice1.addEdge("__recv_1", 0, "mixer", 1);
+    slice1.addEdge("mixer", 0, "out", 0);
+
+    ProcessSlice ps1;
+    ps1.setSliceId("test_rt_1");
+    ASSERT_TRUE(ps1.launch(hostBin.string(), GraphSerializer::toJson(slice1), {}));
+
+    // Wait for initial latency == 0 to be published on ioRing
+    uint32_t pubLat = 999, pubGen = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ioRing->readPublishedLatency(pubLat, pubGen)) break;
+        ASSERT_TRUE(ps1.isRunning());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(pubLat, 0u);
+    const uint32_t genBefore = pubGen;
+
+    // Simulate runtime upstream latency jump on bridge 0: 0 -> 12 samples!
+    b0Ring->publishLatency(12);
+
+    // Wait for Slice 1 to detect bridge latency change, recompute PDC, hot-swap, and publish 12
+    bool updated = false;
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ioRing->readPublishedLatency(pubLat, pubGen) && pubGen > genBefore && pubLat == 12u) {
+            updated = true;
+            break;
+        }
+        ASSERT_TRUE(ps1.isRunning());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(updated);
+
+    // Flush one silent block to complete any 64-sample swap crossfade
+    std::vector<float> zeroBlk(kBlockSize * kChannels, 0.0f);
+    std::vector<float> outBlk(kBlockSize * kChannels, 0.0f);
+    ASSERT_TRUE(b0Ring->writeInputBlock(zeroBlk.data()));
+    ASSERT_TRUE(b1Ring->writeInputBlock(zeroBlk.data()));
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool gotFlush = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ioRing->waitForOutput(std::chrono::milliseconds(50)) &&
+            ioRing->readOutputBlock(outBlk.data())) {
+            gotFlush = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(gotFlush);
+
+    // Now feed impulse on b0 already delayed by 12 (frame 16) and dry on b1 (frame 4).
+    // Because Slice 1 dynamically inserted a 12-sample DelayNode on b1, both arrive at frame 16!
+    std::vector<float> b0Blk(kBlockSize * kChannels, 0.0f);
+    std::vector<float> b1Blk(kBlockSize * kChannels, 0.0f);
+    b0Blk[16 * kChannels + 0] = 1.0f;
+    b0Blk[16 * kChannels + 1] = 1.0f;
+    b1Blk[4 * kChannels + 0] = 1.0f;
+    b1Blk[4 * kChannels + 1] = 1.0f;
+    ASSERT_TRUE(b0Ring->writeInputBlock(b0Blk.data()));
+    ASSERT_TRUE(b1Ring->writeInputBlock(b1Blk.data()));
+
+    bool gotImpulse = false;
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ioRing->waitForOutput(std::chrono::milliseconds(50)) &&
+            ioRing->readOutputBlock(outBlk.data())) {
+            gotImpulse = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(gotImpulse);
+
+    for (uint32_t s = 0; s < kBlockSize; ++s) {
+        const float expected = (s == 16) ? 2.0f : 0.0f;
+        ASSERT_NEAR(outBlk[s * kChannels + 0], expected, 1e-5f);
+    }
+
+    ps1.terminate();
+    ioRing.reset();
+    b0Ring.reset();
+    b1Ring.reset();
+    rps::audio::SharedAudioRing::remove(ioName);
+    rps::audio::SharedAudioRing::remove(b0Name);
+    rps::audio::SharedAudioRing::remove(b1Name);
+}

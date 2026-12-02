@@ -68,6 +68,7 @@ struct ClapGuiHost::HostState {
 #endif
 
     std::atomic<bool> scheduleMainThreadCallback{false};
+    std::atomic<bool> latencyChanged{false};
     bool firstProcessCall = true;
 
     // Pre-allocated per-port CLAP audio buffer descriptors (avoid RT allocations)
@@ -221,7 +222,11 @@ struct ClapGuiHost::HostCallbacks {
     };
 
     static constexpr clap_host_latency_t kHostLatency = {
-        .changed = [](const clap_host_t*) {},
+        .changed = [](const clap_host_t* host) {
+            if (auto* self = getHost(host)) {
+                self->onLatencyChanged();
+            }
+        },
     };
 
     static constexpr clap_host_state_t kHostState = {
@@ -571,6 +576,17 @@ uint32_t ClapGuiHost::getLatencySamples() const {
         return m_latencyExt->get(m_plugin);
     }
     return 0;
+}
+
+void ClapGuiHost::onLatencyChanged() {
+    spdlog::info("CLAP plugin signaled latency.changed()");
+    if (m_hostState) {
+        m_hostState->latencyChanged.store(true, std::memory_order_release);
+    }
+}
+
+bool ClapGuiHost::consumeLatencyChanged() {
+    return m_hostState && m_hostState->latencyChanged.exchange(false, std::memory_order_acq_rel);
 }
 
 bool ClapGuiHost::activatePlugin() {

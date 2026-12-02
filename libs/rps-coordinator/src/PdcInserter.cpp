@@ -7,7 +7,76 @@
 
 namespace rps::coordinator {
 
-PdcResult PdcInserter::insert(Graph& graph) {
+namespace {
+
+/// Splice a DelayNode of @p delaySamples onto edge @p e in @p graph.
+std::string spliceDelayOnEdge(Graph& graph,
+                              const Edge& e,
+                              uint32_t delaySamples,
+                              const std::string& idBase) {
+    ChannelLayout layout{ChannelFormat::Stereo, 2};
+    if (const auto* dstNode = graph.findNode(e.destNodeId);
+        dstNode && e.destPort < dstNode->inputPorts.size()) {
+        layout = dstNode->inputPorts[e.destPort].layout;
+    } else if (const auto* srcNode = graph.findNode(e.sourceNodeId);
+               srcNode && e.sourcePort < srcNode->outputPorts.size()) {
+        layout = srcNode->outputPorts[e.sourcePort].layout;
+    }
+
+    std::string delayId = idBase;
+    uint32_t suffix = 1;
+    while (graph.findNode(delayId) != nullptr) {
+        delayId = std::format("{}_{}", idBase, suffix++);
+    }
+
+    DelayNodeConfig cfg;
+    cfg.layout = layout;
+    cfg.delaySamples = delaySamples;
+    auto delayNode = createDelayNode(delayId, cfg);
+    if (const auto* dstNode = graph.findNode(e.destNodeId)) {
+        delayNode.sliceHint = dstNode->sliceHint;
+    }
+
+    graph.removeEdge(e.id);
+    graph.addNode(std::move(delayNode));
+    graph.addEdge(e.sourceNodeId, e.sourcePort, delayId, 0);
+    graph.addEdge(delayId, 0, e.destNodeId, e.destPort);
+    return delayId;
+}
+
+} // namespace
+
+uint32_t PdcInserter::stripPdcNodes(Graph& graph) {
+    std::vector<std::string> pdcIds;
+    for (const auto& [id, node] : graph.nodes()) {
+        if (node.type == NodeType::Delay && id.starts_with("__pdc_")) {
+            pdcIds.push_back(id);
+        }
+    }
+    std::sort(pdcIds.begin(), pdcIds.end());
+
+    uint32_t removed = 0;
+    for (const auto& id : pdcIds) {
+        auto inEdges = graph.edgesTo(id);
+        auto outEdges = graph.edgesFrom(id);
+        if (inEdges.size() == 1 && !outEdges.empty()) {
+            Edge inCopy = *inEdges[0];
+            std::vector<Edge> outCopies;
+            outCopies.reserve(outEdges.size());
+            for (const auto* oe : outEdges) outCopies.push_back(*oe);
+
+            graph.removeNode(id);
+            for (const auto& oe : outCopies) {
+                graph.addEdge(inCopy.sourceNodeId, inCopy.sourcePort,
+                              oe.destNodeId, oe.destPort);
+            }
+            ++removed;
+        }
+    }
+    return removed;
+}
+
+PdcResult PdcInserter::insert(Graph& graph, bool alignOutputs) {
     PdcResult result;
 
     // Deterministic topological order via wavefronts (sorted within each depth)
@@ -50,8 +119,7 @@ PdcResult PdcInserter::insert(Graph& graph) {
             }
         }
 
-        // If multiple branches converge here with unequal latency, splice DelayNodes
-        // onto the shorter branches so all inputs arrive sample-aligned.
+        // 1. Align converging branches at multi-input nodes (e.g. MixerNode)
         if (incoming.size() > 1 && maxInLatency > 0) {
             for (const auto& e : incoming) {
                 uint32_t srcLat = 0;
@@ -61,40 +129,11 @@ PdcResult PdcInserter::insert(Graph& graph) {
                 if (srcLat >= maxInLatency) continue;
 
                 const uint32_t delta = maxInLatency - srcLat;
-
-                // Determine channel layout from destination port (or source port)
-                ChannelLayout layout{ChannelFormat::Stereo, 2};
-                if (const auto* dstNode = graph.findNode(nodeId);
-                    dstNode && e.destPort < dstNode->inputPorts.size()) {
-                    layout = dstNode->inputPorts[e.destPort].layout;
-                } else if (const auto* srcNode = graph.findNode(e.sourceNodeId);
-                           srcNode && e.sourcePort < srcNode->outputPorts.size()) {
-                    layout = srcNode->outputPorts[e.sourcePort].layout;
-                }
-
-                // Generate a unique, collision-free DelayNode ID
-                std::string delayId = std::format("__pdc_{}_p{}", nodeId, e.destPort);
-                uint32_t suffix = 1;
-                while (graph.findNode(delayId) != nullptr) {
-                    delayId = std::format("__pdc_{}_p{}_{}", nodeId, e.destPort, suffix++);
-                }
-
-                DelayNodeConfig cfg;
-                cfg.layout = layout;
-                cfg.delaySamples = delta;
-                auto delayNode = createDelayNode(delayId, cfg);
-                // Keep compensating delay in the same slice hint as the destination node
-                if (const auto* dstNode = graph.findNode(nodeId)) {
-                    delayNode.sliceHint = dstNode->sliceHint;
-                }
-
-                graph.removeEdge(e.id);
-                graph.addNode(std::move(delayNode));
-                graph.addEdge(e.sourceNodeId, e.sourcePort, delayId, 0);
-                graph.addEdge(delayId, 0, nodeId, e.destPort);
+                auto delayId = spliceDelayOnEdge(
+                    graph, e, delta, std::format("__pdc_{}_p{}", nodeId, e.destPort));
 
                 outLatency[delayId] = srcLat + delta;
-                result.insertedNodeIds.push_back(delayId);
+                result.insertedNodeIds.push_back(std::move(delayId));
                 ++result.insertedCount;
             }
         }
@@ -103,6 +142,44 @@ PdcResult PdcInserter::insert(Graph& graph) {
         const auto* refreshedNode = graph.findNode(nodeId);
         uint32_t selfLat = refreshedNode ? refreshedNode->latencySamples : 0;
         outLatency[nodeId] = maxInLatency + selfLat;
+    }
+
+    // 2. Align multiple independent OutputNodes so all top-level outputs stay phase-coherent
+    //    (Never cross-align SendNodes, whose downstream paths may converge independently.)
+    if (alignOutputs) {
+        std::vector<std::string> outputIds;
+        for (const auto& id : order) {
+            const auto* n = graph.findNode(id);
+            if (n && n->type == NodeType::Output) {
+                outputIds.push_back(id);
+            }
+        }
+
+        if (outputIds.size() > 1) {
+            uint32_t maxOutLat = 0;
+            for (const auto& id : outputIds) {
+                maxOutLat = std::max(maxOutLat, outLatency[id]);
+            }
+
+            if (maxOutLat > 0) {
+                for (const auto& outId : outputIds) {
+                    const uint32_t curLat = outLatency[outId];
+                    if (curLat >= maxOutLat) continue;
+
+                    auto inEdges = graph.edgesTo(outId);
+                    if (inEdges.empty()) continue;
+                    Edge inCopy = *inEdges[0];
+                    const uint32_t delta = maxOutLat - curLat;
+                    auto delayId = spliceDelayOnEdge(
+                        graph, inCopy, delta, std::format("__pdc_out_{}", outId));
+
+                    outLatency[delayId] = curLat + delta;
+                    outLatency[outId] = maxOutLat;
+                    result.insertedNodeIds.push_back(std::move(delayId));
+                    ++result.insertedCount;
+                }
+            }
+        }
     }
 
     auto latencies = LatencyCalculator::compute(graph);

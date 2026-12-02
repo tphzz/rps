@@ -218,3 +218,113 @@ TEST(PdcInserter_CascadedMixers_AlignsAllStages) {
     ASSERT_TRUE(g.validate().valid);
     ASSERT_EQ(LatencyCalculator::computeForOutput(g, "out"), 48u);
 }
+
+TEST(PdcInserter_MultiOutput_AlignsShorterOutput) {
+    // Two independent outputs:
+    //   in -> dlyA (12 samples) -> outA
+    //   in -> gainB (0 samples) -> outB
+    // With alignOutputs=true, outB must receive a 12-sample DelayNode so both outputs peak together.
+    constexpr uint32_t kBlockSize = 8;
+    Graph g({48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    g.addNode(createDelayNode("dlyA", {stereo(), 12}));
+    g.addNode(createGainNode("gainB", {stereo(), 1.0f, false, false}));
+    g.addNode(createOutputNode("outA", {stereo(), ""}));
+    g.addNode(createOutputNode("outB", {stereo(), ""}));
+
+    g.addEdge("in", 0, "dlyA", 0);
+    g.addEdge("dlyA", 0, "outA", 0);
+    g.addEdge("in", 0, "gainB", 0);
+    g.addEdge("gainB", 0, "outB", 0);
+
+    auto pdc = PdcInserter::insert(g, /*alignOutputs=*/true);
+    ASSERT_EQ(pdc.insertedCount, 1u);
+    ASSERT_EQ(pdc.maxOutputLatency, 12u);
+    ASSERT_TRUE(g.validate().valid);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "outA"), 12u);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "outB"), 12u);
+
+    GraphExecutor exec;
+    exec.setParallelEnabled(false);
+    exec.prepare(g);
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", AudioBuffer(2, kBlockSize));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("outA", AudioBuffer(2, kBlockSize));
+    outputs.emplace("outB", AudioBuffer(2, kBlockSize));
+
+    std::vector<float> streamA, streamB;
+    for (uint32_t b = 0; b < 4; ++b) {
+        inputs.at("in").clear();
+        if (b == 0) {
+            inputs.at("in").channel(0)[2] = 1.0f;
+            inputs.at("in").channel(1)[2] = 1.0f;
+        }
+        outputs.at("outA").clear();
+        outputs.at("outB").clear();
+        exec.processBlock(inputs, outputs);
+        for (uint32_t s = 0; s < kBlockSize; ++s) {
+            streamA.push_back(outputs.at("outA").channel(0)[s]);
+            streamB.push_back(outputs.at("outB").channel(0)[s]);
+        }
+    }
+
+    for (size_t i = 0; i < streamA.size(); ++i) {
+        const float expected = (i == 14) ? 1.0f : 0.0f;
+        ASSERT_NEAR(streamA[i], expected, 1e-6f);
+        ASSERT_NEAR(streamB[i], expected, 1e-6f);
+    }
+}
+
+TEST(PdcInserter_StripAndReinsert_DynamicLatencyChange) {
+    Graph g({48000, 128});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    auto pA = createPluginNode("pA", {"a.vst3", "vst3"}, stereo());
+    pA.latencySamples = 10;
+    g.addNode(std::move(pA));
+    g.addNode(createGainNode("dry", {stereo(), 1.0f, false, false}));
+    g.addNode(createMixerNode("mix", {stereo(), 2, {1.0f, 1.0f}}));
+    g.addNode(createOutputNode("out", {stereo(), ""}));
+    g.addEdge("in", 0, "pA", 0);
+    g.addEdge("in", 0, "dry", 0);
+    g.addEdge("pA", 0, "mix", 0);
+    g.addEdge("dry", 0, "mix", 1);
+    g.addEdge("mix", 0, "out", 0);
+
+    auto pdc1 = PdcInserter::insert(g);
+    ASSERT_EQ(pdc1.insertedCount, 1u);
+    ASSERT_EQ(pdc1.maxOutputLatency, 10u);
+
+    // Simulate runtime plugin latency jump: 10 -> 35 samples
+    g.findNodeMut("pA")->latencySamples = 35;
+    uint32_t stripped = PdcInserter::stripPdcNodes(g);
+    ASSERT_EQ(stripped, 1u);
+    ASSERT_TRUE(g.validate().valid);
+
+    auto pdc2 = PdcInserter::insert(g);
+    ASSERT_EQ(pdc2.insertedCount, 1u);
+    ASSERT_EQ(pdc2.maxOutputLatency, 35u);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "out"), 35u);
+    const auto* newDelay = g.findNode(pdc2.insertedNodeIds[0]);
+    ASSERT_TRUE(newDelay != nullptr && newDelay->delayConfig.has_value());
+    ASSERT_EQ(newDelay->delayConfig->delaySamples, 35u);
+}
+
+TEST(PdcInserter_DoesNotCrossAlignSendNodes) {
+    // Upstream slice with two SendNodes at different latencies must NOT equalize SendNodes;
+    // their individual latencies propagate across bridges to downstream convergence nodes.
+    Graph g({48000, 128});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    g.addNode(createDelayNode("dly", {stereo(), 16}));
+    g.addNode(createSendNode("__send_0", {stereo(), "b0"}));
+    g.addNode(createSendNode("__send_1", {stereo(), "b1"}));
+    g.addEdge("in", 0, "dly", 0);
+    g.addEdge("dly", 0, "__send_0", 0);
+    g.addEdge("in", 0, "__send_1", 0);
+
+    auto pdc = PdcInserter::insert(g, /*alignOutputs=*/true);
+    ASSERT_EQ(pdc.insertedCount, 0u);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "__send_0"), 16u);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "__send_1"), 0u);
+}
