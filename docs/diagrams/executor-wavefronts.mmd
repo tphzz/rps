@@ -1,0 +1,22 @@
+flowchart TB
+    classDef prep fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.2px
+    classDef rt fill:#172a3a,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.2px
+    classDef wave fill:#132f28,stroke:#10b981,color:#d1fae5,stroke-width:1.2px
+
+    subgraph Prepare ["prepare() — off audio thread"]
+        direction LR
+        TOPO["Topological Sort"]:::prep --> WAVE["Group Wavefronts"]:::prep
+        WAVE --> ALLOC["Pre-allocate Port & Delay Buffers"]:::prep
+        ALLOC --> LOOKUP["Build Pointer Lookup Tables"]:::prep
+        LOOKUP --> POOL["Spawn Worker Pool (if parallel)"]:::prep
+    end
+
+    subgraph ProcessBlock ["processBlock() — zero heap allocations"]
+        direction LR
+        CLEAR["Clear Active Buffers"]:::rt --> W0["Wavefront 0"]:::wave
+        W0 -->|"mutex + CV barrier"| W1["Wavefront 1"]:::wave
+        W1 -->|"mutex + CV barrier"| W2["Wavefront K"]:::wave
+        W2 --> OUT["Write Output Buffers"]:::rt
+    end
+
+    Prepare -->|"immutable plan handoff"| ProcessBlock

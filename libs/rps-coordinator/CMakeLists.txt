@@ -56,4 +56,16 @@ if(RPS_BUILD_COORDINATOR_TESTS)
     # https://cmake.org/cmake/help/v3.25/command/add_test.html
     add_test(NAME rps-coordinator-tests COMMAND rps-coordinator-tests)
     set_tests_properties(rps-coordinator-tests PROPERTIES TIMEOUT 120)
+
+    # Standalone latency/hop benchmark (compiled to prevent bit-rot, not registered in CTest)
+    add_executable(rps-audio-hop-bench
+        tests/AudioHopBenchmark.cpp
+    )
+    target_link_libraries(rps-audio-hop-bench
+        PRIVATE
+            rps-coordinator
+            rps_warnings
+            spdlog::spdlog
+    )
+    target_include_directories(rps-audio-hop-bench PRIVATE include)
 endif()

@@ -1,5 +1,6 @@
 """Manages the rps-server subprocess lifecycle."""
 
+import contextlib
 import os
 import signal
 import socket
@@ -8,8 +9,8 @@ import sys
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import grpc
 
@@ -108,9 +109,9 @@ class ServerManager:
                     f"rps-server exited immediately with code {self._process.returncode}"
                 )
             try:
-                with socket.create_connection(("localhost", self.port), timeout=0.5):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
                     return
-            except (ConnectionRefusedError, OSError, socket.timeout):
+            except (TimeoutError, ConnectionRefusedError, OSError):
                 time.sleep(0.2)
 
         # Also verify the UDS socket file was created
@@ -155,15 +156,13 @@ class ServerManager:
                     self._process.wait()
                 return
 
-            try:
+            with contextlib.suppress(grpc.RpcError, OSError, ImportError):
                 from rps_client.proto import rps_pb2, rps_pb2_grpc
 
                 channel = grpc.insecure_channel(self.uds_address)
                 stub = rps_pb2_grpc.RpsServiceStub(channel)
                 stub.Shutdown(rps_pb2.ShutdownRequest(), timeout=2)
                 channel.close()
-            except Exception:
-                pass
 
             try:
                 self._process.wait(timeout=5.0)

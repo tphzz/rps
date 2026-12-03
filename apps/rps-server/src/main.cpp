@@ -16,6 +16,7 @@
 #pragma warning(pop)
 #endif
 #include <iostream>
+#include <string_view>
 #include <csignal>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -42,6 +43,21 @@ static void signalHandler(int sig) {
     }
 }
 
+static bool isLoopbackBindAddress(std::string_view addr) {
+    return addr == "127.0.0.1"
+        || addr == "localhost"
+        || addr == "::1"
+        || addr == "[::1]"
+        || addr.starts_with("127.");
+}
+
+static std::string formatBindEndpoint(const std::string& host, int port) {
+    if (host.find(':') != std::string::npos && !host.empty() && host.front() != '[') {
+        return "[" + host + "]:" + std::to_string(port);
+    }
+    return host + ":" + std::to_string(port);
+}
+
 int main(int argc, char* argv[]) {
     namespace po = boost::program_options;
     namespace fs = boost::filesystem;
@@ -53,6 +69,8 @@ int main(int argc, char* argv[]) {
     po::options_description desc("RPS Server Options");
     desc.add_options()
         ("help,h", "Produce help message")
+        ("bind", po::value<std::string>()->default_value("127.0.0.1"),
+         "TCP bind address (default: 127.0.0.1; use 0.0.0.0 only on trusted networks)")
         ("port,p", po::value<int>()->default_value(50051), "gRPC listen port")
         ("db", po::value<std::string>(), dbHelp.c_str())
         ("scanner-bin,b", po::value<std::string>()->default_value(
@@ -137,8 +155,18 @@ int main(int argc, char* argv[]) {
 
     const std::string cliDb = vm.count("db") ? vm["db"].as<std::string>() : "";
     const std::string dbPath = rps::core::resolveDatabasePath(cliDb).string();
+    const std::string bindHost = vm["bind"].as<std::string>();
     int port = vm["port"].as<int>();
-    std::string serverAddress = "0.0.0.0:" + std::to_string(port);
+    std::string serverAddress = formatBindEndpoint(bindHost, port);
+
+    if (!isLoopbackBindAddress(bindHost)) {
+        const char* secWarn =
+            "RPS Server is binding to a non-loopback address WITHOUT authentication or TLS. "
+            "Any reachable client can load and execute native plugin binaries on this host. "
+            "Only use non-loopback --bind on isolated, trusted networks.";
+        spdlog::warn("{} (address={})", secWarn, serverAddress);
+        std::cerr << "[WARN]  " << secWarn << " (" << serverAddress << ")\n";
+    }
 
     spdlog::info("RPS Server starting on {}", serverAddress);
     spdlog::info("Database: {}", dbPath);

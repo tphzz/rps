@@ -1,0 +1,47 @@
+flowchart TB
+    classDef client fill:#1e293b,stroke:#64748b,color:#e6edf3,stroke-width:1.2px
+    classDef server fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.2px
+    classDef scan fill:#132f28,stroke:#10b981,color:#d1fae5,stroke-width:1.2px
+    classDef host fill:#172a3a,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.2px
+    classDef storage fill:#272115,stroke:#d97706,color:#fef3c7,stroke-width:1.2px
+
+    subgraph Clients ["Clients"]
+        PY["Python TUI / PySide6 Workbench"]:::client
+        CPP["C++ / External gRPC Clients"]:::client
+        CLI["rps-standalone (CLI)"]:::client
+    end
+
+    subgraph Server ["rps-server (127.0.0.1 + UDS default)"]
+        GRPC["gRPC Control Service"]:::server
+        subgraph HostSub ["Plugin & Graph Hosting"]
+            COORD["Coordinator + GraphSlicer"]:::host
+            GSM["GuiSessionManager"]:::host
+        end
+        subgraph ScanSub ["Plugin Scanning"]
+            ENGINE["ScanEngine + ProcessPool"]:::scan
+        end
+    end
+
+    subgraph HostWorkers ["Isolated Host Workers"]
+        SLICE1["rps-pluginhost (Graph Slice 0..K)"]:::host
+        HOST1["rps-pluginhost (Single Plugin)"]:::host
+    end
+
+    subgraph ScanWorkers ["Disposable Scanner Workers"]
+        SCAN1["rps-pluginscanner (Worker 1..N)"]:::scan
+    end
+
+    DB[("SQLite Catalog (WAL)")]:::storage
+
+    PY -->|"gRPC (UDS / 127.0.0.1)"| GRPC
+    CPP -->|"gRPC"| GRPC
+    CLI -->|"in-process"| ENGINE
+    GRPC --> COORD
+    GRPC --> GSM
+    GRPC --> ENGINE
+    ENGINE -->|"Boost.Interprocess MQ"| SCAN1
+    ENGINE --> DB
+    GSM -->|"stdin/stdout Pipes"| HOST1
+    COORD -->|"stdin/stdout Pipes"| SLICE1
+    COORD <-->|"SharedAudioRing (SHM)"| SLICE1
+    GSM <-->|"SharedAudioRing (SHM)"| HOST1

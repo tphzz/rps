@@ -103,7 +103,8 @@ struct AudioDeviceContext {
 };
 
 /// SEH-protected plugin audio block call on Windows; direct call on POSIX.
-/// Returns false if a structured exception occurred (signaling audio thread to mute/drain).
+/// On Windows, logs structured exception details and terminates the worker immediately
+/// rather than continuing with potentially corrupted process memory.
 static bool processAudioBlockSafe(IPluginGuiHost* host,
                                   const float* input, float* output,
                                   uint32_t inCh, uint32_t outCh, uint32_t bs,
@@ -123,20 +124,29 @@ static bool processAudioBlockSafe(IPluginGuiHost* host,
         c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->samples);
     }, &ctx)) {
         if (s_capturedEx.code == 0xC0000005 && s_capturedEx.numParams >= 2) {
-            spdlog::error(
+            auto msg = fmt::format(
                 "ACCESS_VIOLATION during {}: {} at address 0x{:016X}, instruction at 0x{:016X}",
                 stageLabel,
                 s_capturedEx.accessType == 0 ? "READ" : "WRITE",
                 s_capturedEx.faultAddress,
                 s_capturedEx.instruction);
+            spdlog::error("{}", msg);
+            std::cerr << "[ERROR] " << msg << "\n";
         } else {
-            spdlog::error(
+            auto msg = fmt::format(
                 "SEH exception 0x{:08X} during {} at instruction 0x{:016X}",
                 s_capturedEx.code,
                 stageLabel,
                 s_capturedEx.instruction);
+            spdlog::error("{}", msg);
+            std::cerr << "[ERROR] " << msg << "\n";
         }
-        spdlog::default_logger()->flush();
+        if (auto logger = spdlog::default_logger()) {
+            logger->flush();
+        }
+        std::cerr.flush();
+        const UINT exitCode = (s_capturedEx.code != 0) ? static_cast<UINT>(s_capturedEx.code) : 1u;
+        TerminateProcess(GetCurrentProcess(), exitCode);
         return false;
     }
     return true;
