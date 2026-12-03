@@ -1090,23 +1090,14 @@ rps::ipc::ScanResult Vst3Scanner::scanInternal(const boost::filesystem::path& pl
             result.extraData[prefix + "category"] = ci.category;
             result.extraData[prefix + "cardinality"] = std::to_string(ci.cardinality);
 
-            // Try to get extended info from Factory3 (best), Factory2 (fallback)
+            // Read PClassInfo2 first for clean ASCII version/sdkVersion/subCategories,
+            // then enrich Unicode name/vendor (and any missing fields) from PClassInfoW.
+            // Some third-party VST3 plugins (e.g. LSP Plugins 1.2.x) emit byte-swapped
+            // UTF-16 in PClassInfoW::version/sdkVersion while PClassInfo2 is valid ASCII.
             std::string classVendor, classVersion, sdkVersion, subCategories;
             uint32_t classFlags = 0;
 
-            if (hasFactory3) {
-                Steinberg::PClassInfoW ciw;
-                if (factory3->getClassInfoUnicode(i, &ciw) == Steinberg::kResultOk) {
-                    classVendor = utf16ToUtf8(ciw.vendor);
-                    classVersion = utf16ToUtf8(ciw.version);
-                    sdkVersion = utf16ToUtf8(ciw.sdkVersion);
-                    subCategories = ciw.subCategories;
-                    classFlags = ciw.classFlags;
-                    // Prefer unicode name if available
-                    std::string uniName = utf16ToUtf8(ciw.name);
-                    if (!uniName.empty()) result.extraData[prefix + "name"] = uniName;
-                }
-            } else if (hasFactory2) {
+            if (hasFactory2) {
                 Steinberg::PClassInfo2 ci2;
                 if (factory2->getClassInfo2(i, &ci2) == Steinberg::kResultOk) {
                     classVendor = ci2.vendor;
@@ -1114,6 +1105,20 @@ rps::ipc::ScanResult Vst3Scanner::scanInternal(const boost::filesystem::path& pl
                     sdkVersion = ci2.sdkVersion;
                     subCategories = ci2.subCategories;
                     classFlags = ci2.classFlags;
+                }
+            }
+            if (hasFactory3) {
+                Steinberg::PClassInfoW ciw;
+                if (factory3->getClassInfoUnicode(i, &ciw) == Steinberg::kResultOk) {
+                    std::string uniVendor = utf16ToUtf8(ciw.vendor);
+                    if (!uniVendor.empty()) classVendor = std::move(uniVendor);
+                    if (classVersion.empty()) classVersion = utf16ToUtf8(ciw.version);
+                    if (sdkVersion.empty()) sdkVersion = utf16ToUtf8(ciw.sdkVersion);
+                    if (subCategories.empty()) subCategories = ciw.subCategories;
+                    if (!hasFactory2) classFlags = ciw.classFlags;
+                    // Prefer unicode name if available
+                    std::string uniName = utf16ToUtf8(ciw.name);
+                    if (!uniName.empty()) result.extraData[prefix + "name"] = uniName;
                 }
             }
 

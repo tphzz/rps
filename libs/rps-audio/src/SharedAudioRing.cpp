@@ -216,25 +216,21 @@ AudioSegmentHeader& SharedAudioRing::headerMut() {
 
 void SharedAudioRing::publishLatency(uint32_t latencySamples) {
     constexpr uint32_t kLatencyReadyBit = 1u;
-    std::atomic_ref<uint32_t>(m_header->latencySamples).store(
-        latencySamples, std::memory_order_relaxed);
-    std::atomic_ref<uint32_t> flagsRef(m_header->flags);
-    uint32_t oldFlags = flagsRef.load(std::memory_order_relaxed);
+    m_header->latencySamples.store(latencySamples, std::memory_order_relaxed);
+    uint32_t oldFlags = m_header->flags.load(std::memory_order_relaxed);
     uint32_t nextGen = (oldFlags >> 1) + 1u;
     if (nextGen == 0) nextGen = 1u;
-    flagsRef.store((nextGen << 1) | kLatencyReadyBit, std::memory_order_release);
+    m_header->flags.store((nextGen << 1) | kLatencyReadyBit, std::memory_order_release);
 }
 
 bool SharedAudioRing::readPublishedLatency(uint32_t& outLatency,
                                            uint32_t& outGeneration) const {
     constexpr uint32_t kLatencyReadyBit = 1u;
-    std::atomic_ref<uint32_t> flagsRef(m_header->flags);
-    uint32_t f = flagsRef.load(std::memory_order_acquire);
+    uint32_t f = m_header->flags.load(std::memory_order_acquire);
     if ((f & kLatencyReadyBit) == 0) {
         return false;
     }
-    outLatency = std::atomic_ref<uint32_t>(m_header->latencySamples).load(
-        std::memory_order_relaxed);
+    outLatency = m_header->latencySamples.load(std::memory_order_relaxed);
     outGeneration = f >> 1;
     return true;
 }

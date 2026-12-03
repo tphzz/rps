@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -51,8 +52,8 @@ struct AudioSegmentHeader {
     // === Extension points for full DAW (unused in Phase 1) ===
     uint32_t numSidechainInputs = 0;   // Future: sidechain bus count
     uint32_t numSendOutputs = 0;       // Future: send bus count
-    uint32_t latencySamples = 0;       // Reported cumulative latency in samples (PDC)
-    uint32_t flags = 0;                // Bit 0: latency published; bits [31:1]: monotonic generation
+    std::atomic<uint32_t> latencySamples{0}; // Reported cumulative latency in samples (PDC)
+    std::atomic<uint32_t> flags{0};          // Bit 0: latency published; bits [31:1]: monotonic generation
 
     // Padding to push atomics to their own cache lines
     uint8_t _reserved[20] = {};
@@ -67,6 +68,17 @@ struct AudioSegmentHeader {
     // Transport state (future: tempo, time sig, sample position)
     alignas(64) std::atomic<uint32_t> transportState{0};  // 0=stopped, 1=playing
 };
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "AudioSegmentHeader uint32_t atomics must be lock-free");
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+              "AudioSegmentHeader binary layout mismatch");
+static_assert(offsetof(AudioSegmentHeader, latencySamples) == 28,
+              "AudioSegmentHeader::latencySamples offset must remain 28 bytes");
+static_assert(offsetof(AudioSegmentHeader, flags) == 32,
+              "AudioSegmentHeader::flags offset must remain 32 bytes");
+static_assert(offsetof(AudioSegmentHeader, inputWritePos) == 64,
+              "AudioSegmentHeader::inputWritePos offset must remain 64 bytes");
 
 // ---------------------------------------------------------------------------
 // SharedAudioRing — lock-free SPSC ring buffer over shared memory

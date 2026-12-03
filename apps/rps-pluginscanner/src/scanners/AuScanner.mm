@@ -819,81 +819,83 @@ int32_t AuScanner::probeLatency(const boost::filesystem::path& pluginPath,
     progressCb(10, "Loading AU bundle for latency probe...");
 
     @autoreleasepool {
-        @try {
-            NSString* bundlePath = [NSString stringWithUTF8String:pluginPath.string().c_str()];
-            NSBundle* bundle = bundlePath ? [NSBundle bundleWithPath:bundlePath] : nil;
-            if (!bundle) {
-                return -1;
-            }
+        try {
+            @try {
+                NSString* bundlePath = [NSString stringWithUTF8String:pluginPath.string().c_str()];
+                NSBundle* bundle = bundlePath ? [NSBundle bundleWithPath:bundlePath] : nil;
+                if (!bundle) {
+                    return -1;
+                }
 
-            auto components = extractBundleComponents(bundle, pluginPath, logStage);
-            const ParsedAuComponent* target = &components.front();
-            if (!pluginUid.empty()) {
-                for (const auto& c : components) {
-                    if (iequalsAscii(c.uid, pluginUid)) {
-                        target = &c;
-                        break;
+                auto components = extractBundleComponents(bundle, pluginPath, logStage);
+                const ParsedAuComponent* target = &components.front();
+                if (!pluginUid.empty()) {
+                    for (const auto& c : components) {
+                        if (iequalsAscii(c.uid, pluginUid)) {
+                            target = &c;
+                            break;
+                        }
                     }
                 }
-            }
 
-            if (outPluginName) {
-                *outPluginName = target->name;
-            }
+                if (outPluginName) {
+                    *outPluginName = target->name;
+                }
 
-            progressCb(30, "Resolving AudioComponent...");
-            std::string regMode;
-            AudioComponent comp = resolveAudioComponent(bundle, pluginPath, *target, regMode, logStage);
-            if (!comp) {
+                progressCb(30, "Resolving AudioComponent...");
+                std::string regMode;
+                AudioComponent comp = resolveAudioComponent(bundle, pluginPath, *target, regMode, logStage);
+                if (!comp) {
+                    return -1;
+                }
+
+                progressCb(50, "Instantiating AudioUnit...");
+                AudioUnit au = nullptr;
+                if (AudioComponentInstanceNew(comp, &au) != noErr || !au) {
+                    return -1;
+                }
+
+                // Configure canonical non-interleaved float32 stereo stream format at targetSr
+                AudioStreamBasicDescription asbd = {};
+                asbd.mSampleRate = static_cast<Float64>(targetSr);
+                asbd.mFormatID = kAudioFormatLinearPCM;
+                asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+                asbd.mBytesPerPacket = sizeof(Float32);
+                asbd.mFramesPerPacket = 1;
+                asbd.mBytesPerFrame = sizeof(Float32);
+                asbd.mChannelsPerFrame = 2;
+                asbd.mBitsPerChannel = 32;
+
+                UInt32 inBuses = 0;
+                UInt32 outBuses = 0;
+                UInt32 sz = sizeof(UInt32);
+                if (AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Input, 0, &inBuses, &sz) == noErr &&
+                    inBuses > 0) {
+                    AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, sizeof(asbd));
+                }
+                sz = sizeof(UInt32);
+                if (AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &outBuses, &sz) == noErr &&
+                    outBuses > 0) {
+                    AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &asbd, sizeof(asbd));
+                }
+
+                UInt32 maxFrames = 512;
+                AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice,
+                                     kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
+
+                progressCb(70, "Initializing AudioUnit...");
+                bool initialized = (AudioUnitInitialize(au) == noErr);
+                int32_t latSamples = readAudioUnitLatencySamples(au, static_cast<double>(targetSr));
+                if (initialized) {
+                    AudioUnitUninitialize(au);
+                }
+
+                progressCb(100, "Latency probe complete.");
+                return latSamples;
+            } @catch (NSException* e) {
+                logStage("Cocoa exception during latency probe: " + nsStringToUtf8(e.reason));
                 return -1;
             }
-
-            progressCb(50, "Instantiating AudioUnit...");
-            AudioUnit au = nullptr;
-            if (AudioComponentInstanceNew(comp, &au) != noErr || !au) {
-                return -1;
-            }
-
-            // Configure canonical non-interleaved float32 stereo stream format at targetSr
-            AudioStreamBasicDescription asbd = {};
-            asbd.mSampleRate = static_cast<Float64>(targetSr);
-            asbd.mFormatID = kAudioFormatLinearPCM;
-            asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
-            asbd.mBytesPerPacket = sizeof(Float32);
-            asbd.mFramesPerPacket = 1;
-            asbd.mBytesPerFrame = sizeof(Float32);
-            asbd.mChannelsPerFrame = 2;
-            asbd.mBitsPerChannel = 32;
-
-            UInt32 inBuses = 0;
-            UInt32 outBuses = 0;
-            UInt32 sz = sizeof(UInt32);
-            if (AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Input, 0, &inBuses, &sz) == noErr &&
-                inBuses > 0) {
-                AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &asbd, sizeof(asbd));
-            }
-            sz = sizeof(UInt32);
-            if (AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &outBuses, &sz) == noErr &&
-                outBuses > 0) {
-                AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &asbd, sizeof(asbd));
-            }
-
-            UInt32 maxFrames = 512;
-            AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice,
-                                 kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
-
-            progressCb(70, "Initializing AudioUnit...");
-            bool initialized = (AudioUnitInitialize(au) == noErr);
-            int32_t latSamples = readAudioUnitLatencySamples(au, static_cast<double>(targetSr));
-            if (initialized) {
-                AudioUnitUninitialize(au);
-            }
-
-            progressCb(100, "Latency probe complete.");
-            return latSamples;
-        } @catch (NSException* e) {
-            logStage("Cocoa exception during latency probe: " + nsStringToUtf8(e.reason));
-            return -1;
         } catch (const std::exception& e) {
             logStage(std::string("Exception during latency probe: ") + e.what());
             return -1;

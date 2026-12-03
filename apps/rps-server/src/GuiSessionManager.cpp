@@ -249,10 +249,11 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
                 ready->set_block_size(hdr.blockSize);
                 ready->set_num_channels(hdr.numChannels);
                 ready->set_ring_blocks(hdr.ringBlocks);
-                uint32_t publishedLat = hdr.latencySamples;
+                const uint32_t fallbackLat = hdr.latencySamples.load(std::memory_order_relaxed);
+                uint32_t publishedLat = fallbackLat;
                 uint32_t latGen = 0;
                 const bool hasPublished = currentSession->audioRing->readPublishedLatency(publishedLat, latGen);
-                const uint32_t effectiveLat = hasPublished ? publishedLat : hdr.latencySamples;
+                const uint32_t effectiveLat = hasPublished ? publishedLat : fallbackLat;
                 ready->set_latency_samples(effectiveLat);
                 writer->Write(audioEvent);
                 spdlog::info("AudioReady sent: shm={} (latency={} samples @ {}Hz)",

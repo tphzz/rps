@@ -434,7 +434,11 @@ void testAuMetadataUtils() {
     CHECK(au::auCategoryFromType(au::kAuTypeMixer) == "Mixer");
     CHECK(au::auCategoryFromType(au::kAuTypeMidiProcessor) == "MIDI Processor");
     CHECK(au::isAuScanRelevantType(au::kAuTypeEffect));
+    CHECK(au::isAuScanRelevantType(au::kAuTypeRemoteInstrument));
     CHECK(!au::isAuScanRelevantType(au::kAuTypeCocoaView));
+    CHECK(!au::isAuScanRelevantType(au::parseAuFourCC("afil").value_or(0)));
+    CHECK(!au::isAuScanRelevantType(au::parseAuFourCC("aenc").value_or(0)));
+    CHECK(!au::isAuScanRelevantType(au::parseAuFourCC("adec").value_or(0)));
     CHECK(!au::isAuScanRelevantType(0));
 
     // Name splitting

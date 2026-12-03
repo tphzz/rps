@@ -145,6 +145,7 @@ static void safeReleaseOnePlugin(const std::string& nodeId,
         (void)host.release();
     }
 #else
+    (void)nodeId;
     host->teardownAudioProcessing();
     host.reset();
 #endif

@@ -26,9 +26,13 @@ inline constexpr uint32_t kAuTypeMixer           = 0x61756D78u; // 'aumx'
 inline constexpr uint32_t kAuTypePanner          = 0x6175706Eu; // 'aupn'
 inline constexpr uint32_t kAuTypeOfflineEffect   = 0x61756F6Cu; // 'auol'
 inline constexpr uint32_t kAuTypeOutput          = 0x61756F75u; // 'auou'
-inline constexpr uint32_t kAuTypeFormatConverter = 0x61756663u; // 'aufc'
-inline constexpr uint32_t kAuTypeMidiProcessor   = 0x61756D69u; // 'aumi'
-inline constexpr uint32_t kAuTypeCocoaView       = 0x61757677u; // 'auvw'
+inline constexpr uint32_t kAuTypeFormatConverter   = 0x61756663u; // 'aufc'
+inline constexpr uint32_t kAuTypeMidiProcessor     = 0x61756D69u; // 'aumi'
+inline constexpr uint32_t kAuTypeRemoteEffect      = 0x61757278u; // 'aurx'
+inline constexpr uint32_t kAuTypeRemoteGenerator   = 0x61757267u; // 'aurg'
+inline constexpr uint32_t kAuTypeRemoteInstrument  = 0x61757269u; // 'auri'
+inline constexpr uint32_t kAuTypeRemoteMusicEffect = 0x6175726Du; // 'aurm'
+inline constexpr uint32_t kAuTypeCocoaView         = 0x61757677u; // 'auvw'
 
 /// Parameter scope categories queried from an AudioUnit.
 enum class AuParamScope : uint8_t {
@@ -199,27 +203,47 @@ inline std::optional<uint32_t> parseAuVersion(std::string_view raw) {
 /// Map an AU component type FourCC to a standardized RPS category string.
 inline std::string auCategoryFromType(uint32_t type) {
     switch (type) {
-        case kAuTypeMusicDevice:     return "Instrument";
-        case kAuTypeEffect:          return "Effect";
-        case kAuTypeMusicEffect:     return "Effect|Instrument";
-        case kAuTypeGenerator:       return "Generator";
-        case kAuTypeMixer:           return "Mixer";
-        case kAuTypePanner:          return "Panner";
-        case kAuTypeOfflineEffect:   return "Offline Effect";
-        case kAuTypeOutput:          return "Output";
-        case kAuTypeFormatConverter: return "Format Converter";
-        case kAuTypeMidiProcessor:   return "MIDI Processor";
-        default:                     return "Effect";
+        case kAuTypeMusicDevice:       return "Instrument";
+        case kAuTypeRemoteInstrument:  return "Instrument";
+        case kAuTypeEffect:            return "Effect";
+        case kAuTypeRemoteEffect:      return "Effect";
+        case kAuTypeMusicEffect:       return "Effect|Instrument";
+        case kAuTypeRemoteMusicEffect: return "Effect|Instrument";
+        case kAuTypeGenerator:         return "Generator";
+        case kAuTypeRemoteGenerator:   return "Generator";
+        case kAuTypeMixer:             return "Mixer";
+        case kAuTypePanner:            return "Panner";
+        case kAuTypeOfflineEffect:     return "Offline Effect";
+        case kAuTypeOutput:            return "Output";
+        case kAuTypeFormatConverter:   return "Format Converter";
+        case kAuTypeMidiProcessor:     return "MIDI Processor";
+        default:                       return "Effect";
     }
 }
 
-/// Return true if an AudioComponent `type` represents an audio/MIDI plugin component
-/// rather than a UI-only Cocoa view (`auvw`) or invalid/empty entry.
+/// Return true if an AudioComponent `type` is an actual AudioUnit plugin type
+/// (excluding UI-only views like `auvw` and non-AudioUnit CoreAudio components
+/// such as AudioFile `afil` or AudioCodec `aenc`/`adec`).
 inline bool isAuScanRelevantType(uint32_t type) {
-    if (type == 0 || type == kAuTypeCocoaView) {
-        return false;
+    switch (type) {
+        case kAuTypeOutput:
+        case kAuTypeMusicDevice:
+        case kAuTypeMusicEffect:
+        case kAuTypeFormatConverter:
+        case kAuTypeEffect:
+        case kAuTypeMixer:
+        case kAuTypePanner:
+        case kAuTypeGenerator:
+        case kAuTypeOfflineEffect:
+        case kAuTypeMidiProcessor:
+        case kAuTypeRemoteEffect:
+        case kAuTypeRemoteGenerator:
+        case kAuTypeRemoteInstrument:
+        case kAuTypeRemoteMusicEffect:
+            return true;
+        default:
+            return false;
     }
-    return true;
 }
 
 /// Split an Apple AudioComponent display name (`"Manufacturer: PluginName"`) cleanly.
