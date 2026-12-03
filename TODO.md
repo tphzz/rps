@@ -1,42 +1,44 @@
-# RPS - TODO List
+# RPS — Engineering Backlog & TODO
 
-This document tracks identified architectural improvements and known bugs across the project, ordered by priority.
+This document tracks active engineering follow-ups, known architectural limitations, and completed milestones. RPS is an active work in progress.
 
-## 🔴 Critical Priority (Bugs & Stability)
+---
 
-### ~~1. Fix `EXC_BAD_ACCESS` (Double-Free) in AudioUnit Scanner~~ ✅ DONE
-- **File:** `apps/rps-pluginscanner/src/scanners/AuScanner.mm`
-- **Status:** Fixed. `AuScanner.mm` now checks `kAudioUnitParameterFlag_HasCFNameString` before reading `cfNameString`, only calls `CFRelease` when `kAudioUnitParameterFlag_CFNameRelease` is set, and falls back to `paramInfo.name`.
+## Active Engineering Backlog
 
-## 🟠 High Priority (Architecture & Performance)
+### 1. Lock-Free Dependency-Driven `GraphExecutor` Scheduling
+- **Area:** `libs/rps-coordinator/src/GraphExecutor.cpp`
+- **Context:** `GraphExecutor` currently dispatches topological wavefronts using a `std::mutex` and two `std::condition_variable` barriers per wavefront. At small buffer sizes (64–128 samples), kernel futex/condvar wakeups add measurable scheduling jitter (~9–18 µs p50, ~14–35 µs p99 across a 4-wavefront graph) and hold fast branches at wavefront barriers until the slowest node in the same level finishes.
+- **Planned Improvement:** Replace level barriers with per-node atomic remaining-predecessor counters (`std::atomic<uint32_t>`) and bounded spin-then-park worker synchronization so downstream nodes become runnable immediately when their direct inputs complete.
 
-### ~~2. Replace Internal IPC Mechanism (JSON/Named Queues -> Protobuf)~~ ✅ DONE
-- **Status:** Completed. All internal IPC now uses Protobuf serialization.
-  - **Scanner path** (`ProcessPool` ↔ `rps-pluginscanner`): Protobuf over Boost.Interprocess message queues (`proto/scanner.proto`). MQ retained for crash diagnostics and stdout/stderr independence.
-  - **Pluginhost path** (`GuiSessionManager` ↔ `rps-pluginhost-*`): Length-prefixed Protobuf over stdin/stdout pipes (`proto/host.proto`, `StdioPipeConnection`). Plugin stdout redirected to stderr to protect the IPC stream.
-- **Removed:** `Messages.cpp` (JSON serialization), `Boost::json` dependency from `rps-ipc` and `rps-engine`. `Messages.hpp` retained as data-only structs.
+### 2. MIDI, Note Events & Sample-Accurate Parameter Automation
+- **Area:** `libs/rps-coordinator/`, `libs/rps-audio/`, `apps/rps-pluginhost/`
+- **Context:** Graph ports and `SharedAudioRing` currently transport audio samples only. VST3 hosts supply a static 120 BPM 4/4 `ProcessContext`, CLAP hosts pass an empty input event list, and parameter edits arrive asynchronously over the control pipe at block boundaries.
+- **Planned Improvement:** Introduce typed event ports in `Graph`, pre-allocated sample-stamped event frames in `SharedAudioRing` (note on/off, MIDI CC/sysex, parameter ramps, and live host transport state), and event-stream delay compensation in `PdcInserter` so delayed audio branches delay their event streams identically.
 
-## 🟡 Medium Priority (Enhancements)
+### 3. Platform Real-Time Audio Scheduling Improvements
+- **Area:** `libs/rps-core/src/CpuTopology.cpp`, `libs/rps-coordinator/src/GraphWorkerMain.cpp`
+- **Context:**
+  - **macOS:** Worker audio threads currently request `QOS_CLASS_USER_INTERACTIVE` without joining the CoreAudio device `os_workgroup_t`, which leaves multi-process chains susceptible to scheduler tail spikes on Apple Silicon under deeper worker hop counts.
+  - **Linux:** P-core detection relies on a `cpufreq` `>= 90%` max-frequency heuristic, and `pthread_setschedparam(SCHED_FIFO, 80)` requires user `rtprio` limits (`ulimit -r` / PAM `/etc/security/limits.conf`) or RTKit integration.
+- **Planned Improvement:** Propagate/join CoreAudio `os_workgroup` across slice workers on macOS, add RTKit portal support + explicit fallback diagnostics when `SCHED_FIFO` is denied on Linux, and refine Linux hybrid-core topology detection (`cpus_capacity` / cluster topology).
 
-### ~~3. Exhaustive AudioUnit Parameter Extraction~~ ✅ DONE (pending macOS hardware qualification)
-- **File:** `apps/rps-pluginscanner/src/scanners/AuScanner.mm`, `libs/rps-core/include/rps/core/AuMetadataUtils.hpp`
-- **Status:** Implemented. `AuScanner.mm` now queries `kAudioUnitScope_Global`, `kAudioUnitScope_Input` (buses `0..min(inBuses, 64)-1`), and `kAudioUnitScope_Output` (buses `0..min(outBuses, 64)-1`) with `ParameterInfo(scope, paramID)`, deduplication, safety caps, `@try/@catch` isolation, and scoped parameter formatting (`[Input]`, `[Input N]`, `[Output]`, `[Output N]`).
+### 4. Optional Authentication & TLS for Remote `rps-server` Connections
+- **Area:** `apps/rps-server/`
+- **Context:** `rps-server` now defaults to `127.0.0.1` + local Unix Domain Socket, but opt-in remote TCP (`--bind`) still uses `grpc::InsecureServerCredentials()`. Because hosting RPCs load native plugin binaries on the host machine, remote TCP is only safe on isolated, trusted networks.
+- **Planned Improvement:** Add opt-in mTLS / token authentication and optional plugin-directory allowlisting for remote server deployments.
 
-### ~~4. Dynamic AudioUnit Registration for Arbitrary Paths~~ ✅ DONE (pending macOS hardware qualification)
-- **File:** `apps/rps-pluginscanner/src/scanners/AuScanner.mm`
-- **Status:** Implemented. When `AudioComponentFindNext()` misses an unregistered `.component` bundle outside system directories, `AuScanner` resolves `factoryFunction` via `CFBundleGetFunctionPointerForName` / `dlopen`+`dlsym` and calls `AudioComponentRegister()` strictly in-process inside the short-lived `rps-pluginscanner` worker.
+### 5. Additional Hosting Formats & Network Audio Transport
+- **Area:** `apps/rps-pluginhost/`, `libs/rps-audio/`
+- **Planned Improvement:**
+  - Extend `rps-pluginhost` hosting beyond VST3 and CLAP (e.g., AudioUnit hosting on macOS, LV2 on Linux, native Wayland viewport embedding where supported by plugins).
+  - Add an optional low-overhead UDP audio transport alongside `StreamAudio` for LAN experimentation.
 
-### ~~5. FourCC Parsing Fallback in AU `Info.plist`~~ ✅ DONE (cross-platform tested; pending macOS hardware qualification)
-- **File:** `libs/rps-core/include/rps/core/AuMetadataUtils.hpp`, `apps/rps-pluginscanner/src/scanners/AuScanner.mm`
-- **Status:** Implemented. Fixed signed-`char` MacRoman sign-extension bug, added `NSNumber` / base-10 / `0x`-hex FourCC fallback (`parseAuFourCC` / `formatAuFourCC`), added multi-component `.component` & AUv3 `.appex` expansion into `au_plugins` (`ListPlugins` & `loadPluginsForLatencyProbe`), `SupportedNumChannels` I/O fallback, and `AuScanner::probeLatency()` (48 kHz `kAudioUnitProperty_Latency`).
+---
 
-## 🔵 Epic / Long-Term Vision
+## Completed Milestones
 
-### 6. Expand to Out-of-Process Plugin Engine (RPE)
-- **Description:** Evolve the scanner into a full execution engine. The core GUI hosting infrastructure is already in place — `rps-pluginhost` (`--format vst3|clap`) remotely instantiates plugins, embeds native GUIs in SDL3 windows with ImGui preset sidebars, streams parameter changes, manages presets, and saves/restores state via gRPC. The Python TUI (`rps_client`) and PySide6 Workbench (`rps_client_gui`) provide interactive clients.
-- **Remaining Work:**
-  - **Audio Data Plane:** ~~Add real-time audio buffer streaming.~~ ✅ Shared memory ring buffer implemented (`rps-audio` library). gRPC audio streaming via `StreamAudio` bidi RPC also implemented (server proxies to shared memory ring). Real-time playback available via both shared memory (`play-audio`) and gRPC (`play-audio-grpc`) paths. **Remaining:** fast UDP socket for low-latency remote/network streaming.
-  - **Plugin Chains & Graphs:** ~~Support hosting entire effects chains within isolated worker processes.~~ ✅ Completed: single-slice and multi-slice out-of-process graph execution (`rps-coordinator`), automatic PDC (`DelayNode`/`PdcInserter`), multi-edge 64-bit fan-in summing, live topology editing (`InsertNodeOnEdge`, heal-delete, wire re-patching), click-free live bypass & session-only Delta (`wet − dry`) monitoring, live `DelayNode`/`MixerNode` editing, per-node GUI/state/preset/parameter control, `SaveGraph`/`LoadGraph` persistence, and slice health monitoring (`WatchGraphEvents`, `RestartGraphSlice`, opt-in crash auto-restart with exponential backoff).
-  - **Network Streaming:** Enable remote plugin hosting over the network (audio via UDP, control via gRPC).
-  - **macOS/Linux GUI Hosting:** Extend the SDL3-based GUI hosting to macOS (Cocoa embedding) and Linux (X11/Wayland embedding).
-
+- **AudioUnit (`AuScanner`) Hardening & Hardware Qualification:** Fixed `cfNameString` ownership (`kAudioUnitParameterFlag_HasCFNameString` / `CFNameRelease`), MacRoman & numeric/hex FourCC parsing, dynamic in-process `AudioComponentRegister()` for unregistered `.component` paths, multi-component `.component` and AUv3 `.appex` catalog expansion (`au_plugins`), exhaustive Global/Input/Output bus parameter extraction, and 48 kHz `kAudioUnitProperty_Latency` probing; verified on Apple Silicon macOS hardware.
+- **Server Loopback Default & Fail-Fast Worker SEH:** Changed `rps-server` default TCP bind from `0.0.0.0` to `127.0.0.1` (with `--bind` override and non-loopback security warnings) and updated Windows SEH handlers in `rps-pluginhost` audio/load paths to log crash details and terminate the worker process immediately rather than continuing with potentially corrupted process state.
+- **Internal Protobuf IPC:** Replaced legacy JSON IPC with `scanner.proto` over `Boost.Interprocess` message queues (scanner path) and length-prefixed `host.proto` over stdin/stdout pipes with stdout→stderr redirection (host path).
+- **Out-of-Process Graph Engine & Workbench:** Implemented single- and multi-slice out-of-process graph execution (`rps-coordinator`), shared-memory SPSC audio rings (`rps-audio`), automatic PDC (`PdcInserter` / `DelayNode`), 64-bit multi-edge fan-in summing, live topology mutation and click-free bypass/delta monitoring, `SaveGraph`/`LoadGraph` persistence, slice crash monitoring/recovery (`WatchGraphEvents`, `RestartGraphSlice`), and the Python TUI + PySide6 developer workbench.

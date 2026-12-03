@@ -1,0 +1,47 @@
+flowchart TD
+    classDef app fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.2px
+    classDef lib fill:#172a3a,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.2px
+    classDef scanlib fill:#132f28,stroke:#10b981,color:#d1fae5,stroke-width:1.2px
+    classDef base fill:#1e293b,stroke:#64748b,color:#e6edf3,stroke-width:1.2px
+
+    subgraph Apps ["Applications (apps/)"]
+        STANDALONE["rps-standalone"]:::app
+        SERVER["rps-server"]:::app
+        PLUGINHOST["rps-pluginhost"]:::app
+        SCANNER["rps-pluginscanner"]:::app
+    end
+
+    subgraph Libs ["Static Libraries (libs/)"]
+        ENGINE["rps-engine"]:::scanlib
+        COORD["rps-coordinator"]:::lib
+        GUI["rps-gui"]:::lib
+        AUDIO["rps-audio"]:::lib
+        IPC["rps-ipc"]:::base
+        PROTO["rps-proto"]:::base
+        CORE["rps-core"]:::base
+    end
+
+    STANDALONE --> ENGINE
+    SERVER --> ENGINE
+    SERVER --> COORD
+    SERVER --> GUI
+    SERVER --> PROTO
+
+    PLUGINHOST --> COORD
+    PLUGINHOST --> GUI
+    PLUGINHOST --> AUDIO
+
+    SCANNER --> IPC
+    SCANNER --> CORE
+
+    ENGINE --> IPC
+    ENGINE --> CORE
+    ENGINE --> PROTO
+
+    COORD --> AUDIO
+    COORD --> GUI
+    COORD --> CORE
+
+    GUI --> CORE
+    IPC --> PROTO
+    AUDIO --> CORE

@@ -113,6 +113,19 @@ static bool sehProtectedCall(SehCallback fn, void* ctx) {
         return false;
     }
 }
+
+/// Fail-fast termination after logging an SEH hardware fault in third-party plugin code.
+/// Continuing after an access violation risks running with corrupted process memory;
+/// terminating immediately lets Coordinator isolate the fault and optionally restart a clean slice.
+[[noreturn]] static void terminateOnFatalSeh() {
+    if (auto logger = spdlog::default_logger()) {
+        logger->flush();
+    }
+    std::cerr.flush();
+    const UINT exitCode = (s_capturedEx.code != 0) ? static_cast<UINT>(s_capturedEx.code) : 1u;
+    TerminateProcess(GetCurrentProcess(), exitCode);
+    std::abort();
+}
 #endif
 
 /// Print to both stderr (visible to user / ProcessSlice drainer) and spdlog (log file).
@@ -224,7 +237,6 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
         throw std::runtime_error(fmt::format("No host available for format '{}'", cfg.format));
     }
 
-    bool loadOk = true;
 #ifdef _WIN32
     struct LoadCtx { rps::gui::IPluginGuiHost* h; const char* path; const char* uid; };
     LoadCtx lctx{host.get(), cfg.pluginPath.c_str(), cfg.pluginUid.c_str()};
@@ -233,14 +245,11 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
         c->h->loadPlugin(boost::filesystem::path(c->path), c->uid);
     }, &lctx)) {
         report(spdlog::level::err, "  CRASH during loadPlugin: {}", formatSehException());
-        loadOk = false;
+        terminateOnFatalSeh();
     }
 #else
     host->loadPlugin(boost::filesystem::path(cfg.pluginPath), cfg.pluginUid);
 #endif
-    if (!loadOk) {
-        return nullptr;
-    }
 
     report(spdlog::level::info, "  Loaded: '{}'", host->getPluginName());
 
@@ -263,14 +272,11 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
         *c->out = c->h->setupAudioProcessing(c->sr, c->bs, c->ch);
     }, &sctx)) {
         report(spdlog::level::err, "  CRASH during setupAudioProcessing: {}", formatSehException());
-        loadOk = false;
+        terminateOnFatalSeh();
     }
 #else
     auto layoutOpt = host->setupAudioProcessing(config.sampleRate, config.blockSize, channels);
 #endif
-    if (!loadOk) {
-        return nullptr;
-    }
 
     if (layoutOpt) {
         outLatencySamples = host->getLatencySamples();
@@ -417,8 +423,8 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
             auto* c = static_cast<ProcCtx*>(p);
             c->ok = c->h->processAudioBlock(c->in, c->out, c->ic, c->oc, c->bs);
         }, &pctx)) {
-            spdlog::error("Plugin '{}' CRASH during process: {}", nodeId, formatSehException());
-            return false;
+            report(spdlog::level::err, "Plugin '{}' CRASH during process: {}", nodeId, formatSehException());
+            terminateOnFatalSeh();
         }
         processOk = pctx.ok;
 #else

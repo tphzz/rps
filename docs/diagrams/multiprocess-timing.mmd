@@ -1,0 +1,17 @@
+sequenceDiagram
+    participant C as Caller / Audio I/O
+    participant R0 as I/O SharedAudioRing
+    participant S0 as Slice 0 (rps-pluginhost)
+    participant B0 as Bridge SharedAudioRing
+    participant S1 as Slice 1 (rps-pluginhost)
+
+    Note over C,S1: Single Audio Block Deadline (e.g. 128 samples @ 48 kHz = 2,666.7 us)
+    C->>R0: writeInputBlock() + signal event/sem
+    R0->>S0: wake waitForInput()
+    S0->>S0: processBlock() (Plugin A)
+    S0->>B0: SendNode writeInputBlock() + signal
+    B0->>S1: wake ReceiveNode waitForInput()
+    S1->>S1: processBlock() (Plugin B + PDC)
+    S1->>R0: OutputNode writeOutputBlock() + signal
+    R0->>C: wake waitForOutput() + readOutputBlock()
+    Note over C,S1: Zero extra block latency — all K slice hops share one block budget
