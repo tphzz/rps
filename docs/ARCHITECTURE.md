@@ -2,11 +2,11 @@
 
 This document describes the system design, inter-process communication (IPC) choices, multi-process audio timing model, measured benchmark numbers, and known engineering trade-offs of **RPS**.
 
-- For usage and build instructions, see [README.md](README.md).
-- For the exhaustive CLI, SQLite schema, node, and gRPC API catalog, see [docs/REFERENCE.md](docs/REFERENCE.md).
+- For usage and build instructions, see [README.md](../README.md).
+- For the exhaustive CLI, SQLite schema, node, and gRPC API catalog, see [REFERENCE.md](REFERENCE.md).
 - For build configuration, directory details, and testing workflows, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
-*(All diagrams in this document are rendered offline from `docs/diagrams/*.mmd` into `docs/diagrams/*.svg` via `scripts/generate_diagrams.py`.)*
+*(All diagrams in this document are rendered offline from `docs/diagrams/*.mmd` into `docs/diagrams/*.png` via `scripts/generate_diagrams.py`.)*
 
 ---
 
@@ -16,7 +16,7 @@ Audio plugins are native shared libraries (`.vst3`, `.clap`, `.component`, `.lv2
 
 RPS treats every third-party plugin binary as untrusted with respect to stability and isolates plugin execution in worker child processes:
 
-![System Architecture](docs/diagrams/system-architecture.svg)
+![System Architecture](diagrams/system-architecture.png)
 
 | Process | Lifetime | Role |
 |---|---|---|
@@ -46,7 +46,7 @@ Different paths in RPS have different failure modes and latency requirements, so
 
 When `GraphSlicer` partitions an active graph across $K$ `rps-pluginhost` worker processes (`SendNode` → `SharedAudioRing` → `ReceiveNode`), RPS executes all $K$ slices in **synchronous lockstep within the same audio block deadline**, rather than pipelining each slice one block behind:
 
-![Multi-Process Timing](docs/diagrams/multiprocess-timing.svg)
+![Multi-Process Timing](diagrams/multiprocess-timing.png)
 
 - **Zero extra pipeline latency:** Splitting a chain across $1, 2, \dots, K$ worker processes adds **0 samples** of algorithmic/buffering latency. Total graph latency equals only the plugins' own reported lookahead plus automatic Plugin Delay Compensation (`PdcInserter`).
 - **Shared block deadline:** Because every cross-slice hop (`writeBlock` + OS event/semaphore wakeup + `waitForInput`) happens sequentially along the critical path of block $N$, all $K + 1$ ring crossings must complete inside one audio buffer period ($T_{\text{block}} = \text{blockSize} / f_s$, e.g. `1,333.3 µs` at 64 samples / 48 kHz).
@@ -104,7 +104,7 @@ Measured using `rps-audio-hop-bench` (`libs/rps-coordinator/tests/AudioHopBenchm
 
 ### 5.1 Graph Model, Slicing, PDC & Live Swap
 
-`Graph` is a validated directed acyclic graph of **11** node types (`Input`, `Output`, `Plugin`, `Mixer`, `Gain`, `Delay`, `ChannelRouter`, `Downmix`, `Send`, `Receive`, `SidechainInput`; see [docs/REFERENCE.md §4](docs/REFERENCE.md#4-graph-node-catalog)).
+`Graph` is a validated directed acyclic graph of **11** node types (`Input`, `Output`, `Plugin`, `Mixer`, `Gain`, `Delay`, `ChannelRouter`, `Downmix`, `Send`, `Receive`, `SidechainInput`; see [REFERENCE.md §4](REFERENCE.md#4-graph-node-catalog)).
 
 - **Multi-edge fan-in & BS.775-3 downmixing:** Single-wire input ports pass upstream buffer pointers with zero copies; ports with multiple incoming edges accumulate into a pre-allocated 64-bit `double` mix buffer before converting back to `float`. `DownmixNode` folds surround layouts (e.g. 7.1 / 5.1 → stereo) using ITU-R BS.775-3 coefficients.
 - **Automatic Plugin Delay Compensation (`LatencyCalculator` + `PdcInserter`):** Before execution, RPS computes cumulative sample latency per port and inserts synthetic circular-buffer `DelayNode`s (`__pdc_*`) on shorter parallel paths—including across multi-slice `SharedAudioRing` bridges (`header->latencySamples`) and on runtime plugin latency changes (VST3 `kLatencyChanged` / CLAP `host_latency.changed()`).
@@ -116,7 +116,7 @@ Measured using `rps-audio-hop-bench` (`libs/rps-coordinator/tests/AudioHopBenchm
 
 ### 5.2 Wavefront Execution & GUI Hosting
 
-![Executor Wavefronts](docs/diagrams/executor-wavefronts.svg)
+![Executor Wavefronts](diagrams/executor-wavefronts.png)
 
 - **Wavefront dispatch:** Nodes at topological depth $d$ depend only on depths $< d$. Single-node wavefronts run inline on the audio caller thread; multi-node wavefronts wake worker threads in `GraphExecutor`'s pre-spawned pool to process independent parallel branches concurrently.
 - **GUI & main-thread marshaling (`rps-gui`):** `rps-pluginhost` runs an SDL3 + Dear ImGui UI loop on the process main thread (hosting embedded Win32 `HWND`, macOS Cocoa `NSWindow`, or Linux X11 container windows alongside a collapsible preset browser and responsive Bypass / session-only Delta / Always-on-Top toolbar). When native plugin editors are open during a live graph swap, teardown and instantiation are marshaled onto the main thread via `SdlWindow::postMainThreadTask()`.
@@ -129,7 +129,7 @@ RPS is still evolving. The following architectural limitations are important to 
 
 1. **Wavefront Barrier Synchronization (`GraphExecutor.cpp`):**
    - Multi-node wavefronts currently synchronize worker threads with a `std::mutex` and two `std::condition_variable`s (`m_waveMutex`, `m_waveStartCv`, `m_waveDoneCv`). While `processBlock()` performs zero heap allocations, mutex/condvar signaling still invokes kernel futex/wait primitives (`~9–18 µs` p50, `~14–35 µs` p99 across 4 waves in the benchmarks above) and carries theoretical priority-inversion risk compared to lock-free atomic scheduling.
-   - Level-based wavefront barriers also wait for the slowest node in wave $W$ before starting any node in wave $W + 1$, even when an unrelated parallel branch is already ready. Replacing wavefront barriers with per-node atomic dependency counters + bounded spin-then-wait is tracked in [TODO.md](TODO.md).
+   - Level-based wavefront barriers also wait for the slowest node in wave $W$ before starting any node in wave $W + 1$, even when an unrelated parallel branch is already ready. Replacing wavefront barriers with per-node atomic dependency counters and bounded spin-then-wait synchronization is planned future work.
 
 2. **Audio-Only Graph & Transport (No MIDI or Sample-Accurate Automation Yet):**
    - `Graph` ports and `SharedAudioRing` frames carry planar/interleaved `float` audio only.
@@ -148,7 +148,7 @@ RPS is still evolving. The following architectural limitations are important to 
 
 ## 7. Repository Layout & Library Dependencies
 
-![Library Dependencies](docs/diagrams/library-dependencies.svg)
+![Library Dependencies](diagrams/library-dependencies.png)
 
 ```text
 rps/
@@ -156,10 +156,13 @@ rps/
 ├── vcpkg.json                  # Manifest-mode dependency versions
 ├── proto/                      # Protobuf definitions (rps.proto, scanner.proto, host.proto)
 ├── docs/
+│   ├── ARCHITECTURE.md         # System architecture, timing benchmarks & design trade-offs
+│   ├── DEVELOPMENT.md          # Build internals, triplets, module guide & testing
 │   ├── REFERENCE.md            # Exhaustive CLI, env var, SQLite, node & 48-RPC reference
-│   └── diagrams/               # Mermaid sources (*.mmd) and offline-rendered SVGs (*.svg)
+│   └── diagrams/               # Mermaid sources (*.mmd) and offline-rendered PNGs (*.png)
 ├── scripts/
-│   └── generate_diagrams.py    # Offline Mermaid-to-SVG generator (mmdc)
+│   ├── generate_diagrams.py    # Offline Mermaid-to-PNG generator (mmdc)
+│   └── build_mac_dual.sh       # macOS arm64 + x86_64 Rosetta dual-architecture build helper
 ├── libs/
 │   ├── rps-core/               # Format traits, discovery, DB paths, AU utils, logging, CpuTopology
 │   ├── rps-proto/              # Generated Protobuf & gRPC C++ libraries

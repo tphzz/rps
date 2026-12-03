@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate offline SVG architecture diagrams from Mermaid (.mmd) sources using mmdc."""
+"""Generate offline high-DPI PNG architecture diagrams from Mermaid (.mmd) sources using mmdc."""
 
 from __future__ import annotations
 
@@ -41,8 +41,9 @@ def render_diagram(
     output: Path,
     config_file: Path | None,
     background: str,
+    scale: int,
 ) -> None:
-    """Render a single .mmd file to .svg offline."""
+    """Render a single .mmd file to high-DPI .png offline."""
     cmd = [
         *mmdc_cmd,
         "-i",
@@ -51,16 +52,14 @@ def render_diagram(
         str(output),
         "-b",
         background,
+        "-s",
+        str(scale),
         "--quiet",
     ]
     if config_file and config_file.is_file():
         cmd.extend(["-c", str(config_file)])
 
     subprocess.run(cmd, check=True)
-
-    # Normalize line endings to LF for clean cross-platform diffs.
-    svg_text = output.read_text(encoding="utf-8")
-    output.write_text(svg_text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
 
 
 def main() -> int:
@@ -82,12 +81,18 @@ def main() -> int:
     parser.add_argument(
         "--background",
         default="#0d1117",
-        help="SVG background color matching GitHub dark canvas (default: #0d1117)",
+        help="PNG background color matching GitHub dark canvas (default: #0d1117)",
+    )
+    parser.add_argument(
+        "--scale",
+        type=int,
+        default=2,
+        help="Pixel scale factor for crisp Retina/HiDPI rendering (default: 2)",
     )
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Verify that every .mmd file already has a non-empty .svg companion without rendering",
+        help="Verify that every .mmd file already has a non-empty .png companion without rendering",
     )
     args = parser.parse_args()
 
@@ -103,15 +108,15 @@ def main() -> int:
 
     if args.check:
         missing = [
-            src.with_suffix(".svg")
+            src.with_suffix(".png")
             for src in sources
-            if not src.with_suffix(".svg").is_file() or src.with_suffix(".svg").stat().st_size == 0
+            if not src.with_suffix(".png").is_file() or src.with_suffix(".png").stat().st_size == 0
         ]
         if missing:
             for m in missing:
-                print(f"Missing or empty SVG: {m}", file=sys.stderr)
+                print(f"Missing or empty PNG: {m}", file=sys.stderr)
             return 1
-        print(f"Verified {len(sources)} SVG diagram(s) in {diagrams_dir}.")
+        print(f"Verified {len(sources)} PNG diagram(s) in {diagrams_dir}.")
         return 0
 
     try:
@@ -122,11 +127,11 @@ def main() -> int:
 
     config_file = diagrams_dir / "mermaid-config.json"
     for src in sources:
-        dst = src.with_suffix(".svg")
+        dst = src.with_suffix(".png")
         print(f"Rendering {src.name} -> {dst.name} ...")
-        render_diagram(mmdc_cmd, src, dst, config_file, args.background)
+        render_diagram(mmdc_cmd, src, dst, config_file, args.background, args.scale)
 
-    print(f"Generated {len(sources)} SVG diagram(s) in {diagrams_dir}.")
+    print(f"Generated {len(sources)} PNG diagram(s) in {diagrams_dir}.")
     return 0
 
 

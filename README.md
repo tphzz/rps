@@ -207,21 +207,11 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 ---
 
-## Binary Distribution Notes
-
-- **Archive layout:** Keep the executables in the extracted archive together in the same directory; `rps-standalone` and `rps-server` resolve `rps-pluginscanner` and `rps-pluginhost` relative to their own executable directory. Apple Silicon macOS archives also include `_x86_64` worker companions for scanning/hosting Intel plugins under Rosetta 2.
-- **Windows installers:** Support per-user installation with an optional `PATH` entry.
-- **Linux archives:** Record `build_os` (e.g., Ubuntu 22.04 vs. 24.04) in `build-info.json`; match the archive to a compatible system `glibc` baseline and ensure OS X11/ALSA/Wayland runtime libraries are installed.
-- **Provenance:** Every release archive includes third-party license notices and `build-info.json` with the source commit, build flags, and payload hashes.
-
----
-
 ## Documentation
 
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — System architecture, IPC rationale, multi-process audio timing & measured latency benchmarks, graph execution model, and known design trade-offs.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — System architecture, IPC rationale, multi-process audio timing & measured latency benchmarks, graph execution model, and known design trade-offs.
 - **[docs/REFERENCE.md](docs/REFERENCE.md)** — Complete CLI flags, environment variables, 9-table SQLite schema, 11 graph node types, and all 48 gRPC RPCs.
-- **[DEVELOPMENT.md](DEVELOPMENT.md)** — Build internals, vcpkg triplets, module walkthrough, testing, benchmarks, and diagram generation.
-- **[TODO.md](TODO.md)** — Active engineering backlog and completed milestones.
+- **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** — Build internals, vcpkg triplets, module walkthrough, testing, benchmarks, and diagram generation.
 
 ## License
 

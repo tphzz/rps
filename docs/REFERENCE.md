@@ -2,7 +2,7 @@
 
 This document provides the complete command-line, environment-variable, SQLite schema, graph node, and gRPC API reference for **RPS**.
 
-For high-level usage and quickstart instructions, see [README.md](../README.md). For system design and measured performance characteristics, see [ARCHITECTURE.md](../ARCHITECTURE.md). For build and contributor internals, see [DEVELOPMENT.md](../DEVELOPMENT.md).
+For high-level usage and quickstart instructions, see [README.md](../README.md). For system design and measured performance characteristics, see [ARCHITECTURE.md](ARCHITECTURE.md). For build and contributor internals, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ---
 

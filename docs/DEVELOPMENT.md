@@ -2,9 +2,9 @@
 
 This guide covers build prerequisites, repository layout, internal implementation details, testing, and packaging conventions for contributors working on **RPS**.
 
-- For usage and quickstart instructions, see [README.md](README.md).
+- For usage and quickstart instructions, see [README.md](../README.md).
 - For system architecture, multi-process timing benchmarks, and design trade-offs, see [ARCHITECTURE.md](ARCHITECTURE.md).
-- For the complete CLI, environment-variable, SQLite schema, node, and 48-RPC gRPC reference, see [docs/REFERENCE.md](docs/REFERENCE.md).
+- For the complete CLI, environment-variable, SQLite schema, node, and 48-RPC gRPC reference, see [REFERENCE.md](REFERENCE.md).
 
 ---
 
@@ -60,7 +60,7 @@ At runtime, VST2 has `isExplicitOnly() == true`: `--formats all` intentionally s
 - **`libs/rps-engine/`**: Reusable scan orchestration (`ScanEngine`, `ProcessPool`, `ScanObserver`, `ConsoleScanObserver`, and `db::DatabaseManager`). Only one scan runs per `ScanEngine` instance (`m_scanning` atomic guard).
 - **`libs/rps-audio/`**: `SharedAudioRing` — single-producer/single-consumer lock-free shared-memory ring buffer (`windows_shared_memory` on Windows, `shared_memory_object` on POSIX) with cache-line-aligned atomics and OS event/semaphore wakeups.
 - **`libs/rps-gui/`**: `IPluginGuiHost`, `SdlWindow`, `ToolbarLayout`, and `GuiWorkerMain`. Manages native child window embedding (Win32 `HWND`, macOS Cocoa `NSWindow`, Linux X11 container sub-window), collapsible Dear ImGui preset browser, responsive toolbar (Presets, Bypass, session-only Delta, Always-on-Top), and main-thread task marshaling (`postMainThreadTask`).
-- **`libs/rps-coordinator/`**: Directed acyclic audio graph (`Graph`, **11** `NodeType` variants including `Delay` and `Send`/`Receive`), `LatencyCalculator`, `PdcInserter`, `GraphSlicer` (`Performance`, `Default`, `CrashIsolation`), `GraphExecutor`, `GraphSerializer`, `ProcessSlice`, `Coordinator`, and `GraphWorkerMain` (see [docs/REFERENCE.md §4](docs/REFERENCE.md#4-graph-node-catalog)).
+- **`libs/rps-coordinator/`**: Directed acyclic audio graph (`Graph`, **11** `NodeType` variants including `Delay` and `Send`/`Receive`), `LatencyCalculator`, `PdcInserter`, `GraphSlicer` (`Performance`, `Default`, `CrashIsolation`), `GraphExecutor`, `GraphSerializer`, `ProcessSlice`, `Coordinator`, and `GraphWorkerMain` (see [REFERENCE.md §4](REFERENCE.md#4-graph-node-catalog)).
 
 ### 2.2 Applications (`apps/`)
 
@@ -75,7 +75,7 @@ At runtime, VST2 has `isExplicitOnly() == true`: `--formats all` intentionally s
 - **`examples/python/rps_client/`**: Terminal CLI/TUI client (`rich` + `InquirerPy` + `click`) for scanning, single-plugin GUI hosting, WAV streaming, and interactive `chain` graph management.
 - **`examples/python/rps_client_gui/`**: PySide6 developer workbench providing a visual node-graph editor, live PDC/slice/bridge inspector, single-plugin host panel, and scan monitor.
 - **`examples/cpp/`**: Minimal C++ gRPC client example.
-- **`scripts/generate_diagrams.py`**: Offline Mermaid diagram generator (`mmdc`) that renders `docs/diagrams/*.mmd` into committed `docs/diagrams/*.svg` assets.
+- **`scripts/generate_diagrams.py`**: Offline Mermaid diagram generator (`mmdc`) that renders `docs/diagrams/*.mmd` into committed high-DPI `docs/diagrams/*.png` assets.
 
 ---
 
@@ -93,7 +93,7 @@ At runtime, VST2 has `isExplicitOnly() == true`: `--formats all` intentionally s
 
 ### 3.3 SQLite Performance & FTS5 Queries
 
-Schema details, all 9 tables, and all 17 indexes are documented in [docs/REFERENCE.md §3](docs/REFERENCE.md#3-sqlite-database-schema). Key contributor rules when modifying `DatabaseManager`:
+Schema details, all 9 tables, and all 17 indexes are documented in [REFERENCE.md §3](REFERENCE.md#3-sqlite-database-schema). Key contributor rules when modifying `DatabaseManager`:
 
 1. **Always wrap multi-statement writes in `ScopedTransaction`** (`BEGIN TRANSACTION` / `COMMIT`). Persisting a plugin with 2,000+ parameters takes <50 ms in a single transaction versus 30+ seconds of per-row `fsync`s in autocommit mode.
 2. **Index every foreign key column.** SQLite does not auto-index `FOREIGN KEY` columns; unindexed child tables cause full-table scans on `ON DELETE CASCADE`.
@@ -168,23 +168,12 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 ### 4.4 Offline Architecture Diagrams
 
-Architecture diagrams live as Mermaid sources in `docs/diagrams/*.mmd` alongside committed SVGs rendered offline via `@mermaid-js/mermaid-cli` (`mmdc`, discovered locally or via `npx`):
+Architecture diagrams live as Mermaid sources in `docs/diagrams/*.mmd` alongside committed high-DPI PNGs rendered offline via `@mermaid-js/mermaid-cli` (`mmdc`, discovered locally or via `npx`):
 
 ```bash
-# Re-render all docs/diagrams/*.mmd -> *.svg
+# Re-render all docs/diagrams/*.mmd -> *.png
 python scripts/generate_diagrams.py
 
-# Verify committed SVGs are present and non-empty
+# Verify committed PNGs are present and non-empty
 python scripts/generate_diagrams.py --check
 ```
-
----
-
-## 5. Distribution Validation
-
-Release packaging stages the application executables alongside their required worker binaries (`rps-pluginscanner`, `rps-pluginhost`) and license notices:
-
-- **Validation checks** verify binary architecture, dynamic library dependencies, the Windows host's 8 MiB stack reservation, CTest suite execution, and `--help` invocation on each staged executable.
-- **Archive manifests** record the exact public commit hash, build OS baseline (`build_os`, distinguishing Ubuntu 22.04 and 24.04 glibc baselines), and build flags without mutating source version strings.
-- **macOS signing** applies the library-validation entitlement exception required for worker processes to load unsigned or third-party-signed audio plugins, preserving universal/Rosetta fallback worker architectures where present.
-- **Windows installer checks** validate per-user installation, optional `PATH` registration, and clean `PATH` restoration on uninstall. Automated package smoke checks complement—but do not replace—manual qualification with real commercial plugins and audio interfaces.
