@@ -292,13 +292,20 @@ class AudioRing:
 
         # OS event wait — ~1-5μs wake-up latency instead of 1-15ms polling
         if self._output_event:
-            result = _kernel32.WaitForSingleObject(self._output_event, timeout_ms)
-            if result == WAIT_OBJECT_0:
-                return (
-                    _read_u64(self._buf, OFF_OUTPUT_WRITE_POS)
-                    > _read_u64(self._buf, OFF_OUTPUT_READ_POS)
-                )
-            return False
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while True:
+                remaining_s = deadline - time.monotonic()
+                if remaining_s <= 0:
+                    return (
+                        _read_u64(self._buf, OFF_OUTPUT_WRITE_POS)
+                        > _read_u64(self._buf, OFF_OUTPUT_READ_POS)
+                    )
+                wait_ms = max(1, int(remaining_s * 1000))
+                result = _kernel32.WaitForSingleObject(self._output_event, wait_ms)
+                if _read_u64(self._buf, OFF_OUTPUT_WRITE_POS) > _read_u64(self._buf, OFF_OUTPUT_READ_POS):
+                    return True
+                if result != WAIT_OBJECT_0:
+                    return False
 
         # Fallback: polling (POSIX or if events unavailable)
         deadline = time.monotonic() + timeout_ms / 1000.0

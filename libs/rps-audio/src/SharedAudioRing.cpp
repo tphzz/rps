@@ -342,14 +342,27 @@ bool SharedAudioRing::waitForInput(std::chrono::milliseconds timeout) {
     // Slow path: wait on OS event
 #ifdef _WIN32
     if (m_inputEvent) {
-        DWORD result = WaitForSingleObject(m_inputEvent, static_cast<DWORD>(timeout.count()));
-        if (result == WAIT_OBJECT_0) {
-            // Re-check atomic — auto-reset events can fire spuriously if
-            // multiple signals collapse into one
-            return m_header->inputWritePos.load(std::memory_order_acquire)
-                   > m_header->inputReadPos.load(std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return m_header->inputWritePos.load(std::memory_order_acquire)
+                       > m_header->inputReadPos.load(std::memory_order_relaxed);
+            }
+            const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            const DWORD waitMs = (remainingMs > 0) ? static_cast<DWORD>(remainingMs) : 1u;
+            DWORD result = WaitForSingleObject(m_inputEvent, waitMs);
+            if (m_header->inputWritePos.load(std::memory_order_acquire)
+                > m_header->inputReadPos.load(std::memory_order_relaxed)) {
+                return true;
+            }
+            if (result != WAIT_OBJECT_0) {
+                return false;
+            }
+            // A stale auto-reset event signal from a prior fast-path block was just consumed;
+            // continue waiting for the next real signal until deadline.
         }
-        return false;
     }
 #else
     if (m_inputSem != SEM_FAILED) {
@@ -396,12 +409,27 @@ bool SharedAudioRing::waitForOutput(std::chrono::milliseconds timeout) {
     // Slow path: wait on OS event
 #ifdef _WIN32
     if (m_outputEvent) {
-        DWORD result = WaitForSingleObject(m_outputEvent, static_cast<DWORD>(timeout.count()));
-        if (result == WAIT_OBJECT_0) {
-            return m_header->outputWritePos.load(std::memory_order_acquire)
-                   > m_header->outputReadPos.load(std::memory_order_relaxed);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return m_header->outputWritePos.load(std::memory_order_acquire)
+                       > m_header->outputReadPos.load(std::memory_order_relaxed);
+            }
+            const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            const DWORD waitMs = (remainingMs > 0) ? static_cast<DWORD>(remainingMs) : 1u;
+            DWORD result = WaitForSingleObject(m_outputEvent, waitMs);
+            if (m_header->outputWritePos.load(std::memory_order_acquire)
+                > m_header->outputReadPos.load(std::memory_order_relaxed)) {
+                return true;
+            }
+            if (result != WAIT_OBJECT_0) {
+                return false;
+            }
+            // A stale auto-reset event signal from a prior fast-path block was just consumed;
+            // continue waiting for the next real signal until deadline.
         }
-        return false;
     }
 #else
     if (m_outputSem != SEM_FAILED) {

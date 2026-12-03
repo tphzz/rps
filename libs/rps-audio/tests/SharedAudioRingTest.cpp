@@ -188,6 +188,47 @@ void testPublishAndReadLatencyGeneration() {
     rps::audio::SharedAudioRing::remove(name);
 }
 
+void testStaleFastPathEventSignalStillWaits() {
+    const std::string name = "ta_stale_05";
+    auto server = rps::audio::SharedAudioRing::create(name, 48000, 64, 2, 4);
+    auto client = rps::audio::SharedAudioRing::open(name);
+
+    std::vector<float> blk(64 * 2, 0.25f);
+    std::vector<float> out(64 * 2, 0.0f);
+
+    // 1) Output direction: consume block 1 via fast path so auto-reset output event stays signaled.
+    CHECK(client->writeOutputBlock(blk.data()));
+    CHECK(server->waitForOutput(std::chrono::milliseconds(100)));
+    CHECK(server->readOutputBlock(out.data()));
+
+    // Now ring is empty while the output event is still signaled from block 1.
+    // Producer writes block 2 after 30ms; waitForOutput(1000ms) MUST NOT return false immediately.
+    std::thread outProducer([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        (void)client->writeOutputBlock(blk.data());
+    });
+    CHECK(server->waitForOutput(std::chrono::milliseconds(1000)));
+    CHECK(server->readOutputBlock(out.data()));
+    outProducer.join();
+
+    // 2) Input direction: consume block 1 via fast path so auto-reset input event stays signaled.
+    CHECK(server->writeInputBlock(blk.data()));
+    CHECK(client->waitForInput(std::chrono::milliseconds(100)));
+    CHECK(client->readInputBlock(out.data()));
+
+    std::thread inProducer([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        (void)server->writeInputBlock(blk.data());
+    });
+    CHECK(client->waitForInput(std::chrono::milliseconds(1000)));
+    CHECK(client->readInputBlock(out.data()));
+    inProducer.join();
+
+    client.reset();
+    server.reset();
+    rps::audio::SharedAudioRing::remove(name);
+}
+
 } // namespace
 
 int main() {
@@ -196,6 +237,7 @@ int main() {
     runTest("SharedAudioRing_BackpressureAndBidirectional", testBackpressureAndBidirectional);
     runTest("SharedAudioRing_CrossThread_EventSignaling", testCrossThreadEventSignaling);
     runTest("SharedAudioRing_PublishAndReadLatencyGeneration", testPublishAndReadLatencyGeneration);
+    runTest("SharedAudioRing_StaleFastPathEventSignal_StillWaits", testStaleFastPathEventSignalStillWaits);
     std::printf("\n  Results: %d passed, %d failed, %d total\n",
                 g_passed, g_failed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;
