@@ -272,6 +272,120 @@ void testCreatesParentDirectories() {
     bfs::remove_all(root, ec);
 }
 
+void testLatencyPersistenceAndProbeQuery() {
+    TempDb tmp("latency");
+    rps::engine::db::DatabaseManager db(tmp.path);
+    db.initializeSchema();
+
+    rps::ipc::ScanResult p1;
+    p1.name = "ZeroLat";
+    p1.vendor = "VendorA";
+    p1.format = "vst3";
+    p1.version = "1.0.0";
+    p1.uid = "u1";
+    db.upsertPluginResult("/plugins/ZeroLat.vst3", p1, 10, "100", "AA");
+
+    rps::ipc::ScanResult p2;
+    p2.name = "Lookahead";
+    p2.vendor = "VendorB";
+    p2.format = "clap";
+    p2.version = "2.1.0";
+    p2.uid = "u2";
+    db.upsertPluginResult("/plugins/Lookahead.clap", p2, 10, "100", "BB");
+
+    // Initially both plugins have unknown latency (-1)
+    auto unknown = db.loadPluginsForLatencyProbe({"vst3", "clap"}, /*onlyUnknown=*/true);
+    CHECK(unknown.size() == 2);
+    CHECK(unknown[0].latencySamples == -1);
+    CHECK(unknown[1].latencySamples == -1);
+
+    // Learn latency for Lookahead and verified 0 latency for ZeroLat
+    db.updatePluginLatency("/plugins/Lookahead.clap", 512, 48000);
+    db.updatePluginLatency("/plugins/ZeroLat.vst3", 0, 48000);
+
+    CHECK(db.loadPluginsForLatencyProbe({"vst3", "clap"}, /*onlyUnknown=*/true).empty());
+    auto allTargets = db.loadPluginsForLatencyProbe({"vst3", "clap"}, /*onlyUnknown=*/false);
+    CHECK(allTargets.size() == 2);
+
+    // Re-running a normal metadata scan (latencySamples == -1) must preserve learned latencies
+    db.upsertPluginResult("/plugins/Lookahead.clap", p2, 12, "101", "CC");
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM plugins WHERE path = '/plugins/Lookahead.clap';") == 512);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_sample_rate FROM plugins WHERE path = '/plugins/Lookahead.clap';") == 48000);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM plugins WHERE path = '/plugins/ZeroLat.vst3';") == 0);
+}
+
+void testMultiClassVst3AndClapLatencyPersistence() {
+    TempDb tmp("multiclass");
+    rps::engine::db::DatabaseManager db(tmp.path);
+    db.initializeSchema();
+
+    // Multi-class VST3 bundle (like WaveShell) with 2 audio classes + 1 controller class
+    rps::ipc::ScanResult shell;
+    shell.name = "CLA-76 Mono";
+    shell.vendor = "Waves";
+    shell.format = "vst3";
+    shell.version = "17.1.0";
+    shell.uid = "5653543736434D636C612D3736206D6F";
+    shell.extraData["vst3_all_class_count"] = "3";
+    shell.extraData["vst3_all_c0_name"] = "CLA-76 Mono";
+    shell.extraData["vst3_all_c0_cid"] = "5653543736434D636C612D3736206D6F";
+    shell.extraData["vst3_all_c0_category"] = "Audio Module Class";
+    shell.extraData["vst3_all_c0_subCategories"] = "Fx|Dynamics";
+    shell.extraData["vst3_all_c0_vendor"] = "Waves";
+    shell.extraData["vst3_all_c0_version"] = "17.1.0";
+    shell.extraData["vst3_all_c1_name"] = "API-2500 Stereo";
+    shell.extraData["vst3_all_c1_cid"] = "565354415043536170692D3235303020";
+    shell.extraData["vst3_all_c1_category"] = "Audio Module Class";
+    shell.extraData["vst3_all_c1_subCategories"] = "Fx|Dynamics";
+    shell.extraData["vst3_all_c1_vendor"] = "Waves";
+    shell.extraData["vst3_all_c1_version"] = "17.1.0";
+    shell.extraData["vst3_all_c2_name"] = "Controller";
+    shell.extraData["vst3_all_c2_cid"] = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
+    shell.extraData["vst3_all_c2_category"] = "Component Controller Class";
+    db.upsertPluginResult("/plugins/WaveShell.vst3", shell, 42, "100", "DD");
+
+    // Multi-plugin CLAP bundle with 2 sub-plugins
+    rps::ipc::ScanResult clapBundle;
+    clapBundle.name = "MultiSynth";
+    clapBundle.vendor = "BundleCo";
+    clapBundle.format = "clap";
+    clapBundle.version = "2.0";
+    clapBundle.uid = "com.bundle.synth";
+    clapBundle.extraData["clap_plugin_count"] = "2";
+    clapBundle.extraData["clap_p0_name"] = "MultiSynth";
+    clapBundle.extraData["clap_p0_uid"] = "com.bundle.synth";
+    clapBundle.extraData["clap_p0_vendor"] = "BundleCo";
+    clapBundle.extraData["clap_p0_version"] = "2.0";
+    clapBundle.extraData["clap_p0_category"] = "instrument, synthesizer";
+    clapBundle.extraData["clap_p1_name"] = "MultiFX";
+    clapBundle.extraData["clap_p1_uid"] = "com.bundle.fx";
+    clapBundle.extraData["clap_p1_vendor"] = "BundleCo";
+    clapBundle.extraData["clap_p1_version"] = "2.0";
+    clapBundle.extraData["clap_p1_category"] = "audio-effect";
+    db.upsertPluginResult("/plugins/MultiBundle.clap", clapBundle, 20, "100", "EE");
+
+    // loadPluginsForLatencyProbe must return 2 VST3 audio classes (not controller) + 2 CLAP sub-plugins = 4 targets
+    auto targets = db.loadPluginsForLatencyProbe({"vst3", "clap"}, /*onlyUnknown=*/true);
+    CHECK(targets.size() == 4);
+
+    // Update each class independently by UID
+    db.updatePluginLatency("/plugins/WaveShell.vst3", 0, 48000, "5653543736434D636C612D3736206D6F");
+    db.updatePluginLatency("/plugins/WaveShell.vst3", 128, 48000, "565354415043536170692D3235303020");
+    db.updatePluginLatency("/plugins/MultiBundle.clap", 64, 48000, "com.bundle.fx");
+
+    auto stillUnknown = db.loadPluginsForLatencyProbe({"vst3", "clap"}, /*onlyUnknown=*/true);
+    CHECK(stillUnknown.size() == 1);
+    CHECK(stillUnknown[0].uid == "com.bundle.synth");
+
+    // Re-running a metadata scan must preserve per-class latencies in both vst3_classes and clap_plugins
+    db.upsertPluginResult("/plugins/WaveShell.vst3", shell, 45, "101", "D2");
+    db.upsertPluginResult("/plugins/MultiBundle.clap", clapBundle, 22, "101", "E2");
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM vst3_classes WHERE uid = '5653543736434D636C612D3736206D6F';") == 0);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM vst3_classes WHERE uid = '565354415043536170692D3235303020';") == 128);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM clap_plugins WHERE uid = 'com.bundle.fx';") == 64);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM clap_plugins WHERE uid = 'com.bundle.synth';") == -1);
+}
+
 } // namespace
 
 int main() {
@@ -281,6 +395,8 @@ int main() {
     runTest("DatabaseManager_SkippedAndBlockedCaches", testSkippedAndBlockedCaches);
     runTest("AppPaths_DefaultAndPrecedence", testAppPathsDefaultAndPrecedence);
     runTest("DatabaseManager_CreatesParentDirectories", testCreatesParentDirectories);
+    runTest("DatabaseManager_LatencyPersistenceAndProbeQuery", testLatencyPersistenceAndProbeQuery);
+    runTest("DatabaseManager_MultiClassVst3AndClapLatencyPersistence", testMultiClassVst3AndClapLatencyPersistence);
     std::printf("\n  Results: %d passed, %d failed, %d total\n",
                 g_passed, g_failed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;

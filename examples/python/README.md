@@ -72,7 +72,7 @@ uv run python -m rps_client scan --help
 | Option | Description |
 |---|---|
 | `--formats`, `-f` | Comma-separated formats or `all` (default: `all`) |
-| `--mode`, `-m` | `full` or `incremental` (default: `incremental`) |
+| `--mode`, `-m` | `full`, `incremental`, `scan-latencies`, or `scan-latencies-all` (default: `incremental`) |
 | `--jobs`, `-j` | Parallel workers (default: 6) |
 | `--retries`, `-r` | Max retries per plugin (default: 3) |
 | `--timeout`, `-t` | Per-plugin timeout in ms (default: 120000) |
@@ -97,13 +97,13 @@ uv run rps-client-gui --db custom.db -sr 48000 -bs 128 -ad sdl3
 ```
 
 ### Workspaces
-- **Graph Workbench**: Drag-and-drop DSP/I/O nodes (`Input`, `Output`, `Gain`, `Mixer`, `Delay`, `ChannelRouter`, `Downmix`, `SidechainInput`) and scanned VST3/CLAP plugins onto a zoomable/pannable node canvas, wire ports interactively, switch slicing strategies (`performance`, `default`, `crash_isolation`), reconfigure graph sample rate and block size in-place (`SR` / `BS` → `Apply SR/BS`, preserving topology, layout, and plugin states), activate/deactivate, live-edit `GainNode`s (`SetNodeGain`) or hot-swap (`SwapGraphLive`), open per-node native plugin GUIs, inspect/load presets & parameters, save/load graph JSON, run real-time/offline audio with peak meters, and verify phase alignment with **Measure PDC Impulse**.
+- **Graph Workbench**: Drag-and-drop DSP/I/O nodes (`Input`, `Output`, `Gain`, `Mixer`, `Delay`, `ChannelRouter`, `Downmix`, `SidechainInput`) and scanned VST3/CLAP plugins (including individual sub-plugins inside multi-class shells such as Waves WaveShells, identified by `(path, uid)`) onto a zoomable/pannable node canvas (with Format, Category, autocomplete Developer dropdown, and Latency tracking-preset filters, version/latency display, and an **Export XLSX…** button in the Scanned Plugins palette to export the filtered list to Excel `.xlsx` or `.csv` with all 31 SQLite metadata + latency columns), wire ports interactively, switch slicing strategies (`performance`, `default`, `crash_isolation`), reconfigure graph sample rate and block size in-place (`SR` / `BS` → `Apply SR/BS`, preserving topology, layout, and plugin states), activate/deactivate, live-edit `GainNode`s (`SetNodeGain`) or hot-swap (`SwapGraphLive`), open per-node native plugin GUIs, inspect/load presets & parameters, save/load graph JSON, run real-time/offline audio with peak meters, and verify phase alignment with **Measure PDC Impulse**.
   - **Node overlays**: Own latency (`smp` + `ms`), cumulative output latency (`Σ smp`), slice index (`S0`, `S1`, …), and inline `GUI` toggle.
   - **Edge overlays**: Amber midpoint PDC compensation badges (`PDC +N smp (+X.XX ms)`), dashed cyan cross-slice SHM bridge wires (`SHM • N smp`), and a toggle (`Expand __pdc_* Nodes`) to inspect synthetic PDC `DelayNode` cards inline.
   - **Slice frames**: Translucent grouping frames showing slice PID, `RUNNING`/`CRASHED`/`PREVIEW` status, and worker `stderr` diagnostics.
-- **Single-Plugin Host**: Headless/GUI plugin hosting with editable `SR`/`BS`/`Ch` presets and in-place `Apply SR/BS/Ch` session reconfiguration (preserving plugin state), live parameters, presets, state save/load, latency/SHM telemetry, and both Shared Memory (`AudioRing`) and gRPC (`StreamAudio`) playback/offline processing.
+- **Single-Plugin Host**: Headless/GUI plugin hosting (including per-UID selection for multi-class VST3/CLAP bundles) with Format, Category, autocomplete Developer, and Latency selector filters (showing plugin version and latency), editable `SR`/`BS`/`Ch` presets and in-place `Apply SR/BS/Ch` session reconfiguration (preserving plugin state), live parameters, presets, state save/load, latency/SHM telemetry, and both Shared Memory (`AudioRing`) and gRPC (`StreamAudio`) playback/offline processing.
 - **Audio Harness (Live & Offline WAV Resampling)**: Reads 8/16/24/32-bit PCM, 32/64-bit IEEE float, and `WAVE_FORMAT_EXTENSIBLE` WAV files; automatically adapts channels and resamples via `libsoxr` (`soxr.ResampleStream` live during playback/looping and `soxr.resample` offline) to match the active graph/plugin target sample rate; exports offline processed or standalone converted WAVs (`Resample WAV…`) in selectable `16-bit PCM`, `24-bit PCM`, `32-bit PCM`, or `32-bit Float`.
-- **Scanner & Plugin Library**: Full scanner controls, live per-worker progress bars, worker log/failure output, and searchable catalog with one-click *Add to Graph* / *Open in Single-Plugin Host*.
+- **Scanner & Plugin Library**: Full scanner controls (including `scan-latencies` / `scan-latencies-all` modes and a dedicated **Probe Latencies (48 kHz)** button), live per-worker progress bars, worker log/failure output, and searchable catalog filtered by Format, Category, autocomplete Developer, and Latency (with numeric-sortable Latency and Version columns), an **Export XLSX…** button (exports filtered & sorted catalog rows to `.xlsx` or `.csv` with all SQLite metadata + measured latency), plus one-click *Add to Graph* / *Open in Single-Plugin Host*.
 
 ### Running Offscreen GUI & Live Telemetry Tests
 

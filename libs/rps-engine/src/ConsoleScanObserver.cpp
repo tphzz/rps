@@ -41,9 +41,19 @@ void ConsoleScanObserver::onPluginCompleted(size_t workerId, const std::string& 
 
     switch (outcome) {
         case ScanOutcome::Success: {
-            std::cout << "[Worker #" << workerId << " SUCCESS] " << name
-                      << " -> " << result->name << " v" << result->version
-                      << " (" << dur << ")\n";
+            if (result->scanMethod == "latency-probe" && result->latencySamples >= 0) {
+                const uint32_t sr = result->latencySampleRate > 0 ? result->latencySampleRate : 48000;
+                const std::string label = (!result->name.empty() && result->name != name)
+                    ? (name + " [" + result->name + "]")
+                    : name;
+                std::cout << "[Worker #" << workerId << " SUCCESS] " << label
+                          << " -> " << result->latencySamples << " smp @ " << sr << " Hz"
+                          << " (" << dur << ")\n";
+            } else {
+                std::cout << "[Worker #" << workerId << " SUCCESS] " << name
+                          << " -> " << result->name << " v" << result->version
+                          << " (" << dur << ")\n";
+            }
             if (m_verbose) {
                 std::cout << "  Method:   " << (result->scanMethod.empty() ? "unknown" : result->scanMethod) << "\n";
                 std::cout << "  Vendor:   " << (result->vendor.empty() ? "(none)" : result->vendor) << "\n";

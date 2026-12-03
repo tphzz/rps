@@ -39,15 +39,23 @@ from rps_client_gui.graph.dialogs import (
     QuickChainDialog,
 )
 from rps_client_gui.models import (
+    PLUGIN_CATEGORY_FILTERS,
+    PLUGIN_LATENCY_FILTERS,
     GraphDetailModel,
     GraphSummary,
     NodeModel,
     PluginEntry,
     format_latency,
+    format_plugin_latency,
+    format_plugin_version,
+    plugin_matches_category,
+    plugin_matches_latency,
 )
 from rps_client_gui.theme import mono_font
 from rps_client_gui.widgets.audio_bar import AudioHarnessWidget
+from rps_client_gui.widgets.export_dialog import export_plugins_dialog
 from rps_client_gui.widgets.inspector_dock import InspectorWidget
+from rps_client_gui.widgets.vendor_filter_combo import VendorFilterCombo
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +111,7 @@ class GraphWorkbenchTab(QWidget):
         super().__init__(parent)
         self.backend = backend
         self._plugins: list[PluginEntry] = []
+        self._filtered_plugins: list[PluginEntry] = []
         self._graphs: list[GraphSummary] = []
         self._current_graph_id: str | None = None
         self._current_detail: GraphDetailModel | None = None
@@ -291,17 +300,43 @@ class GraphWorkbenchTab(QWidget):
         self.dsp_palette.itemDoubleClicked.connect(self._on_dsp_double_click)
         pal_layout.addWidget(self.dsp_palette)
 
-        pal_layout.addWidget(QLabel("Scanned Plugins (drag or double-click):"))
-        pf_row = QHBoxLayout()
+        pal_hdr = QHBoxLayout()
+        pal_hdr.addWidget(QLabel("Scanned Plugins (drag or double-click):"))
+        pal_hdr.addStretch()
+        self.pal_export_btn = QPushButton("Export XLSX…")
+        self.pal_export_btn.setToolTip(
+            "Export the currently filtered Scanned Plugins list to Excel (.xlsx) or CSV with all SQLite metadata and measured latency"
+        )
+        self.pal_export_btn.clicked.connect(self._export_filtered_palette)
+        pal_hdr.addWidget(self.pal_export_btn)
+        pal_layout.addLayout(pal_hdr)
         self.pal_search = QLineEdit()
-        self.pal_search.setPlaceholderText("Filter VST3/CLAP…")
+        self.pal_search.setPlaceholderText("Filter name, developer, version…")
         self.pal_search.textChanged.connect(self._render_plugin_palette)
-        pf_row.addWidget(self.pal_search, stretch=1)
+        pal_layout.addWidget(self.pal_search)
+
+        pf_row = QHBoxLayout()
         self.pal_fmt = QComboBox()
         self.pal_fmt.addItems(["All", "vst3", "clap"])
         self.pal_fmt.currentTextChanged.connect(self._render_plugin_palette)
         pf_row.addWidget(self.pal_fmt)
+        self.pal_cat = QComboBox()
+        for key, label in PLUGIN_CATEGORY_FILTERS:
+            self.pal_cat.addItem(label, key)
+        self.pal_cat.currentIndexChanged.connect(self._render_plugin_palette)
+        pf_row.addWidget(self.pal_cat, stretch=1)
         pal_layout.addLayout(pf_row)
+
+        pf_row2 = QHBoxLayout()
+        self.pal_vendor = VendorFilterCombo(min_contents_length=10)
+        self.pal_vendor.vendorChanged.connect(self._render_plugin_palette)
+        pf_row2.addWidget(self.pal_vendor, stretch=1)
+        self.pal_latency = QComboBox()
+        for key, label in PLUGIN_LATENCY_FILTERS:
+            self.pal_latency.addItem(label, key)
+        self.pal_latency.currentIndexChanged.connect(self._render_plugin_palette)
+        pf_row2.addWidget(self.pal_latency, stretch=1)
+        pal_layout.addLayout(pf_row2)
 
         self.plugin_palette = _DraggablePaletteList()
         self.plugin_palette.itemDoubleClicked.connect(self._on_plugin_double_click)
@@ -481,24 +516,96 @@ class GraphWorkbenchTab(QWidget):
 
     def _on_plugins_updated(self, plugins: list[PluginEntry]) -> None:
         self._plugins = [p for p in plugins if p.format.lower() in ("vst3", "clap")]
+        self.pal_vendor.populate_vendors(self._plugins)
         self._render_plugin_palette()
+        if self._current_detail is not None and self._enrich_detail_plugin_names(self._current_detail):
+            self.scene.load_graph(self._current_detail, reset_positions=False)
+            self.inspector.set_graph(self._current_detail)
+
+    def _export_filtered_palette(self) -> None:
+        export_plugins_dialog(
+            self,
+            self._filtered_plugins,
+            suggested_filename="rps_plugins_filtered.xlsx",
+            on_log=self.backend.log_message.emit,
+        )
+
+    def _enrich_detail_plugin_names(self, detail: GraphDetailModel) -> bool:
+        """Populate friendly plugin names on graph nodes (essential for multi-class WaveShells)."""
+        if not self._plugins:
+            return False
+        by_key = {p.identity_key: p.name for p in self._plugins}
+        by_path: dict[str, str] = {}
+        for p in self._plugins:
+            by_path.setdefault(p.path, p.name)
+        changed = False
+        for node in detail.nodes:
+            if node.node_type != "plugin" or not node.plugin_path:
+                continue
+            resolved = ""
+            if node.plugin_uid:
+                resolved = by_key.get((node.plugin_path, node.plugin_uid.lower()), "")
+            if not resolved:
+                resolved = by_path.get(node.plugin_path, "")
+            if resolved and node.plugin_name != resolved:
+                node.plugin_name = resolved
+                changed = True
+        return changed
 
     def _render_plugin_palette(self) -> None:
         q = self.pal_search.text().strip().lower()
         fmt_f = self.pal_fmt.currentText()
+        cat_f = str(self.pal_cat.currentData() or "all")
+        lat_f = str(self.pal_latency.currentData() or "all")
         self.plugin_palette.clear()
+        filtered: list[PluginEntry] = []
         for p in self._plugins:
             if fmt_f != "All" and p.format.lower() != fmt_f.lower():
                 continue
-            if q and q not in p.name.lower() and q not in p.vendor.lower() and q not in p.path.lower():
+            if not plugin_matches_category(p.category, cat_f):
                 continue
-            it = QListWidgetItem(f"[{p.format.upper()}] {p.name}")
-            it.setToolTip(f"{p.name} ({p.vendor})\n{p.path}")
+            if not self.pal_vendor.matches(p.vendor):
+                continue
+            if not plugin_matches_latency(p.latency_samples, lat_f, p.latency_sample_rate):
+                continue
+            if (
+                q
+                and q not in p.name.lower()
+                and q not in p.vendor.lower()
+                and q not in p.version.lower()
+                and q not in p.category.lower()
+                and q not in p.path.lower()
+            ):
+                continue
+            filtered.append(p)
+            ver = format_plugin_version(p.version)
+            ver_part = f" {ver}" if ver else ""
+            lat_part = (
+                f" [{format_plugin_latency(p.latency_samples, p.latency_sample_rate, compact=True)}]"
+                if p.latency_samples >= 0
+                else ""
+            )
+            it = QListWidgetItem(f"[{p.format.upper()}] {p.name}{ver_part}{lat_part}")
+            tip = f"{p.name}{ver_part} ({p.vendor})"
+            if p.category:
+                tip += f"\nCategory: {p.category}"
+            tip += f"\nLatency: {format_plugin_latency(p.latency_samples, p.latency_sample_rate)}"
+            if p.uid:
+                tip += f"\nUID: {p.uid}"
+            tip += f"\n{p.path}"
+            it.setToolTip(tip)
             it.setData(
                 Qt.ItemDataRole.UserRole,
-                {"kind": "plugin", "plugin_path": p.path, "format": p.format, "name": p.name},
+                {
+                    "kind": "plugin",
+                    "plugin_path": p.path,
+                    "format": p.format,
+                    "name": p.name,
+                    "plugin_uid": p.uid,
+                },
             )
             self.plugin_palette.addItem(it)
+        self._filtered_plugins = filtered
 
     def _on_graphs_updated(self, graphs: list[GraphSummary]) -> None:
         self._graphs = list(graphs)
@@ -549,6 +656,7 @@ class GraphWorkbenchTab(QWidget):
         def _done(detail: GraphDetailModel) -> None:
             if detail.graph_id != self._current_graph_id:
                 return
+            self._enrich_detail_plugin_names(detail)
             is_new = self._current_detail is None or self._current_detail.graph_id != detail.graph_id
             self._current_detail = detail
             self.scene.set_open_gui_nodes(self._open_gui_nodes)
@@ -584,8 +692,36 @@ class GraphWorkbenchTab(QWidget):
             self.activate_btn.style().polish(self.activate_btn)
             if fit_if_new or is_new:
                 self.view.fit_graph()
+            self._sync_learned_latencies(detail)
 
         self.backend.fetch_graph_detail(gid, preview_strategy=preview, on_done=_done)
+
+    def _sync_learned_latencies(self, detail: GraphDetailModel) -> None:
+        if detail.state != "active" or not self._plugins:
+            return
+        by_key = {p.identity_key: p for p in self._plugins}
+        by_path: dict[str, PluginEntry] = {}
+        for p in self._plugins:
+            by_path.setdefault(p.path, p)
+        changed = False
+        for node in detail.nodes:
+            if node.node_type != "plugin" or not node.plugin_path:
+                continue
+            entry = (
+                by_key.get((node.plugin_path, node.plugin_uid.lower()))
+                if node.plugin_uid
+                else by_path.get(node.plugin_path)
+            )
+            if entry is not None and (
+                entry.latency_samples != node.latency_samples
+                or entry.latency_sample_rate != detail.sample_rate
+            ):
+                entry.latency_samples = node.latency_samples
+                entry.latency_sample_rate = detail.sample_rate
+                changed = True
+        if changed:
+            self._render_plugin_palette()
+            self.backend.refresh_plugins()
 
     @staticmethod
     def _telemetry_signature(d: GraphDetailModel | None) -> tuple | None:
@@ -623,11 +759,13 @@ class GraphWorkbenchTab(QWidget):
                 return
             if self._telemetry_signature(detail) == self._telemetry_signature(self._current_detail):
                 return
+            self._enrich_detail_plugin_names(detail)
             self._current_detail = detail
             self.scene.set_open_gui_nodes(self._open_gui_nodes)
             self.scene.load_graph(detail, reset_positions=False)
             self.inspector.set_graph(detail)
             self._update_banner(detail)
+            self._sync_learned_latencies(detail)
 
         def _err(_msg: str) -> None:
             self._poll_in_flight = False
@@ -891,7 +1029,7 @@ class GraphWorkbenchTab(QWidget):
                 format=payload["format"],
                 path=payload["plugin_path"],
                 name=payload.get("name", os.path.basename(payload["plugin_path"])),
-                uid="",
+                uid=payload.get("plugin_uid", ""),
                 vendor="",
                 version="",
                 category="",
@@ -927,7 +1065,7 @@ class GraphWorkbenchTab(QWidget):
             return
         gid = self._current_graph_id
         assert gid is not None
-        stem = os.path.splitext(os.path.basename(plugin.path))[0]
+        stem = plugin.name or os.path.splitext(os.path.basename(plugin.path))[0]
         node_id = self._next_node_id(stem)
         if scene_pos is not None:
             self.scene.record_drop_position(node_id, scene_pos)
@@ -941,6 +1079,7 @@ class GraphWorkbenchTab(QWidget):
                 "plugin",
                 plugin_path=plugin.path,
                 plugin_format=plugin.format,
+                plugin_uid=plugin.uid,
                 plugin_io_layout=stereo,
             )
 

@@ -315,25 +315,24 @@ Plugins frequently hang during cleanup (`DLL_PROCESS_DETACH` on Windows, `dlclos
 - **Scanner side**: Uses `TerminateProcess(GetCurrentProcess(), 0)` on Windows to skip `DLL_PROCESS_DETACH`. Uses `_exit(0)` on POSIX.
 - **Engine side**: After receiving the scan result, immediately calls `terminate()` on the child process. No grace period.
 
-### 6.4 Incremental Scanning
+### 6.4 Incremental Scanning & Latency Probing
 
-- Default mode. Loads caches from `plugins`, `plugins_skipped`, and `plugins_blocked` tables.
-- Compares file modification time (`mtime`) against cached values.
-- Only new or changed plugins are dispatched for scanning.
-- Stale entries (plugins that no longer exist on disk) are automatically pruned.
-- Format-aware: scanning `--formats vst3` never touches AAX or CLAP data.
+- **`incremental`** (default): Loads caches from `plugins`, `plugins_skipped`, and `plugins_blocked` tables, compares file modification time (`mtime`), prunes stale entries, and dispatches only new or changed plugins. Format-aware: scanning `--formats vst3` never touches AAX or CLAP data.
+- **`scan-latencies` / `scan-latencies-all`**: Probes default audio latency at 48 kHz in crash-isolated `rps-pluginscanner` workers for already-scanned VST3 and CLAP plugins (unknown-only vs. all), expanding every individual audio class inside multi-plugin bundles (`vst3_classes` / `clap_plugins`) and passing `plugin_uid` via `ScanCommand` (`--plugin-uid`). Each worker activates audio buses, runs one silent 512-sample block to catch lazy latency computation, and updates per-UID latency (`vst3_classes`, `clap_plugins`, and `plugins`) without touching plugin metadata or `plugins_blocked` / `plugins_skipped`.
+- **Runtime latency learning**: Whenever `rps-server` hosts a plugin in Single-Plugin Host (`AudioReady` via `SharedAudioRing::publishLatency()`) or an active Graph (`GetGraphDetail`), the observed latency and sample rate are persisted back to SQLite keyed by `(path, plugin_uid)` and preserved across subsequent metadata scans.
 
 ### 6.5 Database Design
 
-SQLite with **WAL journal mode** and **explicit transactions**. Without explicit transactions, a plugin with 2000+ parameters takes 30–50 seconds to persist. With them: under 50ms.
+SQLite with **WAL journal mode** and **explicit transactions**. Without explicit transactions, a plugin with 2000+ parameters takes 30–50 seconds to persist. With them: under 50ms. The `plugins` table remains strictly 1-row-per-file (`path UNIQUE`) so incremental mtime caching and `vstscannermaster` XML export stay unchanged, while multi-plugin bundles expand via `vst3_classes` and `clap_plugins` at query time (`ListPlugins`).
 
 | Table | Purpose |
 |-------|---------|
-| `plugins` | Main scan results (one row per plugin) |
+| `plugins` | Main scan results (one row per plugin file, including `version`, `category`, `latency_samples`, and `latency_sample_rate`) |
 | `parameters` | Plugin parameters (1:N) |
 | `aax_plugins` | AAX-specific variant data |
-| `vst3_classes` | VST3 multi-class entries |
+| `vst3_classes` | VST3 multi-class entries (including per-class `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate`) |
 | `vst3_compat_uids` | VST3 compatibility UIDs |
+| `clap_plugins` | CLAP multi-plugin bundle entries (including per-plugin `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate`) |
 | `plugins_skipped` | Non-scannable plugins (empty bundles, etc.) |
 | `plugins_blocked` | Plugins that exhausted retries |
 
@@ -354,7 +353,7 @@ Both implement the shared `IPluginGuiHost` interface from `libs/rps-gui/`:
 
 ```cpp
 class IPluginGuiHost {
-    virtual void loadPlugin(const fs::path& path) = 0;
+    virtual void loadPlugin(const fs::path& path, const std::string& pluginUid = "") = 0;
     virtual std::optional<AudioBusLayout> setupAudioProcessing(
         uint32_t sampleRate, uint32_t blockSize, uint32_t channels) = 0;
     virtual void processAudioBlock(
@@ -364,6 +363,8 @@ class IPluginGuiHost {
     // ... GUI, presets, state, parameters
 };
 ```
+
+Multi-plugin bundles (such as Waves WaveShell VST3 shells or multi-plugin CLAP binaries) are addressed by passing an optional `plugin_uid` alongside `plugin_path` across single-plugin RPCs (`--plugin-uid` in `rps-pluginhost`, keyed by `path#uid` in `GuiSessionManager`) and graph nodes (`PluginNodeConfig::pluginUid`, serialized as `"pluginUid"` in graph JSON). When `plugin_uid` is empty, hosts fall back to the first audio processor class / descriptor for full backward compatibility.
 
 ### 7.2 GUI Shell
 

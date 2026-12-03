@@ -72,6 +72,7 @@ struct OutputNodeConfig {
 struct PluginNodeConfig {
     std::string pluginPath;         // Filesystem path to the plugin binary
     std::string format;             // "vst3", "clap", etc.
+    std::string pluginUid = {};     // Optional sub-plugin UID for multi-plugin bundles (e.g. WaveShell)
 };
 
 /// Configuration for a MixerNode.

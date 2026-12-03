@@ -89,6 +89,9 @@ int main(int argc, char* argv[]) {
         ("plugin-path,p", po::value<std::string>(), "Path to plugin to scan")
         ("rosetta-file", po::value<std::string>(), "Output ScanResult to temp file (bypass MQ)")
         ("format", po::value<std::string>(), "Plugin format (for rosetta fallback)")
+        ("probe-latency", "Probe default audio processing latency instead of full metadata scan")
+        ("latency-sample-rate", po::value<uint32_t>()->default_value(48000), "Sample rate in Hz for latency probe")
+        ("plugin-uid", po::value<std::string>()->default_value(""), "Optional sub-plugin UID for multi-plugin bundles")
         ("worker-id,w", po::value<int>()->default_value(0), "Worker ID (for log file naming)");
         
     po::variables_map vm;
@@ -123,6 +126,10 @@ int main(int argc, char* argv[]) {
     std::string pluginPathStr = vm.count("plugin-path") ? vm["plugin-path"].as<std::string>() : "unknown";
     std::string rosettaFile = vm.count("rosetta-file") ? vm["rosetta-file"].as<std::string>() : "";
     std::string reqFormat = vm.count("format") ? vm["format"].as<std::string>() : "";
+    bool probeLatency = vm.count("probe-latency") > 0;
+    uint32_t latencySampleRate = vm["latency-sample-rate"].as<uint32_t>();
+    if (latencySampleRate == 0) latencySampleRate = 48000;
+    std::string pluginUid = vm["plugin-uid"].as<std::string>();
 
     fs::path pluginPath(pluginPathStr);
 
@@ -146,6 +153,15 @@ int main(int argc, char* argv[]) {
             reqFormat = scanCmd.format();
             pluginPathStr = scanCmd.plugin_path();
             pluginPath = boost::filesystem::path(pluginPathStr);
+            if (scanCmd.probe_latency()) {
+                probeLatency = true;
+                if (scanCmd.latency_sample_rate() > 0) {
+                    latencySampleRate = scanCmd.latency_sample_rate();
+                }
+            }
+            if (!scanCmd.plugin_uid().empty()) {
+                pluginUid = scanCmd.plugin_uid();
+            }
         }
 
         spdlog::info("{}: Finding {} scanner...", pluginPath.filename().string(), reqFormat);
@@ -217,41 +233,64 @@ int main(int argc, char* argv[]) {
         }
         // -----------------------------
 
-        // 5. Execute Scan
-        spdlog::info("{}: Starting scan with {} scanner...",
-                     pluginPath.filename().string(), activeScanner->getFormatName());
+        // 5. Execute Scan (or Latency Probe)
+        spdlog::info("{}: Starting {} with {} scanner...",
+                     pluginPath.filename().string(),
+                     probeLatency ? "latency probe" : "scan",
+                     activeScanner->getFormatName());
         if (activeScanner) {
             try {
                 auto t0 = std::chrono::steady_clock::now();
-                auto result = activeScanner->scan(pluginPath, progressCb);
-                auto t1 = std::chrono::steady_clock::now();
-
-                auto scanMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-                spdlog::debug("{}: scan() returned in {}ms ({} params)",
-                              pluginPath.filename().string(), scanMs, result.parameters.size());
-
-                // Convert C++ struct → proto at the IPC boundary
                 rps::scanner::ScannerEvent evtMsg;
                 auto* pbRes = evtMsg.mutable_scan_result();
-                pbRes->set_name(result.name);
-                pbRes->set_vendor(result.vendor);
-                pbRes->set_version(result.version);
-                pbRes->set_uid(result.uid);
-                pbRes->set_description(result.description);
-                pbRes->set_url(result.url);
-                pbRes->set_category(result.category);
-                pbRes->set_format(result.format);
-                pbRes->set_scan_method(result.scanMethod);
-                pbRes->set_num_inputs(result.numInputs);
-                pbRes->set_num_outputs(result.numOutputs);
-                for (const auto& p : result.parameters) {
-                    auto* pp = pbRes->add_parameters();
-                    pp->set_id(p.id);
-                    pp->set_name(p.name);
-                    pp->set_default_value(p.defaultValue);
-                }
-                for (const auto& [k, v] : result.extraData) {
-                    (*pbRes->mutable_extra_data())[k] = v;
+                if (probeLatency) {
+                    std::string probedName;
+                    int32_t lat = activeScanner->probeLatency(pluginPath, latencySampleRate, progressCb, pluginUid, &probedName);
+                    auto t1 = std::chrono::steady_clock::now();
+                    auto scanMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+                    spdlog::debug("{}: probeLatency(uid={}) returned {} samples @ {}Hz in {}ms",
+                                  pluginPath.filename().string(), pluginUid, lat, latencySampleRate, scanMs);
+                    pbRes->set_format(reqFormat);
+                    pbRes->set_name(probedName.empty() ? pluginPath.stem().string() : probedName);
+                    pbRes->set_uid(pluginUid);
+                    pbRes->set_scan_method("latency-probe");
+                    pbRes->set_has_latency(lat >= 0);
+                    pbRes->set_latency_samples(lat);
+                    pbRes->set_latency_sample_rate(latencySampleRate);
+                } else {
+                    auto result = activeScanner->scan(pluginPath, progressCb);
+                    auto t1 = std::chrono::steady_clock::now();
+
+                    auto scanMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+                    spdlog::debug("{}: scan() returned in {}ms ({} params)",
+                                  pluginPath.filename().string(), scanMs, result.parameters.size());
+
+                    // Convert C++ struct → proto at the IPC boundary
+                    pbRes->set_name(result.name);
+                    pbRes->set_vendor(result.vendor);
+                    pbRes->set_version(result.version);
+                    pbRes->set_uid(result.uid);
+                    pbRes->set_description(result.description);
+                    pbRes->set_url(result.url);
+                    pbRes->set_category(result.category);
+                    pbRes->set_format(result.format);
+                    pbRes->set_scan_method(result.scanMethod);
+                    pbRes->set_num_inputs(result.numInputs);
+                    pbRes->set_num_outputs(result.numOutputs);
+                    if (result.latencySamples >= 0) {
+                        pbRes->set_has_latency(true);
+                        pbRes->set_latency_samples(result.latencySamples);
+                        pbRes->set_latency_sample_rate(result.latencySampleRate);
+                    }
+                    for (const auto& p : result.parameters) {
+                        auto* pp = pbRes->add_parameters();
+                        pp->set_id(p.id);
+                        pp->set_name(p.name);
+                        pp->set_default_value(p.defaultValue);
+                    }
+                    for (const auto& [k, v] : result.extraData) {
+                        (*pbRes->mutable_extra_data())[k] = v;
+                    }
                 }
 
                 auto t2 = std::chrono::steady_clock::now();

@@ -744,7 +744,11 @@ class AudioHarnessWidget(QWidget):
                                 target["graph_id"], _paced(), audio_device=device
                             )
                         else:
-                            resp_iter = client.stream_audio(target["plugin_path"], _paced())
+                            resp_iter = client.stream_audio(
+                                target["plugin_path"],
+                                _paced(),
+                                plugin_uid=target.get("plugin_uid", ""),
+                            )
 
                         for out_msg in resp_iter:
                             if self._stop_event.is_set():
@@ -887,7 +891,11 @@ class AudioHarnessWidget(QWidget):
                     if target["mode"] == "graph":
                         resp_iter = client.stream_graph_audio(target["graph_id"], _gen(), audio_device="")
                     else:
-                        resp_iter = client.stream_audio(target["plugin_path"], _gen())
+                        resp_iter = client.stream_audio(
+                            target["plugin_path"],
+                            _gen(),
+                            plugin_uid=target.get("plugin_uid", ""),
+                        )
                     for out_msg in resp_iter:
                         out_parts.append(out_msg.audio_data)
 

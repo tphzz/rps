@@ -456,6 +456,11 @@ bool ClapGuiHost::processAudioBlock(
     const std::vector<rps::gui::AutomationEvent>& /*automation*/)
 {
     if (!m_audioActive || !m_plugin) return false;
+    if (m_audioBlockSize == 0 || m_audioInputChannels == 0 || m_audioOutputChannels == 0) return false;
+
+    const uint32_t samples = std::min(numSamples, m_audioBlockSize);
+    const uint32_t copyInCh = std::min(numInputChannels, m_audioInputChannels);
+    const uint32_t copyOutCh = std::min(numOutputChannels, m_audioOutputChannels);
 
     // Register the audio thread on first call (for clap.thread-check)
     auto expected = std::thread::id{};
@@ -473,22 +478,27 @@ bool ClapGuiHost::processAudioBlock(
     }
 
     if (m_hostState->firstProcessCall) {
-        spdlog::info("processAudioBlock: first call in={} out={} bs={} ports={}/{}",
-                     numInputChannels, numOutputChannels, numSamples,
-                     m_numInputPorts, m_numOutputPorts);
+        spdlog::info("processAudioBlock: first call in={} out={} (plugin {}/{}) bs={} ports={}/{}",
+                     numInputChannels, numOutputChannels,
+                     m_audioInputChannels, m_audioOutputChannels,
+                     samples, m_numInputPorts, m_numOutputPorts);
     }
 
     // 1. De-interleave input
-    for (uint32_t s = 0; s < numSamples; ++s) {
-        for (uint32_t c = 0; c < numInputChannels; ++c) {
+    for (uint32_t s = 0; s < samples; ++s) {
+        for (uint32_t c = 0; c < copyInCh; ++c) {
             m_inputChannelBuffers[c][s] = input[s * numInputChannels + c];
         }
     }
+    for (uint32_t c = copyInCh; c < m_audioInputChannels; ++c) {
+        std::fill(m_inputChannelBuffers[c].begin(),
+                  m_inputChannelBuffers[c].begin() + samples, 0.0f);
+    }
 
-    // Clear output buffers
-    for (uint32_t c = 0; c < numOutputChannels; ++c) {
+    // Clear all negotiated output buffers
+    for (uint32_t c = 0; c < m_audioOutputChannels; ++c) {
         std::fill(m_outputChannelBuffers[c].begin(),
-                  m_outputChannelBuffers[c].begin() + numSamples, 0.0f);
+                  m_outputChannelBuffers[c].begin() + samples, 0.0f);
     }
 
     // 2. Set up CLAP audio buffers for ALL ports (main + sidechain etc.)
@@ -497,7 +507,7 @@ bool ClapGuiHost::processAudioBlock(
     clapInputs[0] = {};
     clapInputs[0].data32 = m_inputPtrs.data();
     clapInputs[0].data64 = nullptr;
-    clapInputs[0].channel_count = numInputChannels;
+    clapInputs[0].channel_count = m_audioInputChannels;
     clapInputs[0].latency = 0;
     clapInputs[0].constant_mask = 0;
     // Extra input ports (sidechain etc.) — silence buffers
@@ -514,7 +524,7 @@ bool ClapGuiHost::processAudioBlock(
     clapOutputs[0] = {};
     clapOutputs[0].data32 = m_outputPtrs.data();
     clapOutputs[0].data64 = nullptr;
-    clapOutputs[0].channel_count = numOutputChannels;
+    clapOutputs[0].channel_count = m_audioOutputChannels;
     clapOutputs[0].latency = 0;
     clapOutputs[0].constant_mask = 0;
     for (uint32_t p = 1; p < m_numOutputPorts; ++p) {
@@ -540,7 +550,7 @@ bool ClapGuiHost::processAudioBlock(
     // Per CLAP spec: transport=nullptr means "free running host, no transport events"
     clap_process_t process{};
     process.steady_time = -1;
-    process.frames_count = numSamples;
+    process.frames_count = samples;
     process.transport = nullptr;
     process.audio_inputs = clapInputs.data();
     process.audio_outputs = clapOutputs.data();
@@ -561,11 +571,18 @@ bool ClapGuiHost::processAudioBlock(
         return false;
     }
 
-    // 6. Re-interleave output
-    for (uint32_t s = 0; s < numSamples; ++s) {
-        for (uint32_t c = 0; c < numOutputChannels; ++c) {
+    // 6. Re-interleave output (zero any unmatched caller channels/frames)
+    for (uint32_t s = 0; s < samples; ++s) {
+        for (uint32_t c = 0; c < copyOutCh; ++c) {
             output[s * numOutputChannels + c] = m_outputChannelBuffers[c][s];
         }
+        for (uint32_t c = copyOutCh; c < numOutputChannels; ++c) {
+            output[s * numOutputChannels + c] = 0.0f;
+        }
+    }
+    if (samples < numSamples) {
+        std::fill(output + static_cast<size_t>(samples) * numOutputChannels,
+                  output + static_cast<size_t>(numSamples) * numOutputChannels, 0.0f);
     }
 
     return true;
@@ -725,8 +742,9 @@ void ClapGuiHost::onPluginRequestResize(uint32_t width, uint32_t height) {
 // ---------------------------------------------------------------------------
 // loadPlugin — headless plugin loading (no GUI)
 // ---------------------------------------------------------------------------
-void ClapGuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
-    spdlog::info("ClapGuiHost::loadPlugin({})", pluginPath.string());
+void ClapGuiHost::loadPlugin(const boost::filesystem::path& pluginPath,
+                             const std::string& pluginUid) {
+    spdlog::info("ClapGuiHost::loadPlugin({}, uid='{}')", pluginPath.string(), pluginUid);
 
     // 1. Load the CLAP DLL
     spdlog::info("  Step 1: Loading CLAP DLL...");
@@ -790,10 +808,24 @@ void ClapGuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
         throw std::runtime_error("CLAP library contains no plugins.");
     }
 
-    // 3. Get the first plugin descriptor
-    const auto* desc = factory->get_plugin_descriptor(factory, 0);
-    if (!desc) {
-        throw std::runtime_error("Failed to get CLAP plugin descriptor.");
+    // 3. Get the requested plugin descriptor by ID (or index 0 if empty)
+    const clap_plugin_descriptor* desc = nullptr;
+    if (!pluginUid.empty()) {
+        for (uint32_t i = 0; i < numPlugins; ++i) {
+            const auto* candidate = factory->get_plugin_descriptor(factory, i);
+            if (candidate && candidate->id && pluginUid == candidate->id) {
+                desc = candidate;
+                break;
+            }
+        }
+        if (!desc) {
+            throw std::runtime_error("CLAP plugin ID '" + pluginUid + "' not found in " + pluginPath.string());
+        }
+    } else {
+        desc = factory->get_plugin_descriptor(factory, 0);
+        if (!desc) {
+            throw std::runtime_error("Failed to get CLAP plugin descriptor.");
+        }
     }
 
     m_pluginName = desc->name ? desc->name : "Unknown Plugin";
@@ -854,12 +886,13 @@ void ClapGuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
 // ---------------------------------------------------------------------------
 // open — load plugin + create GUI (calls loadPlugin internally)
 // ---------------------------------------------------------------------------
-rps::gui::IPluginGuiHost::OpenResult ClapGuiHost::open(const boost::filesystem::path& pluginPath) {
-    spdlog::info("ClapGuiHost::open({})", pluginPath.string());
+rps::gui::IPluginGuiHost::OpenResult ClapGuiHost::open(const boost::filesystem::path& pluginPath,
+                                                        const std::string& pluginUid) {
+    spdlog::info("ClapGuiHost::open({}, uid='{}')", pluginPath.string(), pluginUid);
 
     // Load the plugin if not already loaded (headless-first flow calls loadPlugin first)
     if (!m_plugin) {
-        loadPlugin(pluginPath);
+        loadPlugin(pluginPath, pluginUid);
     }
 
     // 6. Query GUI extension

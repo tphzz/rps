@@ -330,6 +330,15 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
             scanArgs.push_back(job.pluginPath.string());
             scanArgs.push_back("--format");
             scanArgs.push_back(job.format);
+            if (job.probeLatency) {
+                scanArgs.push_back("--probe-latency");
+                scanArgs.push_back("--latency-sample-rate");
+                scanArgs.push_back(std::to_string(job.latencySampleRate));
+                if (!job.pluginUid.empty()) {
+                    scanArgs.push_back("--plugin-uid");
+                    scanArgs.push_back(job.pluginUid);
+                }
+            }
         } else {
             scanArgs.push_back("--ipc-id");
             scanArgs.push_back(ipcId);
@@ -431,6 +440,11 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
             scanCmd.set_plugin_path(job.pluginPath.string());
             scanCmd.set_format(job.format);
             scanCmd.set_requires_ui(false);
+            scanCmd.set_probe_latency(job.probeLatency);
+            scanCmd.set_latency_sample_rate(job.latencySampleRate);
+            if (!job.pluginUid.empty()) {
+                scanCmd.set_plugin_uid(job.pluginUid);
+            }
             
             if (!connection->sendProto(scanCmd)) {
                 std::string errMsg = "Failed to send ScanCommand";
@@ -516,6 +530,10 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                     res.scanMethod = pbRes.scan_method();
                     res.numInputs = pbRes.num_inputs();
                     res.numOutputs = pbRes.num_outputs();
+                    if (pbRes.has_latency()) {
+                        res.latencySamples = pbRes.latency_samples();
+                        res.latencySampleRate = pbRes.latency_sample_rate();
+                    }
                     for (const auto& pp : pbRes.parameters()) {
                         res.parameters.push_back({ pp.id(), pp.name(), pp.default_value() });
                     }
@@ -523,18 +541,38 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                         res.extraData[k] = v;
                     }
 
-                    if (m_observer) {
-                        m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Success, elapsedMs, &res, nullptr);
-                    }
-                    if (m_db) {
-                        auto dbT0 = std::chrono::steady_clock::now();
-                        m_db->upsertPluginResult(job.pluginPath, res, elapsedMs, fileMtime, fileHash, job.architecture);
-                        auto dbMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - dbT0).count();
-                        if (job.verbose) {
-                            std::cerr << "[Worker #" << workerId << " DBG] DB upsert: "
-                                      << dbMs << "ms (" << res.parameters.size() << " params)\n";
+                    if (job.probeLatency) {
+                        if (res.latencySamples >= 0) {
+                            if (m_db) {
+                                const std::string targetUid = !job.pluginUid.empty() ? job.pluginUid : res.uid;
+                                m_db->updatePluginLatency(pluginFullPath, res.latencySamples, res.latencySampleRate, targetUid);
+                            }
+                            if (m_observer) {
+                                m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Success, elapsedMs, &res, nullptr);
+                            }
+                            ++m_success;
+                        } else {
+                            std::string skipReason = "Format/plugin did not report audio latency";
+                            if (m_observer) {
+                                m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Skipped, elapsedMs, nullptr, &skipReason);
+                            }
+                            ++m_skipped;
                         }
+                    } else {
+                        if (m_observer) {
+                            m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Success, elapsedMs, &res, nullptr);
+                        }
+                        if (m_db) {
+                            auto dbT0 = std::chrono::steady_clock::now();
+                            m_db->upsertPluginResult(job.pluginPath, res, elapsedMs, fileMtime, fileHash, job.architecture);
+                            auto dbMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - dbT0).count();
+                            if (job.verbose) {
+                                std::cerr << "[Worker #" << workerId << " DBG] DB upsert: "
+                                          << dbMs << "ms (" << res.parameters.size() << " params)\n";
+                            }
+                        }
+                        ++m_success;
                     }
                     // Remove from failures list if this was a successful retry
                     {
@@ -544,7 +582,6 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                                 [&](const auto& f) { return f.first == pluginFullPath; }),
                             m_failures.end());
                     }
-                    ++m_success;
                     done = true;
                 }
                 else if (evt.has_error()) {
@@ -583,7 +620,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                         if (m_observer) {
                             m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Skipped, elapsedMs, nullptr, &errMsg);
                         }
-                        if (m_db) m_db->recordPluginSkip(job.pluginPath, job.format, pbErr.details(), fileMtime);
+                        if (m_db && !job.probeLatency) m_db->recordPluginSkip(job.pluginPath, job.format, pbErr.details(), fileMtime);
                         ++m_skipped;
                     } else if (!enqueueRetry(job, errMsg, workerId)) {
                         if (m_observer) {
@@ -593,7 +630,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                             m_observer->onWorkerStderrDump(workerId, pluginFullPath, stderrLines);
                             m_observer->onWorkerStdoutDump(workerId, pluginFullPath, stdoutLines);
                         }
-                        if (m_db) {
+                        if (m_db && !job.probeLatency) {
                             m_db->recordPluginFailure(job.pluginPath, errMsg, elapsedMs, fileMtime, fileHash);
                             m_db->recordPluginBlocked(job.pluginPath, job.format, errMsg, fileMtime);
                         }
@@ -634,7 +671,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                             m_observer->onWorkerStderrDump(workerId, pluginFullPath, stderrLines);
                             m_observer->onWorkerStdoutDump(workerId, pluginFullPath, stdoutLines);
                         }
-                        if (m_db) {
+                        if (m_db && !job.probeLatency) {
                             m_db->recordPluginFailure(job.pluginPath, errMsg, elapsedMs, fileMtime, fileHash);
                             m_db->recordPluginBlocked(job.pluginPath, job.format, errMsg, fileMtime);
                         }
@@ -654,7 +691,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                         m_observer->onWorkerStderrDump(workerId, pluginFullPath, stderrLines);
                         m_observer->onWorkerStdoutDump(workerId, pluginFullPath, stdoutLines);
                     }
-                    if (m_db) {
+                    if (m_db && !job.probeLatency) {
                         m_db->recordPluginFailure(job.pluginPath, errMsg, elapsedMs, fileMtime, fileHash);
                         m_db->recordPluginBlocked(job.pluginPath, job.format, errMsg, fileMtime);
                     }

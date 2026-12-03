@@ -1,6 +1,6 @@
 """gRPC client wrapper for the RPS service."""
 
-from typing import Iterator
+from collections.abc import Iterator
 
 import grpc
 
@@ -72,18 +72,21 @@ class RpsClient:
         )
         return list(response.plugins)
 
-    def open_plugin_gui(self, plugin_path: str, fmt: str) -> Iterator:
+    def open_plugin_gui(
+        self, plugin_path: str, fmt: str, plugin_uid: str = ""
+    ) -> Iterator:
         """Open a plugin's native GUI. Returns an iterator of PluginEvent."""
         request = rps_pb2.OpenPluginGuiRequest(
             plugin_path=plugin_path,
             format=fmt,
+            plugin_uid=plugin_uid,
         )
         return self._stub.OpenPluginGui(request)
 
     def open_plugin_gui_with_audio(
         self, plugin_path: str, fmt: str,
         sample_rate: int = 48000, block_size: int = 128, num_channels: int = 2,
-        audio_device: str = "",
+        audio_device: str = "", plugin_uid: str = "",
     ) -> Iterator:
         """Open a plugin's native GUI with audio processing enabled.
 
@@ -98,74 +101,95 @@ class RpsClient:
             block_size=block_size,
             num_channels=num_channels,
             audio_device=audio_device,
+            plugin_uid=plugin_uid,
         )
         return self._stub.OpenPluginGui(request)
 
-    def close_plugin_gui(self, plugin_path: str) -> rps_pb2.ClosePluginGuiResponse:
+    def close_plugin_gui(
+        self, plugin_path: str, plugin_uid: str = ""
+    ) -> rps_pb2.ClosePluginGuiResponse:
         """Close a currently open plugin GUI window (session stays alive)."""
         return self._stub.ClosePluginGui(
-            rps_pb2.ClosePluginGuiRequest(plugin_path=plugin_path)
+            rps_pb2.ClosePluginGuiRequest(plugin_path=plugin_path, plugin_uid=plugin_uid)
         )
 
-    def show_plugin_gui(self, plugin_path: str) -> rps_pb2.ShowPluginGuiResponse:
+    def show_plugin_gui(
+        self, plugin_path: str, plugin_uid: str = ""
+    ) -> rps_pb2.ShowPluginGuiResponse:
         """Show the GUI window for a headless plugin session."""
         return self._stub.ShowPluginGui(
-            rps_pb2.ShowPluginGuiRequest(plugin_path=plugin_path)
+            rps_pb2.ShowPluginGuiRequest(plugin_path=plugin_path, plugin_uid=plugin_uid)
         )
 
     def set_plugin_gui_always_on_top(
-        self, plugin_path: str, always_on_top: bool
+        self, plugin_path: str, always_on_top: bool, plugin_uid: str = ""
     ) -> rps_pb2.SetPluginGuiAlwaysOnTopResponse:
         """Toggle OS always-on-top floating state for an open plugin GUI window."""
         return self._stub.SetPluginGuiAlwaysOnTop(
             rps_pb2.SetPluginGuiAlwaysOnTopRequest(
-                plugin_path=plugin_path, always_on_top=always_on_top
+                plugin_path=plugin_path,
+                always_on_top=always_on_top,
+                plugin_uid=plugin_uid,
             )
         )
 
-    def close_plugin_session(self, plugin_path: str) -> rps_pb2.ClosePluginSessionResponse:
+    def close_plugin_session(
+        self, plugin_path: str, plugin_uid: str = ""
+    ) -> rps_pb2.ClosePluginSessionResponse:
         """Close the entire plugin session (terminates the host process)."""
         return self._stub.ClosePluginSession(
-            rps_pb2.ClosePluginSessionRequest(plugin_path=plugin_path)
+            rps_pb2.ClosePluginSessionRequest(plugin_path=plugin_path, plugin_uid=plugin_uid)
         )
 
-    def get_plugin_state(self, plugin_path: str) -> rps_pb2.GetPluginStateResponse:
+    def get_plugin_state(
+        self, plugin_path: str, plugin_uid: str = ""
+    ) -> rps_pb2.GetPluginStateResponse:
         """Get the complete state of a running plugin as an opaque binary blob."""
         return self._stub.GetPluginState(
-            rps_pb2.GetPluginStateRequest(plugin_path=plugin_path)
+            rps_pb2.GetPluginStateRequest(plugin_path=plugin_path, plugin_uid=plugin_uid)
         )
 
-    def set_plugin_state(self, plugin_path: str, state_data: bytes) -> rps_pb2.SetPluginStateResponse:
+    def set_plugin_state(
+        self, plugin_path: str, state_data: bytes, plugin_uid: str = ""
+    ) -> rps_pb2.SetPluginStateResponse:
         """Restore plugin state from a previously saved binary blob."""
         return self._stub.SetPluginState(
-            rps_pb2.SetPluginStateRequest(plugin_path=plugin_path, state_data=state_data)
+            rps_pb2.SetPluginStateRequest(
+                plugin_path=plugin_path, state_data=state_data, plugin_uid=plugin_uid
+            )
         )
 
-    def load_preset(self, plugin_path: str, preset_id: str) -> rps_pb2.LoadPresetResponse:
+    def load_preset(
+        self, plugin_path: str, preset_id: str, plugin_uid: str = ""
+    ) -> rps_pb2.LoadPresetResponse:
         """Load a preset by its id on a running plugin GUI."""
         return self._stub.LoadPreset(
-            rps_pb2.LoadPresetRequest(plugin_path=plugin_path, preset_id=preset_id)
+            rps_pb2.LoadPresetRequest(
+                plugin_path=plugin_path, preset_id=preset_id, plugin_uid=plugin_uid
+            )
         )
 
-    def stream_audio(self, plugin_path: str, input_blocks: Iterator):
+    def stream_audio(
+        self, plugin_path: str, input_blocks: Iterator, plugin_uid: str = ""
+    ):
         """Open a bidirectional audio stream through a hosted plugin.
 
         Args:
             plugin_path: The plugin path (must have an active audio GUI session).
             input_blocks: Iterator of raw audio block bytes (interleaved float32).
+            plugin_uid: Optional sub-plugin UID for multi-plugin bundles.
 
         Returns:
             Iterator of AudioOutputBlock messages from the server.
         """
         def _generate():
-            seq = 0
-            for block_bytes in input_blocks:
+            for seq, block_bytes in enumerate(input_blocks):
                 yield rps_pb2.AudioInputBlock(
                     plugin_path=plugin_path if seq == 0 else "",
+                    plugin_uid=plugin_uid if seq == 0 else "",
                     audio_data=block_bytes,
                     sequence=seq,
                 )
-                seq += 1
 
         return self._stub.StreamAudio(_generate())
 
@@ -182,8 +206,7 @@ class RpsClient:
             Iterator of AudioOutputBlock messages from the server.
         """
         def _generate():
-            seq = 0
-            for block_bytes in input_blocks:
+            for seq, block_bytes in enumerate(input_blocks):
                 msg = rps_pb2.AudioInputBlock(
                     graph_id=graph_id if seq == 0 else "",
                     audio_data=block_bytes,
@@ -192,7 +215,6 @@ class RpsClient:
                 if seq == 0 and audio_device:
                     msg.audio_device = audio_device
                 yield msg
-                seq += 1
 
         return self._stub.StreamAudio(_generate())
 
@@ -306,7 +328,9 @@ class RpsClient:
         """
         entries = [
             rps_pb2.ChainPluginEntry(
-                plugin_path=p["plugin_path"], format=p["format"],
+                plugin_path=p["plugin_path"],
+                format=p["format"],
+                plugin_uid=p.get("plugin_uid", ""),
             )
             for p in plugins
         ]

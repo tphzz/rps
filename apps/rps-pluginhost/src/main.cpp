@@ -30,10 +30,13 @@ static LONG WINAPI crashHandler(EXCEPTION_POINTERS* exInfo) {
 
     spdlog::error("*** UNHANDLED EXCEPTION: code=0x{:08X} addr={:p} module={} ***",
                   code, addr, moduleName);
+    fprintf(stderr, "*** UNHANDLED EXCEPTION: code=0x%08lX addr=%p module=%s ***\n",
+            code, addr, moduleName);
 
     void* stack[30];
     USHORT frames = CaptureStackBackTrace(0, 30, stack, nullptr);
     spdlog::error("Stack trace ({} frames):", frames);
+    fprintf(stderr, "Stack trace (%u frames):\n", static_cast<unsigned>(frames));
     for (USHORT i = 0; i < frames; i++) {
         HMODULE frameModule = nullptr;
         char frameModName[MAX_PATH] = "?";
@@ -47,11 +50,12 @@ static LONG WINAPI crashHandler(EXCEPTION_POINTERS* exInfo) {
         DWORD_PTR offset = frameModule ?
             (reinterpret_cast<DWORD_PTR>(stack[i]) - reinterpret_cast<DWORD_PTR>(frameModule)) : 0;
         spdlog::error("  [{}] {:p} {}+0x{:X}", i, stack[i], frameModName, offset);
+        fprintf(stderr, "  [%u] %p %s+0x%llX\n",
+                static_cast<unsigned>(i), stack[i], frameModName,
+                static_cast<unsigned long long>(offset));
     }
 
     spdlog::default_logger()->flush();
-    fprintf(stderr, "*** UNHANDLED EXCEPTION: code=0x%08lX addr=%p module=%s ***\n",
-            code, addr, moduleName);
     fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -112,22 +116,35 @@ int main(int argc, char* argv[]) {
     if (isGraphMode(argc, argv)) {
         int result = 0;
 #ifdef _WIN32
-        // Top-level SEH to catch crashes in VST3 COM static destructors during teardown.
-        // Some VST3 plugins crash in global destructors when the module unloads.
+        // Top-level SEH to catch crashes in VST3 COM static destructors during teardown
+        // while preserving full crash diagnostics and non-zero exit codes for runtime crashes.
         // Use function-pointer pattern to avoid C2712 (no C++ objects in __try).
-        struct GraphCtx { int argc; char** argv; int* result; };
+        struct GraphCtx {
+            int argc;
+            char** argv;
+            int* result;
+            bool workerCompleted;
+            DWORD sehCode;
+        };
         struct SehGuardMain {
             typedef void (*Fn)(void*);
-            static bool call(Fn fn, void* ctx) {
+            static LONG filter(EXCEPTION_POINTERS* ep, GraphCtx* ctx) {
+                ctx->sehCode = ep->ExceptionRecord->ExceptionCode;
+                if (!ctx->workerCompleted) {
+                    crashHandler(ep);
+                }
+                return EXCEPTION_EXECUTE_HANDLER;
+            }
+            static bool call(Fn fn, GraphCtx* ctx) {
                 __try {
                     fn(ctx);
                     return true;
-                } __except(EXCEPTION_EXECUTE_HANDLER) {
+                } __except(filter(GetExceptionInformation(), ctx)) {
                     return false;
                 }
             }
         };
-        GraphCtx gctx{argc, argv, &result};
+        GraphCtx gctx{argc, argv, &result, false, 0};
         bool sehOk = SehGuardMain::call([](void* p) {
             auto* ctx = static_cast<GraphCtx*>(p);
             *ctx->result = rps::coordinator::GraphWorkerMain::run(ctx->argc, ctx->argv,
@@ -136,11 +153,19 @@ int main(int argc, char* argv[]) {
                     if (format == "clap") return std::make_unique<rps::scanner::ClapGuiHost>();
                     return nullptr;
                 });
+            ctx->workerCompleted = true;
             CoUninitialize();
         }, &gctx);
         if (!sehOk) {
-            // Silently swallow teardown crashes — the graph worker already completed.
-            spdlog::warn("Caught SEH exception during graph mode shutdown (suppressed)");
+            if (gctx.workerCompleted) {
+                // Suppress post-run COM/static teardown crashes — the graph worker already completed.
+                spdlog::warn("Caught SEH exception 0x{:08X} during graph mode shutdown (suppressed)",
+                             gctx.sehCode);
+            } else {
+                spdlog::error("Graph worker aborted with unhandled SEH exception 0x{:08X}", gctx.sehCode);
+                spdlog::default_logger()->flush();
+                ExitProcess(static_cast<UINT>(gctx.sehCode != 0 ? gctx.sehCode : 1));
+            }
         }
 #else
             result = rps::coordinator::GraphWorkerMain::run(argc, argv,

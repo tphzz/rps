@@ -72,14 +72,18 @@ public:
     /// Load the plugin from disk WITHOUT creating a GUI.
     /// Sets up the plugin for audio processing, state, presets, etc.
     /// @param pluginPath Filesystem path to the plugin binary.
+    /// @param pluginUid Optional sub-plugin UID (VST3 32-char hex CID or CLAP ID) for multi-plugin bundles.
     /// @throws std::runtime_error on failure.
-    virtual void loadPlugin(const boost::filesystem::path& pluginPath) = 0;
+    virtual void loadPlugin(const boost::filesystem::path& pluginPath,
+                            const std::string& pluginUid = "") = 0;
 
     /// Load the plugin and prepare its GUI for display.
     /// @param pluginPath Filesystem path to the plugin binary.
+    /// @param pluginUid Optional sub-plugin UID for multi-plugin bundles.
     /// @return OpenResult with plugin name and initial GUI dimensions.
     /// @throws std::runtime_error on failure.
-    virtual OpenResult open(const boost::filesystem::path& pluginPath) = 0;
+    virtual OpenResult open(const boost::filesystem::path& pluginPath,
+                            const std::string& pluginUid = "") = 0;
 
     /// Run the GUI event loop. Blocks until the window is closed or requestClose() is called.
     /// @param closedCb Called with a reason string ("user", "host", "crash") when the loop exits.

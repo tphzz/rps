@@ -32,6 +32,29 @@ namespace rps::server {
 GuiSessionManager::GuiSessionManager(const std::string& hostBinDir)
     : m_hostBinDir(hostBinDir) {}
 
+std::string GuiSessionManager::makeSessionKey(const std::string& pluginPath,
+                                              const std::string& pluginUid) {
+    return pluginUid.empty() ? pluginPath : (pluginPath + "#" + pluginUid);
+}
+
+std::map<std::string, std::unique_ptr<GuiSessionManager::Session>>::iterator
+GuiSessionManager::findSessionLocked(const std::string& pluginPath,
+                                     const std::string& pluginUid) {
+    auto it = m_sessions.find(makeSessionKey(pluginPath, pluginUid));
+    if (it != m_sessions.end()) {
+        return it;
+    }
+    if (pluginUid.empty()) {
+        // Legacy fallback: match first active session sharing pluginPath
+        for (auto iter = m_sessions.begin(); iter != m_sessions.end(); ++iter) {
+            if (iter->second && iter->second->pluginPath == pluginPath) {
+                return iter;
+            }
+        }
+    }
+    return m_sessions.end();
+}
+
 boost::filesystem::path GuiSessionManager::resolveHostBinary(const std::string& format) const {
     // Validate format
     if (format != "clap" && format != "vst3") {
@@ -68,15 +91,17 @@ boost::filesystem::path GuiSessionManager::resolveHostBinary(const std::string& 
 
 void GuiSessionManager::openGui(const std::string& pluginPath, const std::string& format,
                                  grpc::ServerWriter<rps::v1::PluginEvent>* writer,
-                                 const AudioConfig& audioConfig) {
+                                 const AudioConfig& audioConfig,
+                                 const std::string& pluginUid) {
+    const std::string sessionKey = makeSessionKey(pluginPath, pluginUid);
     // Check if already open
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_sessions.count(pluginPath)) {
+        if (m_sessions.count(sessionKey)) {
             rps::v1::PluginEvent event;
             auto* err = event.mutable_gui_error();
             err->set_error("already_open");
-            err->set_details("Plugin GUI is already open for: " + pluginPath);
+            err->set_details("Plugin GUI is already open for: " + sessionKey);
             writer->Write(event);
             return;
         }
@@ -93,7 +118,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
         return;
     }
 
-    spdlog::info("Launching plugin host: {} for {}", hostBin.string(), pluginPath);
+    spdlog::info("Launching plugin host: {} for {} (uid='{}')", hostBin.string(), pluginPath, pluginUid);
 
     // Create shared memory for audio if requested
     std::unique_ptr<rps::audio::SharedAudioRing> audioRing;
@@ -116,6 +141,10 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
         "--plugin-path", pluginPath,
         "--format", format
     };
+    if (!pluginUid.empty()) {
+        spawnArgs.push_back("--plugin-uid");
+        spawnArgs.push_back(pluginUid);
+    }
     if (!shmName.empty()) {
         spawnArgs.push_back("--audio-shm");
         spawnArgs.push_back(shmName);
@@ -154,6 +183,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
     // Register the session
     auto session = std::make_unique<Session>();
     session->pluginPath = pluginPath;
+    session->pluginUid = pluginUid;
     session->format = format;
     session->shmName = shmName;
     session->audioRing = std::move(audioRing);
@@ -164,7 +194,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_sessions[pluginPath] = std::move(session);
+        m_sessions[sessionKey] = std::move(session);
     }
 
     // Wait for events from the worker via IPC and forward to gRPC
@@ -173,7 +203,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
         Session* currentSession = nullptr;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            auto it = m_sessions.find(pluginPath);
+            auto it = m_sessions.find(sessionKey);
             if (it == m_sessions.end()) break;
             currentSession = it->second.get();
         }
@@ -183,7 +213,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
         if (!currentSession->connection->receiveProto(evt, 500)) {
             // Check if process is still running
             std::lock_guard<std::mutex> lock(m_mutex);
-            auto it = m_sessions.find(pluginPath);
+            auto it = m_sessions.find(sessionKey);
             if (it == m_sessions.end()) break;
             if (!it->second->process->running()) {
                 // Process exited unexpectedly
@@ -219,9 +249,17 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
                 ready->set_block_size(hdr.blockSize);
                 ready->set_num_channels(hdr.numChannels);
                 ready->set_ring_blocks(hdr.ringBlocks);
-                ready->set_latency_samples(hdr.latencySamples);
+                uint32_t publishedLat = hdr.latencySamples;
+                uint32_t latGen = 0;
+                const bool hasPublished = currentSession->audioRing->readPublishedLatency(publishedLat, latGen);
+                const uint32_t effectiveLat = hasPublished ? publishedLat : hdr.latencySamples;
+                ready->set_latency_samples(effectiveLat);
                 writer->Write(audioEvent);
-                spdlog::info("AudioReady sent: shm={}", currentSession->shmName);
+                spdlog::info("AudioReady sent: shm={} (latency={} samples @ {}Hz)",
+                             currentSession->shmName, effectiveLat, hdr.sampleRate);
+                if (hasPublished && m_latencyLearnedCb) {
+                    m_latencyLearnedCb(pluginPath, pluginUid, effectiveLat, hdr.sampleRate);
+                }
             }
         } else if (evt.has_gui_opened()) {
             rps::v1::PluginEvent event;
@@ -295,7 +333,7 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
     // Clean up session
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_sessions.find(pluginPath);
+        auto it = m_sessions.find(sessionKey);
         if (it != m_sessions.end()) {
             if (it->second->process && it->second->process->running()) {
                 it->second->process->terminate();
@@ -306,9 +344,9 @@ void GuiSessionManager::openGui(const std::string& pluginPath, const std::string
     }
 }
 
-bool GuiSessionManager::closeGui(const std::string& pluginPath) {
+bool GuiSessionManager::closeGui(const std::string& pluginPath, const std::string& pluginUid) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sessions.find(pluginPath);
+    auto it = findSessionLocked(pluginPath, pluginUid);
     if (it == m_sessions.end()) {
         return false;
     }
@@ -321,9 +359,9 @@ bool GuiSessionManager::closeGui(const std::string& pluginPath) {
     return true;
 }
 
-bool GuiSessionManager::showGui(const std::string& pluginPath) {
+bool GuiSessionManager::showGui(const std::string& pluginPath, const std::string& pluginUid) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sessions.find(pluginPath);
+    auto it = findSessionLocked(pluginPath, pluginUid);
     if (it == m_sessions.end()) {
         return false;
     }
@@ -336,9 +374,10 @@ bool GuiSessionManager::showGui(const std::string& pluginPath) {
     return true;
 }
 
-bool GuiSessionManager::setGuiAlwaysOnTop(const std::string& pluginPath, bool alwaysOnTop) {
+bool GuiSessionManager::setGuiAlwaysOnTop(const std::string& pluginPath, bool alwaysOnTop,
+                                          const std::string& pluginUid) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sessions.find(pluginPath);
+    auto it = findSessionLocked(pluginPath, pluginUid);
     if (it == m_sessions.end()) {
         return false;
     }
@@ -350,9 +389,9 @@ bool GuiSessionManager::setGuiAlwaysOnTop(const std::string& pluginPath, bool al
     return true;
 }
 
-bool GuiSessionManager::closeSession(const std::string& pluginPath) {
+bool GuiSessionManager::closeSession(const std::string& pluginPath, const std::string& pluginUid) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sessions.find(pluginPath);
+    auto it = findSessionLocked(pluginPath, pluginUid);
     if (it == m_sessions.end()) {
         return false;
     }
@@ -388,16 +427,17 @@ void GuiSessionManager::closeAll() {
 }
 
 rps::host::GetStateResult GuiSessionManager::getState(const std::string& pluginPath,
-                                                      std::string* outFormat) {
+                                                      std::string* outFormat,
+                                                      const std::string& pluginUid) {
     std::future<rps::host::GetStateResult> future;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_sessions.find(pluginPath);
+        auto it = findSessionLocked(pluginPath, pluginUid);
         if (it == m_sessions.end()) {
             rps::host::GetStateResult errResp;
             errResp.set_success(false);
-            errResp.set_error("No active GUI session for: " + pluginPath);
+            errResp.set_error("No active GUI session for: " + makeSessionKey(pluginPath, pluginUid));
             return errResp;
         }
         auto* session = it->second.get();
@@ -430,16 +470,17 @@ rps::host::GetStateResult GuiSessionManager::getState(const std::string& pluginP
 }
 
 rps::host::SetStateResult GuiSessionManager::setState(const std::string& pluginPath,
-                                                       const std::string& stateData) {
+                                                       const std::string& stateData,
+                                                       const std::string& pluginUid) {
     std::future<rps::host::SetStateResult> future;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_sessions.find(pluginPath);
+        auto it = findSessionLocked(pluginPath, pluginUid);
         if (it == m_sessions.end()) {
             rps::host::SetStateResult errResp;
             errResp.set_success(false);
-            errResp.set_error("No active GUI session for: " + pluginPath);
+            errResp.set_error("No active GUI session for: " + makeSessionKey(pluginPath, pluginUid));
             return errResp;
         }
         auto* session = it->second.get();
@@ -469,16 +510,17 @@ rps::host::SetStateResult GuiSessionManager::setState(const std::string& pluginP
 }
 
 rps::host::LoadPresetResult GuiSessionManager::loadPreset(const std::string& pluginPath,
-                                                           const std::string& presetId) {
+                                                           const std::string& presetId,
+                                                           const std::string& pluginUid) {
     std::future<rps::host::LoadPresetResult> future;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_sessions.find(pluginPath);
+        auto it = findSessionLocked(pluginPath, pluginUid);
         if (it == m_sessions.end()) {
             rps::host::LoadPresetResult errResp;
             errResp.set_success(false);
-            errResp.set_error("No active GUI session for: " + pluginPath);
+            errResp.set_error("No active GUI session for: " + makeSessionKey(pluginPath, pluginUid));
             return errResp;
         }
         auto* session = it->second.get();
@@ -507,9 +549,10 @@ rps::host::LoadPresetResult GuiSessionManager::loadPreset(const std::string& plu
     return timeoutResp;
 }
 
-rps::audio::SharedAudioRing* GuiSessionManager::getAudioRing(const std::string& pluginPath) {
+rps::audio::SharedAudioRing* GuiSessionManager::getAudioRing(const std::string& pluginPath,
+                                                             const std::string& pluginUid) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_sessions.find(pluginPath);
+    auto it = findSessionLocked(pluginPath, pluginUid);
     if (it == m_sessions.end() || !it->second->audioRing) return nullptr;
     return it->second->audioRing.get();
 }

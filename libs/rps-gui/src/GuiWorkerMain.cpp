@@ -23,6 +23,7 @@
 #include <spdlog/spdlog.h>
 
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <chrono>
 #include <cstring>
@@ -360,6 +361,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
     po::options_description desc("Plugin GUI Host Worker");
     desc.add_options()
         ("plugin-path", po::value<std::string>(), "Path to plugin binary")
+        ("plugin-uid", po::value<std::string>()->default_value(""), "Optional sub-plugin UID for multi-plugin bundles")
         ("format", po::value<std::string>()->default_value("clap"), "Plugin format")
         ("audio-shm", po::value<std::string>(), "Shared memory segment name for audio processing")
         ("audio-device", po::value<std::string>(), "Audio device backend (e.g. sdl3)")
@@ -385,6 +387,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
     }
 
     const auto pluginPath = vm["plugin-path"].as<std::string>();
+    const auto pluginUid = vm["plugin-uid"].as<std::string>();
     const auto format = vm["format"].as<std::string>();
 
     // --- Redirect stdout to stderr BEFORE any plugin code runs ---
@@ -442,6 +445,13 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
     }
     spdlog::info("Pipe IPC connected");
 
+    // Serialize all outbound IPC writes across main thread and guiIpcThread
+    std::mutex ipcSendMutex;
+    auto sendEvent = [&](const rps::host::HostEvent& evt) {
+        std::lock_guard<std::mutex> lock(ipcSendMutex);
+        connection->sendProto(evt);
+    };
+
     // Initialize SDL3 — only audio subsystem if needed; VIDEO deferred to ShowGui
     const std::string audioDeviceBackend = vm.count("audio-device")
         ? vm["audio-device"].as<std::string>() : "";
@@ -472,36 +482,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
 
     try {
         // Load the plugin headlessly (no GUI, no window)
-        spdlog::info("Loading plugin (headless)...");
-        host->loadPlugin(boost::filesystem::path(pluginPath));
+        spdlog::info("Loading plugin (headless, uid='{}')...", pluginUid);
+        host->loadPlugin(boost::filesystem::path(pluginPath), pluginUid);
         spdlog::info("Plugin loaded: '{}'", host->getPluginName());
 
-        // Send PluginLoadedEvent
-        rps::host::HostEvent loadedEvt;
-        auto* loaded = loadedEvt.mutable_plugin_loaded();
-        loaded->set_plugin_name(host->getPluginName());
-        loaded->set_has_gui(true);
-        connection->sendProto(loadedEvt);
-
-        // Query and send full parameter list
-        auto params = host->getParameters();
-        if (params.parameters_size() > 0) {
-            spdlog::info("Sending ParameterList ({} params)", params.parameters_size());
-            rps::host::HostEvent paramEvt;
-            *paramEvt.mutable_parameter_list() = std::move(params);
-            connection->sendProto(paramEvt);
-        }
-
-        // Query and send preset list
-        auto presets = host->getPresets();
-        if (presets.presets_size() > 0) {
-            spdlog::info("Sending PresetList ({} presets)", presets.presets_size());
-            rps::host::HostEvent presetEvt;
-            *presetEvt.mutable_preset_list() = std::move(presets);
-            connection->sendProto(presetEvt);
-        }
-
-        // === Audio processing setup ===
+        // === Audio processing setup (before PluginLoadedEvent so AudioReady reports live latency) ===
         std::unique_ptr<rps::audio::SharedAudioRing> audioRing;
         bool guiActivated = false;  // Track GUI-only activation to prevent double-activate
         std::atomic<bool> audioShutdown{false};
@@ -530,8 +515,11 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
 
                 if (layoutOpt) {
                     audioLayout = *layoutOpt;
-                    spdlog::info("Audio processing setup: {} in -> {} out",
-                                 audioLayout.numInputChannels, audioLayout.numOutputChannels);
+                    const uint32_t initialLatency = host->getLatencySamples();
+                    audioRing->publishLatency(initialLatency);
+                    spdlog::info("Audio processing setup: {} in -> {} out (latency: {} samples)",
+                                 audioLayout.numInputChannels, audioLayout.numOutputChannels,
+                                 initialLatency);
 
                     const uint32_t inFloats = hdr.blockSize * audioLayout.numInputChannels;
                     const uint32_t outFloats = hdr.blockSize * audioLayout.numOutputChannels;
@@ -566,7 +554,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                     &bypassActive, &deltaActive, &deviceCtx,
                                     inFloats, outFloats, hdr.blockSize,
                                     audioLayout.numInputChannels, audioLayout.numOutputChannels,
-                                    host->getLatencySamples()
+                                    initialLatency
                                 });
 
 #ifdef _WIN32
@@ -632,7 +620,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                     // ---- Offline polling mode (no device, or device failed) ----
                     if (!audioDevice) {
                         // Capture latency before thread starts
-                        uint32_t latSamples = host->getLatencySamples();
+                        uint32_t latSamples = initialLatency;
                         audioThread = std::thread([&audioRing, &host, &audioShutdown,
                                                    &bypassActive, &deltaActive,
                                                    inFloats, outFloats,
@@ -743,6 +731,31 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
             }
         }
 
+        // Send PluginLoadedEvent (after audio setup so SHM latency is already published)
+        rps::host::HostEvent loadedEvt;
+        auto* loaded = loadedEvt.mutable_plugin_loaded();
+        loaded->set_plugin_name(host->getPluginName());
+        loaded->set_has_gui(true);
+        sendEvent(loadedEvt);
+
+        // Query and send full parameter list
+        auto params = host->getParameters();
+        if (params.parameters_size() > 0) {
+            spdlog::info("Sending ParameterList ({} params)", params.parameters_size());
+            rps::host::HostEvent paramEvt;
+            *paramEvt.mutable_parameter_list() = std::move(params);
+            sendEvent(paramEvt);
+        }
+
+        // Query and send preset list
+        auto presets = host->getPresets();
+        if (presets.presets_size() > 0) {
+            spdlog::info("Sending PresetList ({} presets)", presets.presets_size());
+            rps::host::HostEvent presetEvt;
+            *presetEvt.mutable_preset_list() = std::move(presets);
+            sendEvent(presetEvt);
+        }
+
         // =================================================================
         // Headless IPC command loop — process stays alive here.
         // GUI is opened on demand via ShowGuiRequest.
@@ -811,7 +824,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                         }
                     }
 
-                    auto result = host->open(boost::filesystem::path(pluginPath));
+                    auto result = host->open(boost::filesystem::path(pluginPath), pluginUid);
                     spdlog::info("GUI opened: '{}' ({}x{})", result.name, result.width, result.height);
 
                     // Send GuiOpenedEvent
@@ -850,7 +863,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                 auto resp = host->saveState();
                                 rps::host::HostEvent respEvt;
                                 *respEvt.mutable_get_state_result() = std::move(resp);
-                                connection->sendProto(respEvt);
+                                sendEvent(respEvt);
                             }
                             if (guiCmd.has_set_state()) {
                                 const auto& stateData = guiCmd.set_state().state_data();
@@ -858,12 +871,12 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                 const bool ok = resp.success();
                                 rps::host::HostEvent respEvt;
                                 *respEvt.mutable_set_state_result() = std::move(resp);
-                                connection->sendProto(respEvt);
+                                sendEvent(respEvt);
                                 if (ok) {
                                     auto params = host->getParameters();
                                     rps::host::HostEvent paramEvt;
                                     *paramEvt.mutable_parameter_list() = std::move(params);
-                                    connection->sendProto(paramEvt);
+                                    sendEvent(paramEvt);
                                 }
                             }
                             if (guiCmd.has_load_preset()) {
@@ -872,12 +885,12 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                                 const bool ok = resp.success();
                                 rps::host::HostEvent respEvt;
                                 *respEvt.mutable_load_preset_result() = std::move(resp);
-                                connection->sendProto(respEvt);
+                                sendEvent(respEvt);
                                 if (ok) {
                                     auto params = host->getParameters();
                                     rps::host::HostEvent paramEvt;
                                     *paramEvt.mutable_parameter_list() = std::move(params);
-                                    connection->sendProto(paramEvt);
+                                    sendEvent(paramEvt);
                                 }
                             }
                         }
@@ -896,7 +909,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                     });
 
                     // Parameter change callback
-                    auto paramChangeCb = [&connection](std::vector<rps::gui::ParameterValueUpdate> changes) {
+                    auto paramChangeCb = [&sendEvent](std::vector<rps::gui::ParameterValueUpdate> changes) {
                         rps::host::HostEvent paramEvt;
                         auto* updates = paramEvt.mutable_parameter_updates();
                         for (const auto& u : changes) {
@@ -905,7 +918,7 @@ int GuiWorkerMain::run(int argc, char* argv[], std::unique_ptr<IPluginGuiHost> h
                             pu->set_value(u.value);
                             pu->set_display_text(u.displayText);
                         }
-                        connection->sendProto(paramEvt);
+                        sendEvent(paramEvt);
                     };
 
                     std::string closeReason;

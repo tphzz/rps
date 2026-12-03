@@ -7,6 +7,8 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <unordered_map>
+#include <utility>
 
 namespace rps::server {
 
@@ -192,12 +194,19 @@ public:
     void stopScan();
 
 private:
+    void recordLearnedLatency(const std::string& pluginPath,
+                              const std::string& pluginUid,
+                              uint32_t latencySamples,
+                              uint32_t sampleRate);
+
     rps::engine::ScanEngine m_engine;
     GuiSessionManager m_guiManager;
     rps::coordinator::Coordinator m_coordinator;
     std::string m_dbPath;
     std::string m_scannerBin;
     std::chrono::steady_clock::time_point m_startTime;
+    std::mutex m_latencyCacheMutex;
+    std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> m_persistedLatency;
     grpc::Server* m_server = nullptr;
     std::mutex m_serverMutex;
 };

@@ -290,6 +290,27 @@ message PluginInfo {
   string category = 8;
   uint32 num_inputs = 9;
   uint32 num_outputs = 10;
+  int32 latency_samples = 11;       // -1 = unknown, 0 = zero latency, >0 = samples
+  uint32 latency_sample_rate = 12;  // Sample rate at which latency_samples was measured (e.g. 48000)
+  // Full SQLite metadata + per-class details (multi-class VST3/CLAP bundles & XLSX/CSV export)
+  string description = 13;
+  string url = 14;
+  string status = 15;
+  string error_message = 16;
+  int64 scan_time_ms = 17;
+  string file_mtime = 18;
+  string file_hash = 19;
+  string factory_email = 20;
+  int32 factory_flags = 21;
+  string architecture = 22;
+  string last_scanned = 23;
+  uint32 parameter_count = 24;
+  int32 class_index = 25;           // -1 if not a multi-class/sub-plugin entry
+  string class_category = 26;
+  string sub_categories = 27;
+  string sdk_version = 28;
+  int64 class_flags = 29;
+  int64 cardinality = 30;
 }
 
 message ListPluginsResponse {
@@ -312,6 +333,8 @@ message OpenPluginGuiRequest {
   // Audio device backend for real-time playback (e.g. "sdl3").
   // Empty = offline only (no device, existing batch mode).
   string audio_device = 7;
+  // Optional sub-plugin UID (VST3 32-char hex CID or CLAP plugin ID) for multi-plugin bundles (e.g. WaveShell)
+  string plugin_uid = 8;
 }
 
 message PluginEvent {
@@ -347,6 +370,7 @@ message AudioInputBlock {
   uint64 sequence = 3;             // Monotonic sequence number for ordering
   string graph_id = 4;             // Route to a graph executor (chain/graph mode)
   string audio_device = 5;         // Audio device backend for playback (e.g. "sdl3")
+  string plugin_uid = 6;           // Optional sub-plugin UID (single-plugin mode)
 }
 
 message AudioOutputBlock {
@@ -371,6 +395,7 @@ message GuiError {
 
 message ClosePluginGuiRequest {
   string plugin_path = 1;
+  string plugin_uid = 2;
 }
 
 message ClosePluginGuiResponse {
@@ -379,6 +404,7 @@ message ClosePluginGuiResponse {
 
 message ShowPluginGuiRequest {
   string plugin_path = 1;
+  string plugin_uid = 2;
 }
 
 message ShowPluginGuiResponse {
@@ -388,6 +414,7 @@ message ShowPluginGuiResponse {
 message SetPluginGuiAlwaysOnTopRequest {
   string plugin_path = 1;
   bool always_on_top = 2;
+  string plugin_uid = 3;
 }
 
 message SetPluginGuiAlwaysOnTopResponse {
@@ -396,6 +423,7 @@ message SetPluginGuiAlwaysOnTopResponse {
 
 message ClosePluginSessionRequest {
   string plugin_path = 1;
+  string plugin_uid = 2;
 }
 
 message ClosePluginSessionResponse {
@@ -439,6 +467,7 @@ message ParameterUpdates {
 
 message GetPluginStateRequest {
   string plugin_path = 1;
+  string plugin_uid = 2;
 }
 
 message GetPluginStateResponse {
@@ -451,6 +480,7 @@ message GetPluginStateResponse {
 message SetPluginStateRequest {
   string plugin_path = 1;
   bytes state_data = 2;
+  string plugin_uid = 3;
 }
 
 message SetPluginStateResponse {
@@ -483,6 +513,7 @@ message PresetLoaded {
 message LoadPresetRequest {
   string plugin_path = 1;
   string preset_id = 2;
+  string plugin_uid = 3;
 }
 
 message LoadPresetResponse {
@@ -538,6 +569,7 @@ message GraphNodeMsg {
   string plugin_path = 10;
   string plugin_format = 11;      // "vst3", "clap"
   ChannelLayoutMsg plugin_io_layout = 12;
+  string plugin_uid = 13;         // Optional sub-plugin UID for multi-class bundles (e.g. WaveShell)
 
   // Input/Output config (type="input" or "output")
   ChannelLayoutMsg io_layout = 20;
@@ -658,6 +690,7 @@ message ListGraphsResponse {
 message ChainPluginEntry {
   string plugin_path = 1;         // DB path to the plugin
   string format = 2;              // "vst3", "clap"
+  string plugin_uid = 3;          // Optional sub-plugin UID for multi-class bundles
 }
 
 message CreateChainRequest {
@@ -710,6 +743,7 @@ message GraphNodeDetail {
   bool gain_bypass = 17;                  // GainNode bypass state
   uint32 delay_samples = 18;              // DelayNode configured samples
   repeated float mixer_input_gains = 19;  // MixerNode per-input gains
+  string plugin_uid = 20;                 // Optional sub-plugin UID for plugin nodes
 }
 
 message GraphEdgeDetail {

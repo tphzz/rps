@@ -27,9 +27,19 @@ from PySide6.QtWidgets import (
 
 from rps_client.rps_audio import AudioRing
 from rps_client_gui.backend import RpsBackend, allow_foreground_window
-from rps_client_gui.models import PluginEntry, format_latency
+from rps_client_gui.models import (
+    PLUGIN_CATEGORY_FILTERS,
+    PLUGIN_LATENCY_FILTERS,
+    PluginEntry,
+    format_latency,
+    format_plugin_latency,
+    format_plugin_version,
+    plugin_matches_category,
+    plugin_matches_latency,
+)
 from rps_client_gui.theme import mono_font
 from rps_client_gui.widgets.audio_bar import AudioHarnessWidget
+from rps_client_gui.widgets.vendor_filter_combo import VendorFilterCombo
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +67,7 @@ class PluginHostTab(QWidget):
         self.backend = backend
         self._plugins: list[PluginEntry] = []
         self._active_plugin_path: str = ""
+        self._active_plugin_uid: str = ""
         self._active_plugin_name: str = ""
         self._gui_open = False
         self._gui_always_on_top = False
@@ -104,8 +115,24 @@ class PluginHostTab(QWidget):
         self.fmt_combo.currentTextChanged.connect(self._populate_plugin_combo)
         row1.addWidget(self.fmt_combo)
 
+        self.cat_combo = QComboBox()
+        for key, label in PLUGIN_CATEGORY_FILTERS:
+            self.cat_combo.addItem(label, key)
+        self.cat_combo.currentIndexChanged.connect(self._populate_plugin_combo)
+        row1.addWidget(self.cat_combo)
+
+        self.vendor_combo = VendorFilterCombo(min_contents_length=12)
+        self.vendor_combo.vendorChanged.connect(self._populate_plugin_combo)
+        row1.addWidget(self.vendor_combo)
+
+        self.latency_combo = QComboBox()
+        for key, label in PLUGIN_LATENCY_FILTERS:
+            self.latency_combo.addItem(label, key)
+        self.latency_combo.currentIndexChanged.connect(self._populate_plugin_combo)
+        row1.addWidget(self.latency_combo)
+
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Filter plugin…")
+        self.search_edit.setPlaceholderText("Filter plugin / version…")
         self.search_edit.setMaximumWidth(180)
         self.search_edit.textChanged.connect(self._populate_plugin_combo)
         row1.addWidget(self.search_edit)
@@ -213,13 +240,21 @@ class PluginHostTab(QWidget):
         self.param_table.setHorizontalHeaderLabels(["#", "Name", "Value", "Display", "Range", "Module"])
         self.param_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.param_table.setAlternatingRowColors(True)
+        self.param_table.verticalHeader().setVisible(False)
+        self.param_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.param_table.verticalHeader().setDefaultSectionSize(22)
         hdr = self.param_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        self.param_table.setColumnWidth(0, 48)
+        self.param_table.setColumnWidth(2, 76)
+        self.param_table.setColumnWidth(3, 110)
+        self.param_table.setColumnWidth(4, 110)
+        self.param_table.setColumnWidth(5, 110)
         p_layout.addWidget(self.param_table)
         split.addWidget(p_box)
 
@@ -235,11 +270,17 @@ class PluginHostTab(QWidget):
         self.preset_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preset_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.preset_table.setAlternatingRowColors(True)
+        self.preset_table.verticalHeader().setVisible(False)
+        self.preset_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.preset_table.verticalHeader().setDefaultSectionSize(22)
         pr_hdr = self.preset_table.horizontalHeader()
-        pr_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        pr_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         pr_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        pr_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        pr_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        pr_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        pr_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.preset_table.setColumnWidth(0, 44)
+        self.preset_table.setColumnWidth(2, 110)
+        self.preset_table.setColumnWidth(3, 100)
         self.preset_table.itemDoubleClicked.connect(lambda _: self._load_selected_preset())
         pr_layout.addWidget(self.preset_table)
 
@@ -270,12 +311,15 @@ class PluginHostTab(QWidget):
         self._close_audio_ring()
         if self._session_active and self._active_plugin_path and self.backend.client:
             try:
-                self.backend.client.close_plugin_session(self._active_plugin_path)
+                self.backend.client.close_plugin_session(
+                    self._active_plugin_path, plugin_uid=self._active_plugin_uid
+                )
             except (grpc.RpcError, OSError, RuntimeError) as exc:
                 logger.debug("Ignored close_plugin_session error during cleanup: %s", exc)
         self._session_active = False
         self._gui_open = False
         self._gui_always_on_top = False
+        self._active_plugin_uid = ""
 
     def open_plugin_gui_targets(self) -> tuple[set[int], set[str]]:
         """Return (worker_pids, window_titles) when the single-plugin native GUI is open."""
@@ -298,28 +342,42 @@ class PluginHostTab(QWidget):
             return 0
         self._gui_always_on_top = always_on_top
         path = self._active_plugin_path
+        uid = self._active_plugin_uid
         client = self.backend.client
 
         if synchronous:
             try:
-                client.set_plugin_gui_always_on_top(path, always_on_top)
+                client.set_plugin_gui_always_on_top(path, always_on_top, plugin_uid=uid)
             except (grpc.RpcError, OSError, RuntimeError) as exc:
                 logger.debug("Ignored set_plugin_gui_always_on_top error: %s", exc)
         else:
             self.backend.run_async(
-                lambda: client.set_plugin_gui_always_on_top(path, always_on_top),
+                lambda: client.set_plugin_gui_always_on_top(path, always_on_top, plugin_uid=uid),
                 on_error=lambda _msg: None,
             )
         return 1
 
     def load_plugin_from_catalog(self, plugin: PluginEntry) -> None:
         self.fmt_combo.setCurrentText("All")
+        self.cat_combo.setCurrentIndex(0)
+        self.vendor_combo.reset()
+        self.latency_combo.setCurrentIndex(0)
         self.search_edit.clear()
+        matched_idx = -1
+        fallback_idx = -1
         for i in range(self.plugin_combo.count()):
             p: PluginEntry = self.plugin_combo.itemData(i)
-            if p and p.path == plugin.path:
-                self.plugin_combo.setCurrentIndex(i)
+            if not p:
+                continue
+            if p.identity_key == plugin.identity_key:
+                matched_idx = i
                 break
+            if fallback_idx < 0 and p.path == plugin.path:
+                fallback_idx = i
+        if matched_idx >= 0:
+            self.plugin_combo.setCurrentIndex(matched_idx)
+        elif fallback_idx >= 0:
+            self.plugin_combo.setCurrentIndex(fallback_idx)
         if not self._session_active:
             self._start_session()
 
@@ -351,6 +409,7 @@ class PluginHostTab(QWidget):
             "mode": "plugin",
             "client": self.backend.client,
             "plugin_path": self._active_plugin_path,
+            "plugin_uid": self._active_plugin_uid,
             "audio_ring": self._audio_ring,
             "sample_rate": self._session_sr,
             "block_size": self._session_bs,
@@ -359,23 +418,46 @@ class PluginHostTab(QWidget):
 
     def _on_plugins_updated(self, plugins: list[PluginEntry]) -> None:
         self._plugins = [p for p in plugins if p.format.lower() in ("vst3", "clap")]
+        self.vendor_combo.populate_vendors(self._plugins)
         self._populate_plugin_combo()
 
     def _populate_plugin_combo(self) -> None:
         q = self.search_edit.text().strip().lower()
         fmt_f = self.fmt_combo.currentText()
+        cat_f = str(self.cat_combo.currentData() or "all")
+        lat_f = str(self.latency_combo.currentData() or "all")
         cur_p: PluginEntry | None = self.plugin_combo.currentData()
-        cur_path = cur_p.path if cur_p else ""
+        cur_key = cur_p.identity_key if cur_p else None
 
         self.plugin_combo.clear()
         sel_idx = 0
         for p in self._plugins:
             if fmt_f != "All" and p.format.lower() != fmt_f.lower():
                 continue
-            if q and q not in p.name.lower() and q not in p.vendor.lower() and q not in p.path.lower():
+            if not plugin_matches_category(p.category, cat_f):
                 continue
-            self.plugin_combo.addItem(f"[{p.format.upper()}] {p.name} ({p.vendor})", p)
-            if p.path == cur_path:
+            if not self.vendor_combo.matches(p.vendor):
+                continue
+            if not plugin_matches_latency(p.latency_samples, lat_f, p.latency_sample_rate):
+                continue
+            if (
+                q
+                and q not in p.name.lower()
+                and q not in p.vendor.lower()
+                and q not in p.version.lower()
+                and q not in p.category.lower()
+                and q not in p.path.lower()
+            ):
+                continue
+            ver = format_plugin_version(p.version)
+            ver_part = f" {ver}" if ver else ""
+            lat_part = (
+                f" [{format_plugin_latency(p.latency_samples, p.latency_sample_rate, compact=True)}]"
+                if p.latency_samples >= 0
+                else ""
+            )
+            self.plugin_combo.addItem(f"[{p.format.upper()}] {p.name}{ver_part} ({p.vendor}){lat_part}", p)
+            if cur_key is not None and p.identity_key == cur_key:
                 sel_idx = self.plugin_combo.count() - 1
         if self.plugin_combo.count() > 0:
             self.plugin_combo.setCurrentIndex(sel_idx)
@@ -402,6 +484,7 @@ class PluginHostTab(QWidget):
         device = self.audio_bar.selected_audio_device()
 
         self._active_plugin_path = plugin.path
+        self._active_plugin_uid = plugin.uid
         self._active_plugin_name = plugin.name
         self._session_sr = sr
         self._session_bs = bs
@@ -427,9 +510,12 @@ class PluginHostTab(QWidget):
                         block_size=bs,
                         num_channels=ch,
                         audio_device=device,
+                        plugin_uid=plugin.uid,
                     )
                 else:
-                    stream = client.open_plugin_gui(plugin.path, plugin.format)
+                    stream = client.open_plugin_gui(
+                        plugin.path, plugin.format, plugin_uid=plugin.uid
+                    )
 
                 for evt in stream:
                     which = evt.WhichOneof("event")
@@ -522,6 +608,7 @@ class PluginHostTab(QWidget):
         self.audio_bar.stop()
         self._close_audio_ring()
         path = self._active_plugin_path
+        uid = self._active_plugin_uid
         self._pending_restart_gui = self._gui_open
         self._restart_after_close = True
         self.backend.log_message.emit(
@@ -532,13 +619,13 @@ class PluginHostTab(QWidget):
             assert self.backend.client is not None
             blob: bytes | None = None
             try:
-                st = self.backend.client.get_plugin_state(path)
+                st = self.backend.client.get_plugin_state(path, plugin_uid=uid)
                 if st.success and st.state_data:
                     blob = bytes(st.state_data)
             except (grpc.RpcError, OSError, RuntimeError) as exc:
                 logger.debug("Could not snapshot plugin state before reconfigure: %s", exc)
             self._pending_restore_state = blob
-            self.backend.client.close_plugin_session(path)
+            self.backend.client.close_plugin_session(path, plugin_uid=uid)
 
         self.backend.run_async(_work)
 
@@ -547,13 +634,19 @@ class PluginHostTab(QWidget):
             return
         allow_foreground_window()
         path = self._active_plugin_path
-        self.backend.run_async(lambda: self.backend.client.show_plugin_gui(path))  # type: ignore[union-attr]
+        uid = self._active_plugin_uid
+        self.backend.run_async(
+            lambda: self.backend.client.show_plugin_gui(path, plugin_uid=uid)  # type: ignore[union-attr]
+        )
 
     def _hide_gui(self) -> None:
         if not self.backend.client or not self._active_plugin_path:
             return
         path = self._active_plugin_path
-        self.backend.run_async(lambda: self.backend.client.close_plugin_gui(path))  # type: ignore[union-attr]
+        uid = self._active_plugin_uid
+        self.backend.run_async(
+            lambda: self.backend.client.close_plugin_gui(path, plugin_uid=uid)  # type: ignore[union-attr]
+        )
 
     def _end_session(self) -> None:
         self.audio_bar.stop()
@@ -561,7 +654,10 @@ class PluginHostTab(QWidget):
         if not self.backend.client or not self._active_plugin_path:
             return
         path = self._active_plugin_path
-        self.backend.run_async(lambda: self.backend.client.close_plugin_session(path))  # type: ignore[union-attr]
+        uid = self._active_plugin_uid
+        self.backend.run_async(
+            lambda: self.backend.client.close_plugin_session(path, plugin_uid=uid)  # type: ignore[union-attr]
+        )
 
     def _save_state(self) -> None:
         if not self.backend.client or not self._active_plugin_path:
@@ -572,10 +668,11 @@ class PluginHostTab(QWidget):
         if not path:
             return
         plugin_path = self._active_plugin_path
+        plugin_uid = self._active_plugin_uid
 
         def _work():
             assert self.backend.client is not None
-            return self.backend.client.get_plugin_state(plugin_path)
+            return self.backend.client.get_plugin_state(plugin_path, plugin_uid=plugin_uid)
 
         def _done(resp) -> None:
             if resp.success:
@@ -598,10 +695,11 @@ class PluginHostTab(QWidget):
         with open(path, "rb") as f:
             blob = f.read()
         plugin_path = self._active_plugin_path
+        plugin_uid = self._active_plugin_uid
 
         def _work():
             assert self.backend.client is not None
-            return self.backend.client.set_plugin_state(plugin_path, blob)
+            return self.backend.client.set_plugin_state(plugin_path, blob, plugin_uid=plugin_uid)
 
         def _done(resp) -> None:
             if resp.success:
@@ -624,10 +722,11 @@ class PluginHostTab(QWidget):
         if not preset_id:
             return
         plugin_path = self._active_plugin_path
+        plugin_uid = self._active_plugin_uid
 
         def _work():
             assert self.backend.client is not None
-            return self.backend.client.load_preset(plugin_path, preset_id)
+            return self.backend.client.load_preset(plugin_path, preset_id, plugin_uid=plugin_uid)
 
         def _done(resp) -> None:
             if resp.success:
@@ -649,8 +748,9 @@ class PluginHostTab(QWidget):
                 blob = self._pending_restore_state
                 self._pending_restore_state = None
                 pp = self._active_plugin_path
+                puid = self._active_plugin_uid
                 self.backend.run_async(
-                    lambda: self.backend.client.set_plugin_state(pp, blob),  # type: ignore[union-attr]
+                    lambda: self.backend.client.set_plugin_state(pp, blob, plugin_uid=puid),  # type: ignore[union-attr]
                     on_done=lambda r: self.backend.log_message.emit(
                         "ok" if r.success else "warn",
                         f"Restored {len(blob)}B plugin state after reconfigure"
@@ -699,6 +799,17 @@ class PluginHostTab(QWidget):
             f"SHM: {shm} ({sr}Hz, bs={bs}, {ch}ch, {rings} rings)"
         )
         self.audio_bar.refresh_format_info()
+        active_uid = self._active_plugin_uid.lower()
+        for p in self._plugins:
+            if (
+                p.path == self._active_plugin_path
+                and (not active_uid or p.uid.lower() == active_uid)
+                and (p.latency_samples != lat or p.latency_sample_rate != sr)
+            ):
+                p.latency_samples = lat
+                p.latency_sample_rate = sr
+                self.backend.refresh_plugins()
+                break
 
     def _on_audio_device_started(self, backend_name: str, dev_name: str, sr: int, bs: int) -> None:
         self.backend.log_message.emit(
@@ -776,11 +887,15 @@ class PluginHostTab(QWidget):
             p for p in self._presets
             if not q or q in p["name"].lower() or q in p.get("category", "").lower() or q in p.get("creator", "").lower()
         ]
-        self.preset_table.setRowCount(len(rows))
-        for r, p in enumerate(rows):
-            idx_item = QTableWidgetItem(str(p["index"]))
-            idx_item.setData(Qt.ItemDataRole.UserRole, p["id"])
-            self.preset_table.setItem(r, 0, idx_item)
-            self.preset_table.setItem(r, 1, QTableWidgetItem(p["name"]))
-            self.preset_table.setItem(r, 2, QTableWidgetItem(p.get("category", "")))
-            self.preset_table.setItem(r, 3, QTableWidgetItem(p.get("creator", "")))
+        self.preset_table.setUpdatesEnabled(False)
+        try:
+            self.preset_table.setRowCount(len(rows))
+            for r, p in enumerate(rows):
+                idx_item = QTableWidgetItem(str(p["index"]))
+                idx_item.setData(Qt.ItemDataRole.UserRole, p["id"])
+                self.preset_table.setItem(r, 0, idx_item)
+                self.preset_table.setItem(r, 1, QTableWidgetItem(p["name"]))
+                self.preset_table.setItem(r, 2, QTableWidgetItem(p.get("category", "")))
+                self.preset_table.setItem(r, 3, QTableWidgetItem(p.get("creator", "")))
+        finally:
+            self.preset_table.setUpdatesEnabled(True)

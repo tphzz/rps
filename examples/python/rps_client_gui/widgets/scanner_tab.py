@@ -28,8 +28,34 @@ from PySide6.QtWidgets import (
 
 from rps_client.proto import rps_pb2
 from rps_client_gui.backend import RpsBackend
-from rps_client_gui.models import PluginEntry
+from rps_client_gui.models import (
+    PLUGIN_CATEGORY_FILTERS,
+    PLUGIN_LATENCY_FILTERS,
+    PluginEntry,
+    format_plugin_latency,
+    plugin_matches_category,
+    plugin_matches_latency,
+)
 from rps_client_gui.theme import mono_font
+from rps_client_gui.widgets.export_dialog import export_plugins_dialog
+from rps_client_gui.widgets.vendor_filter_combo import VendorFilterCombo
+
+
+class _NumericSortItem(QTableWidgetItem):
+    """QTableWidgetItem that sorts by a numeric sort key stored in UserRole+1."""
+
+    SORT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+    def __init__(self, text: str, sort_key: float):
+        super().__init__(text)
+        self.setData(self.SORT_ROLE, float(sort_key))
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        a = self.data(self.SORT_ROLE)
+        b = other.data(self.SORT_ROLE)
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a < b
+        return super().__lt__(other)
 
 
 class _ScanSignals(QObject):
@@ -80,7 +106,7 @@ class ScannerTab(QWidget):
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Mode:"))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["incremental", "full"])
+        self.mode_combo.addItems(["incremental", "full", "scan-latencies", "scan-latencies-all"])
         row1.addWidget(self.mode_combo)
 
         row1.addWidget(QLabel("Formats:"))
@@ -158,6 +184,13 @@ class ScannerTab(QWidget):
         self.start_btn.clicked.connect(self._start_scan)
         row3.addWidget(self.start_btn)
 
+        self.probe_lat_btn = QPushButton("Probe Latencies (48 kHz)")
+        self.probe_lat_btn.setToolTip(
+            "Measure default 48 kHz audio latency in isolated scanner workers for already-scanned VST3/CLAP plugins with unknown latency"
+        )
+        self.probe_lat_btn.clicked.connect(self._probe_latencies)
+        row3.addWidget(self.probe_lat_btn)
+
         self.stop_btn = QPushButton("Stop Scan")
         self.stop_btn.setProperty("accent", "danger")
         self.stop_btn.setEnabled(False)
@@ -206,7 +239,7 @@ class ScannerTab(QWidget):
 
         lib_bar = QHBoxLayout()
         self.lib_search = QLineEdit()
-        self.lib_search.setPlaceholderText("Search catalog by name, vendor, category, or path…")
+        self.lib_search.setPlaceholderText("Search catalog by name, developer, version, category, or path…")
         self.lib_search.textChanged.connect(self._render_catalog)
         lib_bar.addWidget(self.lib_search, stretch=1)
 
@@ -215,43 +248,80 @@ class ScannerTab(QWidget):
         self.lib_fmt_combo.currentTextChanged.connect(self._render_catalog)
         lib_bar.addWidget(self.lib_fmt_combo)
 
+        self.lib_cat_combo = QComboBox()
+        for key, label in PLUGIN_CATEGORY_FILTERS:
+            self.lib_cat_combo.addItem(label, key)
+        self.lib_cat_combo.currentIndexChanged.connect(self._render_catalog)
+        lib_bar.addWidget(self.lib_cat_combo)
+
         self.lib_count_label = QLabel("0 plugins")
         lib_bar.addWidget(self.lib_count_label)
+        lib_layout.addLayout(lib_bar)
+
+        lib_bar2 = QHBoxLayout()
+        lib_bar2.addWidget(QLabel("Developer:"))
+        self.lib_vendor_combo = VendorFilterCombo(min_contents_length=16)
+        self.lib_vendor_combo.vendorChanged.connect(self._render_catalog)
+        lib_bar2.addWidget(self.lib_vendor_combo)
+
+        lib_bar2.addWidget(QLabel("Latency:"))
+        self.lib_latency_combo = QComboBox()
+        for key, label in PLUGIN_LATENCY_FILTERS:
+            self.lib_latency_combo.addItem(label, key)
+        self.lib_latency_combo.currentIndexChanged.connect(self._render_catalog)
+        lib_bar2.addWidget(self.lib_latency_combo)
+
+        lib_bar2.addStretch()
 
         refresh_lib_btn = QPushButton("Reload DB")
         refresh_lib_btn.clicked.connect(lambda: self.backend.refresh_plugins())
-        lib_bar.addWidget(refresh_lib_btn)
+        lib_bar2.addWidget(refresh_lib_btn)
+
+        self.export_btn = QPushButton("Export XLSX…")
+        self.export_btn.setToolTip(
+            "Export the currently filtered and sorted catalog rows to Excel (.xlsx) or CSV with all SQLite metadata and measured latency"
+        )
+        self.export_btn.clicked.connect(self._export_filtered_catalog)
+        lib_bar2.addWidget(self.export_btn)
 
         add_graph_btn = QPushButton("Add to Graph")
         add_graph_btn.setProperty("accent", "primary")
         add_graph_btn.clicked.connect(self._emit_selected_to_graph)
-        lib_bar.addWidget(add_graph_btn)
+        lib_bar2.addWidget(add_graph_btn)
 
         open_host_btn = QPushButton("Open in Single-Plugin Host")
         open_host_btn.clicked.connect(self._emit_selected_to_host)
-        lib_bar.addWidget(open_host_btn)
-        lib_layout.addLayout(lib_bar)
+        lib_bar2.addWidget(open_host_btn)
+        lib_layout.addLayout(lib_bar2)
 
-        self.catalog_table = QTableWidget(0, 7)
+        self.catalog_table = QTableWidget(0, 8)
         self.catalog_table.setHorizontalHeaderLabels(
-            ["Format", "Name", "Vendor", "Version", "Category", "I/O", "Path"]
+            ["Format", "Name", "Vendor", "Version", "Category", "I/O", "Latency", "Path"]
         )
         self.catalog_table.setAlternatingRowColors(True)
         self.catalog_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.catalog_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.catalog_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.catalog_table.setSortingEnabled(True)
+        self.catalog_table.verticalHeader().setVisible(False)
+        self.catalog_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.catalog_table.verticalHeader().setDefaultSectionSize(22)
         hdr = self.catalog_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
-        self.catalog_table.setColumnWidth(1, 220)
-        self.catalog_table.setColumnWidth(2, 160)
-        self.catalog_table.setColumnWidth(4, 150)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        self.catalog_table.setColumnWidth(0, 58)
+        self.catalog_table.setColumnWidth(1, 210)
+        self.catalog_table.setColumnWidth(2, 150)
+        self.catalog_table.setColumnWidth(3, 84)
+        self.catalog_table.setColumnWidth(4, 140)
+        self.catalog_table.setColumnWidth(5, 58)
+        self.catalog_table.setColumnWidth(6, 108)
         self.catalog_table.itemDoubleClicked.connect(lambda _: self._emit_selected_to_graph())
         lib_layout.addWidget(self.catalog_table)
 
@@ -284,13 +354,19 @@ class ScannerTab(QWidget):
         if row >= 0:
             self.dirs_list.takeItem(row)
 
-    def _start_scan(self) -> None:
+    def _probe_latencies(self) -> None:
+        if self._scanning or not self.backend.client:
+            return
+        self.mode_combo.setCurrentText("scan-latencies")
+        self._start_scan(mode_override="scan-latencies")
+
+    def _start_scan(self, *, mode_override: str | None = None) -> None:
         if self._scanning or not self.backend.client:
             return
         client = self.backend.client
         scan_dirs = [self.dirs_list.item(i).text() for i in range(self.dirs_list.count())]
         formats = self._selected_formats_str()
-        mode = self.mode_combo.currentText()
+        mode = mode_override or self.mode_combo.currentText()
         jobs = self.jobs_spin.value()
         retries = self.retries_spin.value()
         timeout_ms = self.timeout_spin.value()
@@ -301,6 +377,7 @@ class ScannerTab(QWidget):
 
         self._scanning = True
         self.start_btn.setEnabled(False)
+        self.probe_lat_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.worker_table.setRowCount(0)
         self._worker_rows.clear()
@@ -467,6 +544,7 @@ class ScannerTab(QWidget):
     def _on_scan_finished(self, err_msg: str) -> None:
         self._scanning = False
         self.start_btn.setEnabled(True)
+        self.probe_lat_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         if err_msg:
             self.log_view.appendPlainText(f"[ERROR] Scan stream ended: {err_msg}")
@@ -490,38 +568,74 @@ class ScannerTab(QWidget):
 
     def _on_plugins_updated(self, plugins: list[PluginEntry]) -> None:
         self._all_plugins = list(plugins)
+        self.lib_vendor_combo.populate_vendors(self._all_plugins)
         self._render_catalog()
 
     def _render_catalog(self) -> None:
         q = self.lib_search.text().strip().lower()
         fmt_sel = self.lib_fmt_combo.currentText()
+        cat_sel = str(self.lib_cat_combo.currentData() or "all")
+        lat_sel = str(self.lib_latency_combo.currentData() or "all")
         filtered: list[PluginEntry] = []
         for p in self._all_plugins:
             if fmt_sel != "All Formats" and p.format.lower() != fmt_sel.lower():
                 continue
+            if not plugin_matches_category(p.category, cat_sel):
+                continue
+            if not self.lib_vendor_combo.matches(p.vendor):
+                continue
+            if not plugin_matches_latency(p.latency_samples, lat_sel, p.latency_sample_rate):
+                continue
             if q and not (
                 q in p.name.lower()
                 or q in p.vendor.lower()
+                or q in p.version.lower()
                 or q in p.category.lower()
                 or q in p.path.lower()
             ):
                 continue
             filtered.append(p)
 
+        self.catalog_table.setUpdatesEnabled(False)
         self.catalog_table.setSortingEnabled(False)
-        self.catalog_table.setRowCount(len(filtered))
-        for row, p in enumerate(filtered):
-            fmt_item = QTableWidgetItem(p.format.upper())
-            fmt_item.setData(Qt.ItemDataRole.UserRole, p)
-            self.catalog_table.setItem(row, 0, fmt_item)
-            self.catalog_table.setItem(row, 1, QTableWidgetItem(p.name))
-            self.catalog_table.setItem(row, 2, QTableWidgetItem(p.vendor))
-            self.catalog_table.setItem(row, 3, QTableWidgetItem(p.version))
-            self.catalog_table.setItem(row, 4, QTableWidgetItem(p.category))
-            self.catalog_table.setItem(row, 5, QTableWidgetItem(f"{p.num_inputs}→{p.num_outputs}"))
-            self.catalog_table.setItem(row, 6, QTableWidgetItem(p.path))
-        self.catalog_table.setSortingEnabled(True)
+        try:
+            self.catalog_table.setRowCount(len(filtered))
+            for row, p in enumerate(filtered):
+                fmt_item = QTableWidgetItem(p.format.upper())
+                fmt_item.setData(Qt.ItemDataRole.UserRole, p)
+                self.catalog_table.setItem(row, 0, fmt_item)
+                self.catalog_table.setItem(row, 1, QTableWidgetItem(p.name))
+                self.catalog_table.setItem(row, 2, QTableWidgetItem(p.vendor))
+                self.catalog_table.setItem(row, 3, QTableWidgetItem(p.version))
+                self.catalog_table.setItem(row, 4, QTableWidgetItem(p.category))
+                self.catalog_table.setItem(row, 5, QTableWidgetItem(f"{p.num_inputs}→{p.num_outputs}"))
+                lat_txt = format_plugin_latency(p.latency_samples, p.latency_sample_rate)
+                sort_key = float(p.latency_samples) if p.latency_samples >= 0 else float("inf")
+                self.catalog_table.setItem(row, 6, _NumericSortItem(lat_txt, sort_key))
+                self.catalog_table.setItem(row, 7, QTableWidgetItem(p.path))
+        finally:
+            self.catalog_table.setSortingEnabled(True)
+            self.catalog_table.setUpdatesEnabled(True)
         self.lib_count_label.setText(f"{len(filtered)} / {len(self._all_plugins)} plugins")
+
+    def visible_catalog_plugins(self) -> list[PluginEntry]:
+        """Return currently visible catalog plugins in the table's active sort order."""
+        plugins: list[PluginEntry] = []
+        for row in range(self.catalog_table.rowCount()):
+            item = self.catalog_table.item(row, 0)
+            if item is not None:
+                p = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(p, PluginEntry):
+                    plugins.append(p)
+        return plugins
+
+    def _export_filtered_catalog(self) -> None:
+        export_plugins_dialog(
+            self,
+            self.visible_catalog_plugins(),
+            suggested_filename="rps_plugins_catalog.xlsx",
+            on_log=self.backend.log_message.emit,
+        )
 
     def _selected_plugin(self) -> PluginEntry | None:
         row = self.catalog_table.currentRow()

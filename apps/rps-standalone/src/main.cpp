@@ -58,7 +58,7 @@ int main(int argc, char* argv[]) {
         ("verbose,v", "Enable verbose scanner output (plugin debug logs)")
         ("retries,r", po::value<size_t>()->default_value(3), "Number of retries for failed plugins (0 = no retries)")
         ("db", po::value<std::string>(), dbHelp.c_str())
-        ("mode,m", po::value<std::string>()->default_value("incremental"), "Scan mode: 'full' (rescan everything) or 'incremental' (skip unchanged)");
+        ("mode,m", po::value<std::string>()->default_value("incremental"), "Scan mode: 'full', 'incremental', 'scan-latencies' (probe unknown 48kHz latencies), or 'scan-latencies-all'");
         
     po::variables_map vm;
     try {
@@ -115,8 +115,10 @@ int main(int argc, char* argv[]) {
         config.filter = vm["filter"].as<std::string>();
     }
 
-    if (config.mode != "full" && config.mode != "incremental") {
-        std::cerr << "Invalid --mode value: '" << config.mode << "'. Use 'full' or 'incremental'.\n";
+    if (config.mode != "full" && config.mode != "incremental" &&
+        config.mode != "scan-latencies" && config.mode != "scan-latencies-all") {
+        std::cerr << "Invalid --mode value: '" << config.mode
+                  << "'. Use 'full', 'incremental', 'scan-latencies', or 'scan-latencies-all'.\n";
         return 1;
     }
     if (config.jobs == 0) config.jobs = 1;

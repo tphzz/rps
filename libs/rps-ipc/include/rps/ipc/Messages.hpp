@@ -30,6 +30,8 @@ struct ScanResult {
     std::string scanMethod;  // "moduleinfo.json" or "factory" — how metadata was obtained
     uint32_t numInputs = 0;
     uint32_t numOutputs = 0;
+    int32_t latencySamples = -1;      // -1 = not probed / unknown
+    uint32_t latencySampleRate = 0;   // Sample rate at which latencySamples was measured (e.g. 48000)
     std::vector<ParameterInfo> parameters;
     std::map<std::string, std::string> extraData; // Format-specific metadata (e.g. AAX IDs)
 };

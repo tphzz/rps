@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6.QtCore import QPointF, QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QHeaderView
 
 from rps_client.client import RpsClient
 from rps_client.proto import rps_pb2
@@ -31,16 +31,27 @@ from rps_client_gui.audio_io import (
 )
 from rps_client_gui.backend import ConnectionConfig, find_server_bin
 from rps_client_gui.graph.canvas_scene import GraphScene
+from rps_client_gui.graph.dialogs import QuickChainDialog
 from rps_client_gui.graph.layout import compute_layered_layout
 from rps_client_gui.models import (
+    PLUGIN_EXPORT_COLUMNS,
     BridgeModel,
     EdgeModel,
     GraphDetailModel,
     NodeModel,
     PdcNodeModel,
+    PluginEntry,
     SliceModel,
     format_latency,
+    format_plugin_latency,
+    format_plugin_version,
+    plugin_matches_category,
+    plugin_matches_latency,
+    plugin_matches_vendor,
+    write_plugins_csv,
+    write_plugins_xlsx,
 )
+from rps_client_gui.theme import apply_dark_theme
 from rps_client_gui.widgets.audio_bar import (
     AudioHarnessWidget,
     build_test_signal,
@@ -350,8 +361,10 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
                 calls.append(("graph", gid, nid, on_top))
                 return rps_pb2.SetGraphNodeGuiAlwaysOnTopResponse(success=True)
 
-            def set_plugin_gui_always_on_top(self, path: str, on_top: bool):
-                calls.append(("plugin", path, on_top))
+            def set_plugin_gui_always_on_top(
+                self, path: str, on_top: bool, plugin_uid: str = ""
+            ):
+                calls.append(("plugin", path, plugin_uid, on_top))
                 return rps_pb2.SetPluginGuiAlwaysOnTopResponse(success=True)
 
         win.backend._client = _FakeClient()  # type: ignore[assignment]
@@ -362,6 +375,7 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         win.host_tab._session_active = True
         win.host_tab._gui_open = True
         win.host_tab._active_plugin_path = "/plugins/Test.vst3"
+        win.host_tab._active_plugin_uid = "ABCD1234"
 
         active_state = [True]
         win.isActiveWindow = lambda: active_state[0]  # type: ignore[method-assign]
@@ -373,7 +387,7 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
                 calls,
                 [
                     ("graph", "graph_0", "plug_a", True),
-                    ("plugin", "/plugins/Test.vst3", True),
+                    ("plugin", "/plugins/Test.vst3", "ABCD1234", True),
                 ],
             )
             # Idempotent: repeated sync sends zero redundant RPCs
@@ -399,7 +413,7 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
                 [
                     ("graph", "graph_0", "plug_a", False),
                     ("graph", "graph_0", "plug_b", False),
-                    ("plugin", "/plugins/Test.vst3", False),
+                    ("plugin", "/plugins/Test.vst3", "ABCD1234", False),
                 ],
             )
 
@@ -413,6 +427,522 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
             win.backend._client = None
             win.close()
 
+    def test_large_parameter_table_repopulate_and_cache_invalidation(self) -> None:
+        """Regression guard for O(N^2) ResizeToContents freeze on 2,000+ param VST3 plugins."""
+        apply_dark_theme(self.app)
+        win = MainWindow(ConnectionConfig(), auto_connect=False)
+        try:
+            # Verify no large or telemetry-polled table uses ResizeToContents
+            tables = (
+                win.graph_tab.inspector.p_param_table,
+                win.graph_tab.inspector.p_preset_table,
+                win.graph_tab.inspector.slices_table,
+                win.graph_tab.inspector.pdc_table,
+                win.graph_tab.inspector.bridges_table,
+                win.host_tab.param_table,
+                win.host_tab.preset_table,
+                win.scanner_tab.catalog_table,
+            )
+            for tbl in tables:
+                hdr = tbl.horizontalHeader()
+                for col in range(tbl.columnCount()):
+                    self.assertNotEqual(
+                        hdr.sectionResizeMode(col),
+                        QHeaderView.ResizeMode.ResizeToContents,
+                        f"Table {tbl} col {col} must not use ResizeToContents",
+                    )
+
+            # Populate + repopulate 2,500 parameters (JUCE MIDI CC VST3 scale)
+            params = [
+                {
+                    "id": str(i),
+                    "index": i,
+                    "name": f"MIDI CC {i // 16}|{i % 16}",
+                    "module": "CC",
+                    "min": 0.0,
+                    "max": 1.0,
+                    "value": 0.0,
+                    "display": "0.0%",
+                    "flags": 0,
+                }
+                for i in range(2500)
+            ]
+
+            graph = _sample_diamond_graph()
+            insp = win.graph_tab.inspector
+            insp.set_graph(graph)
+            insp.inspect_node(graph.node_map()["wet_plugin"])
+
+            t0 = time.monotonic()
+            insp.set_node_parameters("wet_plugin", params)
+            self.app.processEvents()
+            first_item = insp.p_param_table.item(0, 1)
+            self.assertIsNotNone(first_item)
+
+            # Redundant set_graph() telemetry refresh and identical ParameterList must NOT rebuild table
+            insp.set_graph(graph)
+            insp.set_node_parameters("wet_plugin", list(params))
+            self.assertIs(insp.p_param_table.item(0, 1), first_item)
+
+            # Forced repopulation with modified values must still complete quickly (< 2.0s)
+            modified = [dict(p, value=0.5, display="50%") for p in params]
+            insp.set_node_parameters("wet_plugin", modified)
+            self.app.processEvents()
+
+            # Single-Plugin Host 2,500-param populate + repopulate
+            win.host_tab._on_param_list(params)
+            self.app.processEvents()
+            win.host_tab._on_param_list(modified)
+            self.app.processEvents()
+            elapsed = time.monotonic() - t0
+            self.assertEqual(insp.p_param_table.rowCount(), 2500)
+            self.assertEqual(win.host_tab.param_table.rowCount(), 2500)
+            self.assertLess(elapsed, 2.0, f"2,500-param repopulation took too long: {elapsed:.2f}s")
+
+            # Switching to a different graph_id clears cached params/presets for reused node IDs
+            graph2 = _sample_diamond_graph()
+            graph2.graph_id = "graph_1"
+            insp.set_graph(graph2)
+            self.assertFalse(insp.has_cached_params("wet_plugin"))
+            self.assertFalse(insp.has_cached_presets("wet_plugin"))
+        finally:
+            win.close()
+
+    def test_plugin_category_filtering_across_workbench_lists(self) -> None:
+        # Cross-format category matching semantics
+        self.assertTrue(plugin_matches_category("Fx|Reverb", "effect"))
+        self.assertTrue(plugin_matches_category("Fx|Reverb", "reverb"))
+        self.assertFalse(plugin_matches_category("Fx|Reverb", "instrument"))
+        self.assertTrue(plugin_matches_category("audio-effect, compressor, stereo", "effect"))
+        self.assertTrue(plugin_matches_category("audio-effect, compressor, stereo", "dynamics"))
+        self.assertFalse(plugin_matches_category("audio-effect, compressor, stereo", "spatial"))
+        self.assertTrue(plugin_matches_category("Fx|Stereo", "spatial"))
+        self.assertTrue(plugin_matches_category("Instrument|Synth", "instrument"))
+        self.assertTrue(plugin_matches_category("instrument, synthesizer, stereo", "instrument"))
+        self.assertFalse(plugin_matches_category("instrument, synthesizer, stereo", "spatial"))
+        self.assertFalse(plugin_matches_category("note-effect, utility", "effect"))
+        self.assertTrue(plugin_matches_category("note-effect, utility", "note_effect"))
+        self.assertTrue(plugin_matches_category("", "uncategorized"))
+        self.assertFalse(plugin_matches_category("Fx|EQ", "uncategorized"))
+
+        sample_plugins = [
+            PluginEntry(1, "vst3", "/p/Blackhole.vst3", "Blackhole", "u1", "Eventide", "3.8.5", "Fx|Reverb", 2, 2, 8, 48000),
+            PluginEntry(2, "vst3", "/p/Diva.vst3", "Diva", "u2", "u-he", "1.4.8", "Instrument|Synth", 0, 2, 0, 48000),
+            PluginEntry(3, "clap", "/p/ProQ.clap", "Pro-Q", "u3", "FabFilter", "3.24", "audio-effect, equalizer, stereo", 2, 2, 2048, 48000),
+            PluginEntry(4, "clap", "/p/Surge.clap", "Surge XT", "u4", "Surge", "1.3.1", "instrument, synthesizer", 0, 2, -1, 0),
+            PluginEntry(5, "aax", "/p/Legacy.aaxplugin", "Legacy", "u5", "Vendor", "1.0", "", 2, 2, -1, 0),
+        ]
+
+        # Latency preset & version formatting checks (including 96 kHz normalization)
+        self.assertEqual(format_plugin_version("3.8.5"), "v3.8.5")
+        self.assertEqual(format_plugin_version("v2.0"), "v2.0")
+        self.assertEqual(format_plugin_latency(-1), "—")
+        self.assertEqual(format_plugin_latency(0), "0 smp")
+        self.assertIn("8 smp", format_plugin_latency(8, 48000))
+        self.assertTrue(plugin_matches_latency(0, "zero", 48000))
+        self.assertTrue(plugin_matches_latency(8, "low", 48000))
+        self.assertTrue(plugin_matches_latency(128, "low", 96000))  # 128 @ 96k == 64 @ 48k
+        self.assertFalse(plugin_matches_latency(2048, "tracking", 48000))
+        self.assertTrue(plugin_matches_latency(2048, "high", 48000))
+        self.assertTrue(plugin_matches_latency(-1, "unknown", 0))
+        self.assertFalse(plugin_matches_latency(-1, "zero", 0))
+        self.assertTrue(plugin_matches_vendor("Eventide", "eventide"))
+        self.assertTrue(plugin_matches_vendor("Eventide", "event"))
+        self.assertFalse(plugin_matches_vendor("Eventide", "event", exact=True))
+        self.assertFalse(plugin_matches_vendor("Eventide", "FabFilter"))
+
+        # QuickChainDialog category + format + developer + latency filtering + version display
+        dlg = QuickChainDialog(sample_plugins)
+        try:
+            self.assertEqual(dlg.avail_list.count(), 4)  # VST3 + CLAP only
+            self.assertIn("v3.8.5", dlg.avail_list.item(0).text())
+            self.assertIn("[8 smp]", dlg.avail_list.item(0).text())
+            dlg.cat_combo.setCurrentIndex(dlg.cat_combo.findData("effect"))
+            self.assertEqual(dlg.avail_list.count(), 2)
+            dlg.cat_combo.setCurrentIndex(dlg.cat_combo.findData("instrument"))
+            self.assertEqual(dlg.avail_list.count(), 2)
+            dlg.fmt_combo.setCurrentText("clap")
+            self.assertEqual(dlg.avail_list.count(), 1)
+            self.assertIn("Surge XT", dlg.avail_list.item(0).text())
+            dlg.fmt_combo.setCurrentText("All")
+            dlg.cat_combo.setCurrentIndex(dlg.cat_combo.findData("all"))
+            dlg.vendor_combo.setCurrentIndex(dlg.vendor_combo.findData("Eventide"))
+            self.assertEqual(dlg.avail_list.count(), 1)
+            self.assertIn("Blackhole", dlg.avail_list.item(0).text())
+            dlg.vendor_combo.setCurrentIndex(0)
+            dlg.latency_combo.setCurrentIndex(dlg.latency_combo.findData("low"))
+            self.assertEqual(dlg.avail_list.count(), 2)  # Blackhole (8 smp) + Diva (0 smp)
+            dlg.latency_combo.setCurrentIndex(dlg.latency_combo.findData("high"))
+            self.assertEqual(dlg.avail_list.count(), 1)
+            self.assertIn("Pro-Q", dlg.avail_list.item(0).text())
+            dlg.latency_combo.setCurrentIndex(dlg.latency_combo.findData("unknown"))
+            self.assertEqual(dlg.avail_list.count(), 1)
+            self.assertIn("Surge XT", dlg.avail_list.item(0).text())
+        finally:
+            dlg.close()
+
+        # GraphWorkbenchTab palette, ScannerTab catalog, and PluginHostTab selector
+        win = MainWindow(ConnectionConfig(), auto_connect=False)
+        try:
+            win.graph_tab._on_plugins_updated(sample_plugins)
+            win.scanner_tab._on_plugins_updated(sample_plugins)
+            win.host_tab._on_plugins_updated(sample_plugins)
+
+            # Graph Workbench Scanned Plugins palette
+            self.assertEqual(win.graph_tab.plugin_palette.count(), 4)
+            self.assertIn("v3.8.5", win.graph_tab.plugin_palette.item(0).text())
+            win.graph_tab.pal_cat.setCurrentIndex(win.graph_tab.pal_cat.findData("instrument"))
+            self.assertEqual(win.graph_tab.plugin_palette.count(), 2)
+            win.graph_tab.pal_cat.setCurrentIndex(0)
+            win.graph_tab.pal_vendor.setCurrentIndex(win.graph_tab.pal_vendor.findData("FabFilter"))
+            self.assertEqual(win.graph_tab.plugin_palette.count(), 1)
+            self.assertIn("Pro-Q", win.graph_tab.plugin_palette.item(0).text())
+            win.graph_tab.pal_vendor.setCurrentIndex(0)
+            win.graph_tab.pal_latency.setCurrentIndex(win.graph_tab.pal_latency.findData("zero"))
+            self.assertEqual(win.graph_tab.plugin_palette.count(), 1)
+            self.assertIn("Diva", win.graph_tab.plugin_palette.item(0).text())
+
+            # Scanner Catalog table (includes all formats + uncategorized AAX + Latency column)
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 5)
+            self.assertEqual(win.scanner_tab.catalog_table.columnCount(), 8)
+            win.scanner_tab.lib_cat_combo.setCurrentIndex(
+                win.scanner_tab.lib_cat_combo.findData("uncategorized")
+            )
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 1)
+            win.scanner_tab.lib_cat_combo.setCurrentIndex(0)
+            win.scanner_tab.lib_vendor_combo.setCurrentIndex(
+                win.scanner_tab.lib_vendor_combo.findData("Eventide")
+            )
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 1)
+            self.assertIn("8 smp", win.scanner_tab.catalog_table.item(0, 6).text())
+            win.scanner_tab.lib_vendor_combo.setCurrentIndex(0)
+            win.scanner_tab.lib_latency_combo.setCurrentIndex(
+                win.scanner_tab.lib_latency_combo.findData("tracking")
+            )
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 2)  # Blackhole (8) + Diva (0)
+
+            # Single-Plugin Host selector
+            self.assertEqual(win.host_tab.plugin_combo.count(), 4)
+            self.assertIn("v3.8.5", win.host_tab.plugin_combo.itemText(0))
+            win.host_tab.vendor_combo.setCurrentIndex(win.host_tab.vendor_combo.findData("u-he"))
+            self.assertEqual(win.host_tab.plugin_combo.count(), 1)
+            self.assertIn("Diva", win.host_tab.plugin_combo.currentText())
+            win.host_tab.vendor_combo.setCurrentIndex(0)
+            self.assertEqual(win.host_tab.vendor_combo.lineEdit().text(), "")
+            win.host_tab.latency_combo.setCurrentIndex(win.host_tab.latency_combo.findData("high"))
+            self.assertEqual(win.host_tab.plugin_combo.count(), 1)
+            self.assertIn("Pro-Q", win.host_tab.plugin_combo.currentText())
+
+            # Autocomplete developer dropdown: live substring typing, completer popup, exact pick, refresh preservation
+            win.host_tab.latency_combo.setCurrentIndex(0)
+            win.scanner_tab.lib_latency_combo.setCurrentIndex(0)
+            win.scanner_tab.lib_vendor_combo.lineEdit().setText("filt")
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 1)
+            self.assertEqual(win.scanner_tab.catalog_table.item(0, 1).text(), "Pro-Q")
+            comp = win.scanner_tab.lib_vendor_combo.completer()
+            self.assertIsNotNone(comp)
+            comp.setCompletionPrefix("filt")
+            self.assertEqual(comp.currentCompletion(), "FabFilter")
+            # Refreshing catalog preserves typed query
+            win.scanner_tab._on_plugins_updated(sample_plugins)
+            self.assertEqual(win.scanner_tab.lib_vendor_combo.lineEdit().text(), "filt")
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 1)
+            # Clearing text resets to All Developers
+            win.scanner_tab.lib_vendor_combo.lineEdit().clear()
+            self.assertEqual(win.scanner_tab.catalog_table.rowCount(), 5)
+        finally:
+            win.close()
+
+    def test_vendor_autocomplete_exact_vs_substring_matching(self) -> None:
+        from rps_client_gui.widgets.vendor_filter_combo import VendorFilterCombo
+
+        plugins = [
+            PluginEntry(
+                id=1, name="Alpha", vendor="Art", version="1.0", uid="u1",
+                category="Fx", format="vst3", path="/a.vst3", num_inputs=2, num_outputs=2,
+            ),
+            PluginEntry(
+                id=2, name="Pigments", vendor="Arturia", version="5.0", uid="u2",
+                category="Instrument", format="vst3", path="/b.vst3", num_inputs=0, num_outputs=2,
+            ),
+            PluginEntry(
+                id=3, name="Utopia", vendor="Plugin Alliance", version="1.0", uid="u3",
+                category="Fx|Reverb", format="vst3", path="/c.vst3", num_inputs=2, num_outputs=2,
+            ),
+        ]
+        combo = VendorFilterCombo()
+        try:
+            combo.populate_vendors(plugins)
+            self.assertEqual(combo.lineEdit().text(), "")
+            self.assertEqual(combo.lineEdit().placeholderText(), "All Developers")
+            self.assertEqual(combo.selected_vendor(), "all")
+
+            # Typing substring "art" matches both "Art" and "Arturia"
+            combo.lineEdit().setText("art")
+            self.assertTrue(combo.matches("Art"))
+            self.assertTrue(combo.matches("Arturia"))
+            self.assertFalse(combo.matches("Plugin Alliance"))
+
+            # Completer matches pure vendor names (not "All Developers")
+            comp = combo.completer()
+            assert comp is not None
+            comp.setCompletionPrefix("all")
+            self.assertEqual(comp.completionCount(), 1)
+            self.assertEqual(comp.currentCompletion(), "Plugin Alliance")
+
+            # Picking exact "Art" from dropdown/completer excludes "Arturia"
+            combo.setCurrentIndex(combo.findData("Art"))
+            self.assertTrue(combo.matches("Art"))
+            self.assertFalse(combo.matches("Arturia"))
+
+            # Resetting back to index 0 clears input to placeholder and matches all
+            combo.setCurrentIndex(0)
+            self.assertEqual(combo.lineEdit().text(), "")
+            self.assertTrue(combo.matches("Arturia"))
+
+            # Pressing Return inside QuickChainDialog commits single autocomplete match without accepting dialog
+            dlg = QuickChainDialog(plugins)
+            try:
+                dlg.vendor_combo.lineEdit().setText("alli")
+                dlg.vendor_combo.completer().setCompletionPrefix("alli")
+                from PySide6.QtCore import QCoreApplication, Qt
+                from PySide6.QtGui import QKeyEvent
+                key_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+                QCoreApplication.sendEvent(dlg.vendor_combo.lineEdit(), key_ev)
+                self.assertEqual(dlg.vendor_combo.lineEdit().text(), "Plugin Alliance")
+                self.assertEqual(dlg.avail_list.count(), 1)
+                self.assertEqual(dlg.result(), 0)
+            finally:
+                dlg.close()
+        finally:
+            combo.close()
+
+    def test_xlsx_and_csv_export_all_sqlite_columns(self) -> None:
+        import csv
+
+        import openpyxl
+
+        shell = r"C:\Program Files\Common Files\VST3\WaveShell1-VST3 17.1_x64.vst3"
+        entries = [
+            PluginEntry(
+                id=10,
+                format="vst3",
+                path=shell,
+                name="CLA-76 Mono",
+                uid="0007B650DEADBEEF0000000012345678",
+                vendor="Waves",
+                version="1.2",
+                category="Fx|Dynamics",
+                num_inputs=1,
+                num_outputs=1,
+                latency_samples=0,
+                latency_sample_rate=48000,
+                description="FET compressor",
+                url="https://www.waves.com",
+                status="SUCCESS",
+                error_message="",
+                scan_time_ms=42,
+                file_mtime="1710000000",
+                file_hash="00123456",
+                factory_email="support@waves.com",
+                factory_flags=16,
+                architecture="x86_64",
+                last_scanned="2026-12-03 00:00:00",
+                parameter_count=24,
+                class_index=0,
+                class_category="Audio Module Class",
+                sub_categories="Fx|Dynamics",
+                sdk_version="VST 3.7.7",
+                class_flags=2,
+                cardinality=2147483647,
+            ),
+            PluginEntry(
+                id=10,
+                format="vst3",
+                path=shell,
+                name="API-2500 Stereo",
+                uid="56535441504953546170692D32353030",
+                vendor="Waves",
+                version="17.1.42.50",
+                category="Fx|Dynamics",
+                num_inputs=2,
+                num_outputs=2,
+                latency_samples=64,
+                latency_sample_rate=48000,
+                architecture="x86_64",
+                parameter_count=38,
+                class_index=42,
+                class_category="Audio Module Class",
+                sub_categories="Fx|Dynamics",
+                sdk_version="VST 3.7.7",
+            ),
+            PluginEntry(
+                id=22,
+                format="clap",
+                path="/plugins/UnknownLat.clap",
+                name="UnknownLat",
+                uid="com.example.unknown",
+                vendor="Example",
+                version="2.0",
+                category="audio-effect",
+                num_inputs=2,
+                num_outputs=2,
+                latency_samples=-1,
+                latency_sample_rate=0,
+                class_index=-1,
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = os.path.join(tmp, "plugins.xlsx")
+            csv_path = os.path.join(tmp, "plugins.csv")
+            self.assertEqual(write_plugins_xlsx(xlsx_path, entries), 3)
+            self.assertEqual(write_plugins_csv(csv_path, entries), 3)
+
+            wb = openpyxl.load_workbook(xlsx_path)
+            self.assertEqual(wb.sheetnames, ["Plugins"])
+            ws = wb["Plugins"]
+            self.assertEqual(ws.freeze_panes, "A2")
+            self.assertEqual(ws.auto_filter.ref, "A1:AE4")
+
+            headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
+            self.assertEqual(headers, PLUGIN_EXPORT_COLUMNS)
+            self.assertEqual(len(headers), 31)
+
+            col = {name: idx + 1 for idx, name in enumerate(PLUGIN_EXPORT_COLUMNS)}
+            # Row 2: CLA-76 Mono — check text preservation on version, UID, file_hash
+            self.assertEqual(ws.cell(row=2, column=col["name"]).value, "CLA-76 Mono")
+            self.assertEqual(ws.cell(row=2, column=col["version"]).value, "1.2")
+            self.assertEqual(ws.cell(row=2, column=col["version"]).number_format, "@")
+            self.assertEqual(
+                ws.cell(row=2, column=col["uid"]).value, "0007B650DEADBEEF0000000012345678"
+            )
+            self.assertEqual(ws.cell(row=2, column=col["file_hash"]).value, "00123456")
+            self.assertEqual(ws.cell(row=2, column=col["latency_samples"]).value, 0)
+            self.assertAlmostEqual(ws.cell(row=2, column=col["latency_ms"]).value, 0.0, places=3)
+            self.assertEqual(ws.cell(row=2, column=col["parameter_count"]).value, 24)
+            self.assertEqual(ws.cell(row=2, column=col["class_index"]).value, 0)
+
+            # Row 3: API-2500 Stereo — 64 smp @ 48 kHz = 1.333 ms
+            self.assertEqual(ws.cell(row=3, column=col["latency_samples"]).value, 64)
+            self.assertAlmostEqual(ws.cell(row=3, column=col["latency_ms"]).value, 1.333, places=3)
+            self.assertEqual(ws.cell(row=3, column=col["class_index"]).value, 42)
+
+            # Row 4: Unknown latency (-1) exports blank latency_ms and blank class_index
+            self.assertEqual(ws.cell(row=4, column=col["latency_samples"]).value, -1)
+            self.assertIsNone(ws.cell(row=4, column=col["latency_ms"]).value)
+            self.assertIsNone(ws.cell(row=4, column=col["class_index"]).value)
+            wb.close()
+
+            with open(csv_path, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(rows[0], PLUGIN_EXPORT_COLUMNS)
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[1][col["uid"] - 1], "0007B650DEADBEEF0000000012345678")
+            self.assertEqual(rows[2][col["latency_ms"] - 1], "1.333")
+            self.assertEqual(rows[3][col["latency_ms"] - 1], "")
+
+    def test_multiclass_waveshell_identity_across_workbench(self) -> None:
+        from PySide6.QtCore import Qt
+
+        shell = r"C:\Program Files\Common Files\VST3\WaveShell1-VST3 17.1_x64.vst3"
+        waves_plugins = [
+            PluginEntry(
+                id=1, format="vst3", path=shell, name="CLA-76 Mono",
+                uid="AAAA0001", vendor="Waves", version="17.1.42.50",
+                category="Fx|Dynamics", num_inputs=1, num_outputs=1,
+                latency_samples=0, latency_sample_rate=48000, class_index=0,
+            ),
+            PluginEntry(
+                id=1, format="vst3", path=shell, name="API-2500 Stereo",
+                uid="BBBB0002", vendor="Waves", version="17.1.42.50",
+                category="Fx|Dynamics", num_inputs=2, num_outputs=2,
+                latency_samples=64, latency_sample_rate=48000, class_index=1,
+            ),
+            PluginEntry(
+                id=1, format="vst3", path=shell, name="L3-LL Multimaximizer Stereo",
+                uid="CCCC0003", vendor="Waves", version="17.1.42.50",
+                category="Fx|Mastering", num_inputs=2, num_outputs=2,
+                latency_samples=3840, latency_sample_rate=48000, class_index=2,
+            ),
+        ]
+
+        # QuickChainDialog carries distinct plugin_uid for each WaveShell entry
+        dlg = QuickChainDialog(waves_plugins)
+        try:
+            self.assertEqual(dlg.avail_list.count(), 3)
+            dlg.avail_list.setCurrentRow(1)
+            dlg._add_selected()
+            dlg.avail_list.setCurrentRow(2)
+            dlg._add_selected()
+            payload = dlg.result_payload()
+            self.assertEqual(
+                payload["plugins"],
+                [
+                    {"plugin_path": shell, "format": "vst3", "plugin_uid": "BBBB0002"},
+                    {"plugin_path": shell, "format": "vst3", "plugin_uid": "CCCC0003"},
+                ],
+            )
+        finally:
+            dlg.close()
+
+        win = MainWindow(ConnectionConfig(), auto_connect=False)
+        try:
+            win.graph_tab._on_plugins_updated(waves_plugins)
+            win.scanner_tab._on_plugins_updated(waves_plugins)
+            win.host_tab._on_plugins_updated(waves_plugins)
+
+            # Graph palette tracks filtered list + carries plugin_uid in drag payload
+            self.assertEqual(len(win.graph_tab._filtered_plugins), 3)
+            item_payload = win.graph_tab.plugin_palette.item(1).data(Qt.ItemDataRole.UserRole)
+            self.assertEqual(item_payload["plugin_uid"], "BBBB0002")
+            win.graph_tab.pal_cat.setCurrentIndex(win.graph_tab.pal_cat.findData("mastering"))
+            self.assertEqual([p.name for p in win.graph_tab._filtered_plugins], ["L3-LL Multimaximizer Stereo"])
+            win.graph_tab.pal_cat.setCurrentIndex(0)
+
+            # Graph node display_title resolves friendly WaveShell class name & per-UID latency sync
+            detail = GraphDetailModel(
+                graph_id="g_waves",
+                name="Waves Test",
+                state="active",
+                strategy="performance",
+                sample_rate=48000,
+                block_size=128,
+                nodes=[
+                    NodeModel(
+                        node_id="api_1",
+                        node_type="plugin",
+                        plugin_path=shell,
+                        plugin_format="vst3",
+                        plugin_uid="BBBB0002",
+                        latency_samples=128,
+                    )
+                ],
+            )
+            self.assertTrue(win.graph_tab._enrich_detail_plugin_names(detail))
+            self.assertEqual(detail.nodes[0].display_title, "API-2500 Stereo")
+            win.graph_tab._sync_learned_latencies(detail)
+            by_uid = {p.uid: p.latency_samples for p in win.graph_tab._plugins}
+            self.assertEqual(by_uid["AAAA0001"], 0)
+            self.assertEqual(by_uid["BBBB0002"], 128)
+            self.assertEqual(by_uid["CCCC0003"], 3840)
+
+            # Scanner catalog visible_catalog_plugins respects filter + sort order
+            win.scanner_tab.catalog_table.sortItems(6, Qt.SortOrder.DescendingOrder)
+            vis = win.scanner_tab.visible_catalog_plugins()
+            self.assertEqual([p.uid for p in vis], ["CCCC0003", "BBBB0002", "AAAA0001"])
+
+            # PluginHostTab selects exact WaveShell class by (path, uid)
+            win.host_tab.load_plugin_from_catalog(waves_plugins[1])
+            chosen = win.host_tab.plugin_combo.currentData()
+            self.assertIsNotNone(chosen)
+            self.assertEqual(chosen.uid, "BBBB0002")
+            # Repopulating preserves exact WaveShell class selection
+            win.host_tab._populate_plugin_combo()
+            self.assertEqual(win.host_tab.plugin_combo.currentData().uid, "BBBB0002")
+        finally:
+            win.close()
+
 
 class TestLiveGrpcTelemetryE2E(unittest.TestCase):
     @classmethod
@@ -424,68 +954,74 @@ class TestLiveGrpcTelemetryE2E(unittest.TestCase):
         if not server_bin:
             self.skipTest("rps-server binary not found")
 
-        win = MainWindow(ConnectionConfig(port=50279), auto_connect=True)
-        connected_events: list[tuple[bool, str]] = []
-        status_events: list[object] = []
-        win.backend.connected_changed.connect(lambda ok, desc: connected_events.append((ok, desc)))
-        win.backend.status_updated.connect(status_events.append)
+        with tempfile.TemporaryDirectory() as tmp:
+            win = MainWindow(
+                ConnectionConfig(port=50279, db=os.path.join(tmp, "gui_e2e.db")),
+                auto_connect=True,
+            )
+            connected_events: list[tuple[bool, str]] = []
+            status_events: list[object] = []
+            win.backend.connected_changed.connect(
+                lambda ok, desc: connected_events.append((ok, desc))
+            )
+            win.backend.status_updated.connect(status_events.append)
 
-        try:
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline and not status_events:
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not status_events:
+                    self.app.processEvents()
+                    time.sleep(0.02)
+
+                self.assertTrue(win.backend.is_connected, f"Failed to connect: {connected_events}")
+                self.assertTrue(win.backend.is_managed)
+                self.assertTrue(any(ok and "managed" in desc for ok, desc in connected_events))
+                self.assertTrue(status_events, "Expected GetStatus response from auto-spawned rps-server")
+                self.assertIn("IDLE", win.server_bar.state_badge.text())
+
+                # Create a 48kHz/64 graph, activate it, then reconfigure via toolbar SR/BS -> 96kHz/256
+                assert win.backend.client is not None
+                cg = win.backend.client.create_graph(sample_rate=48000, block_size=64, name="SR Reconfig")
+                stereo = rps_pb2.ChannelLayoutMsg(format="stereo", channel_count=2)
+                win.backend.client.add_node(cg.graph_id, "in", "input", io_layout=stereo)
+                win.backend.client.add_node(cg.graph_id, "out", "output", io_layout=stereo)
+                win.backend.client.connect_nodes(cg.graph_id, "in", 0, "out", 0)
+                win.backend.client.activate_graph(cg.graph_id, strategy="performance")
+                win.backend.refresh_graphs()
+
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and (
+                    win.graph_tab._current_detail is None
+                    or win.graph_tab._current_detail.graph_id != cg.graph_id
+                ):
+                    self.app.processEvents()
+                    time.sleep(0.02)
+
+                self.assertIsNotNone(win.graph_tab._current_detail)
+                self.assertEqual(win.graph_tab.graph_sr_combo.currentText(), "48000")
+
+                win.graph_tab.graph_sr_combo.setCurrentText("96000")
+                win.graph_tab.graph_bs_combo.setCurrentText("256")
+                win.graph_tab._apply_graph_audio_config()
+
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and (
+                    win.graph_tab._current_detail is None
+                    or win.graph_tab._current_detail.sample_rate != 96000
+                    or win.graph_tab._current_detail.block_size != 256
+                ):
+                    self.app.processEvents()
+                    time.sleep(0.02)
+
+                assert win.graph_tab._current_detail is not None
+                self.assertEqual(win.graph_tab._current_detail.sample_rate, 96000)
+                self.assertEqual(win.graph_tab._current_detail.block_size, 256)
+                self.assertEqual(win.graph_tab._current_detail.state, "active")
+                win.backend.client.destroy_graph(win.graph_tab._current_detail.graph_id)
+            finally:
+                win.close()
                 self.app.processEvents()
-                time.sleep(0.02)
 
-            self.assertTrue(win.backend.is_connected, f"Failed to connect: {connected_events}")
-            self.assertTrue(win.backend.is_managed)
-            self.assertTrue(any(ok and "managed" in desc for ok, desc in connected_events))
-            self.assertTrue(status_events, "Expected GetStatus response from auto-spawned rps-server")
-            self.assertIn("IDLE", win.server_bar.state_badge.text())
-
-            # Create a 48kHz/64 graph, activate it, then reconfigure via toolbar SR/BS -> 96kHz/256
-            assert win.backend.client is not None
-            cg = win.backend.client.create_graph(sample_rate=48000, block_size=64, name="SR Reconfig")
-            stereo = rps_pb2.ChannelLayoutMsg(format="stereo", channel_count=2)
-            win.backend.client.add_node(cg.graph_id, "in", "input", io_layout=stereo)
-            win.backend.client.add_node(cg.graph_id, "out", "output", io_layout=stereo)
-            win.backend.client.connect_nodes(cg.graph_id, "in", 0, "out", 0)
-            win.backend.client.activate_graph(cg.graph_id, strategy="performance")
-            win.backend.refresh_graphs()
-
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline and (
-                win.graph_tab._current_detail is None
-                or win.graph_tab._current_detail.graph_id != cg.graph_id
-            ):
-                self.app.processEvents()
-                time.sleep(0.02)
-
-            self.assertIsNotNone(win.graph_tab._current_detail)
-            self.assertEqual(win.graph_tab.graph_sr_combo.currentText(), "48000")
-
-            win.graph_tab.graph_sr_combo.setCurrentText("96000")
-            win.graph_tab.graph_bs_combo.setCurrentText("256")
-            win.graph_tab._apply_graph_audio_config()
-
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline and (
-                win.graph_tab._current_detail is None
-                or win.graph_tab._current_detail.sample_rate != 96000
-                or win.graph_tab._current_detail.block_size != 256
-            ):
-                self.app.processEvents()
-                time.sleep(0.02)
-
-            assert win.graph_tab._current_detail is not None
-            self.assertEqual(win.graph_tab._current_detail.sample_rate, 96000)
-            self.assertEqual(win.graph_tab._current_detail.block_size, 256)
-            self.assertEqual(win.graph_tab._current_detail.state, "active")
-            win.backend.client.destroy_graph(win.graph_tab._current_detail.graph_id)
-        finally:
-            win.close()
-            self.app.processEvents()
-
-        self.assertFalse(win.backend.is_connected)
+            self.assertFalse(win.backend.is_connected)
 
     def test_live_server_pdc_telemetry_and_impulse_alignment(self) -> None:
         server_bin = find_server_bin()

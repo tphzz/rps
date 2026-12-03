@@ -472,24 +472,34 @@ bool Vst3GuiHost::processAudioBlock(
     const std::vector<rps::gui::AutomationEvent>& /*automation*/)
 {
     if (!m_audioActive || !m_processor) return false;
+    if (m_audioBlockSize == 0 || m_audioInputChannels == 0 || m_audioOutputChannels == 0) return false;
+
+    const uint32_t samples = std::min(numSamples, m_audioBlockSize);
+    const uint32_t copyInCh = std::min(numInputChannels, m_audioInputChannels);
+    const uint32_t copyOutCh = std::min(numOutputChannels, m_audioOutputChannels);
 
     // 1. De-interleave input: interleaved [L0 R0 L1 R1 ...] → planar [L0 L1 ...] [R0 R1 ...]
-    for (uint32_t s = 0; s < numSamples; ++s) {
-        for (uint32_t c = 0; c < numInputChannels; ++c) {
+    for (uint32_t s = 0; s < samples; ++s) {
+        for (uint32_t c = 0; c < copyInCh; ++c) {
             m_inputChannelBuffers[c][s] = input[s * numInputChannels + c];
         }
     }
+    // Zero any extra negotiated plugin input channels not supplied by the caller
+    for (uint32_t c = copyInCh; c < m_audioInputChannels; ++c) {
+        std::fill(m_inputChannelBuffers[c].begin(),
+                  m_inputChannelBuffers[c].begin() + samples, 0.0f);
+    }
 
-    // Clear output buffers
-    for (uint32_t c = 0; c < numOutputChannels; ++c) {
+    // Clear all negotiated plugin output buffers
+    for (uint32_t c = 0; c < m_audioOutputChannels; ++c) {
         std::fill(m_outputChannelBuffers[c].begin(),
-                  m_outputChannelBuffers[c].begin() + numSamples, 0.0f);
+                  m_outputChannelBuffers[c].begin() + samples, 0.0f);
     }
 
     // 2. Set up AudioBusBuffers for ALL buses
     auto& inputBuses = m_hostState->inputBuses;
     inputBuses[0] = {};
-    inputBuses[0].numChannels = static_cast<int32>(numInputChannels);
+    inputBuses[0].numChannels = static_cast<int32>(m_audioInputChannels);
     inputBuses[0].channelBuffers32 = m_inputPtrs.data();
     inputBuses[0].silenceFlags = 0;
     for (uint32_t b = 1; b < m_numInputBuses; ++b) {
@@ -501,7 +511,7 @@ bool Vst3GuiHost::processAudioBlock(
 
     auto& outputBuses = m_hostState->outputBuses;
     outputBuses[0] = {};
-    outputBuses[0].numChannels = static_cast<int32>(numOutputChannels);
+    outputBuses[0].numChannels = static_cast<int32>(m_audioOutputChannels);
     outputBuses[0].channelBuffers32 = m_outputPtrs.data();
     outputBuses[0].silenceFlags = 0;
     for (uint32_t b = 1; b < m_numOutputBuses; ++b) {
@@ -515,7 +525,7 @@ bool Vst3GuiHost::processAudioBlock(
     ProcessData processData{};
     processData.processMode = kRealtime;
     processData.symbolicSampleSize = kSample32;
-    processData.numSamples = static_cast<int32>(numSamples);
+    processData.numSamples = static_cast<int32>(samples);
     processData.numInputs = static_cast<int32>(m_numInputBuses);
     processData.numOutputs = static_cast<int32>(m_numOutputBuses);
     processData.inputs = inputBuses.data();
@@ -543,9 +553,10 @@ bool Vst3GuiHost::processAudioBlock(
     auto result = m_processor->process(processData);
 
     if (m_hostState->firstProcessCall) {
-        spdlog::info("processAudioBlock: first call buses={}/{} ch={}/{} result={}",
+        spdlog::info("processAudioBlock: first call buses={}/{} ch={}/{} (plugin {}/{}) result={}",
                      m_numInputBuses, m_numOutputBuses,
-                     numInputChannels, numOutputChannels, result);
+                     numInputChannels, numOutputChannels,
+                     m_audioInputChannels, m_audioOutputChannels, result);
         m_hostState->firstProcessCall = false;
     }
 
@@ -553,11 +564,18 @@ bool Vst3GuiHost::processAudioBlock(
         return false;
     }
 
-    // 7. Re-interleave output: planar → interleaved
-    for (uint32_t s = 0; s < numSamples; ++s) {
-        for (uint32_t c = 0; c < numOutputChannels; ++c) {
+    // 7. Re-interleave output: planar → interleaved (zero any unmatched caller channels/frames)
+    for (uint32_t s = 0; s < samples; ++s) {
+        for (uint32_t c = 0; c < copyOutCh; ++c) {
             output[s * numOutputChannels + c] = m_outputChannelBuffers[c][s];
         }
+        for (uint32_t c = copyOutCh; c < numOutputChannels; ++c) {
+            output[s * numOutputChannels + c] = 0.0f;
+        }
+    }
+    if (samples < numSamples) {
+        std::fill(output + static_cast<size_t>(samples) * numOutputChannels,
+                  output + static_cast<size_t>(numSamples) * numOutputChannels, 0.0f);
     }
 
     return true;
@@ -756,8 +774,9 @@ void Vst3GuiHost::onPluginRequestResize(ViewRect* newSize) {
 // ---------------------------------------------------------------------------
 // loadPlugin — headless plugin loading (no GUI)
 // ---------------------------------------------------------------------------
-void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
-    spdlog::info("Vst3GuiHost::loadPlugin({})", pluginPath.string());
+void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath,
+                             const std::string& pluginUid) {
+    spdlog::info("Vst3GuiHost::loadPlugin({}, uid='{}')", pluginPath.string(), pluginUid);
 
     // 1. Load the VST3 module
     spdlog::info("  Step 1: Loading VST3 module...");
@@ -774,16 +793,43 @@ void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
     auto classInfos = factory.classInfos();
     spdlog::info("  Factory has {} class(es)", classInfos.size());
 
-    // 3. Find the first Audio Effect class
+    auto iequals = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 3. Find the requested Audio Effect class by canonical Steinberg FUID hex (or first if empty)
     const VST3::Hosting::ClassInfo* audioEffectInfo = nullptr;
     for (auto& ci : classInfos) {
-        spdlog::info("    Class: '{}' category='{}' vendor='{}'",
-                     ci.name(), ci.category(), ci.vendor());
-        if (ci.category() == kVstAudioEffectClass && !audioEffectInfo) {
+        if (classInfos.size() <= 16) {
+            spdlog::info("    Class: '{}' category='{}' vendor='{}'",
+                         ci.name(), ci.category(), ci.vendor());
+        }
+        const bool isAudioClass = (ci.category() == kVstAudioEffectClass ||
+                                   ci.category() == "Audio Mix Processor");
+        if (!isAudioClass) continue;
+        if (!pluginUid.empty()) {
+            auto fuid = Steinberg::FUID::fromTUID(ci.ID().data());
+            char hexBuf[64] = {};
+            fuid.toString(hexBuf);
+            if (iequals(hexBuf, pluginUid)) {
+                audioEffectInfo = &ci;
+                break;
+            }
+        } else if (!audioEffectInfo) {
             audioEffectInfo = &ci;
         }
     }
     if (!audioEffectInfo) {
+        if (!pluginUid.empty()) {
+            throw std::runtime_error("VST3 class UID '" + pluginUid + "' not found in " + pluginPath.string());
+        }
         throw std::runtime_error("No VST3 Audio Effect class found in " + pluginPath.string());
     }
     m_pluginName = audioEffectInfo->name();
@@ -889,12 +935,13 @@ void Vst3GuiHost::loadPlugin(const boost::filesystem::path& pluginPath) {
 // ---------------------------------------------------------------------------
 // open — load plugin + create GUI (calls loadPlugin internally)
 // ---------------------------------------------------------------------------
-rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::path& pluginPath) {
-    spdlog::info("Vst3GuiHost::open({})", pluginPath.string());
+rps::gui::IPluginGuiHost::OpenResult Vst3GuiHost::open(const boost::filesystem::path& pluginPath,
+                                                        const std::string& pluginUid) {
+    spdlog::info("Vst3GuiHost::open({}, uid='{}')", pluginPath.string(), pluginUid);
 
     // Load the plugin if not already loaded (headless-first flow calls loadPlugin first)
     if (!m_component) {
-        loadPlugin(pluginPath);
+        loadPlugin(pluginPath, pluginUid);
     }
 
     // Sync component state to controller ONLY when audio is not actively running.
@@ -2060,10 +2107,10 @@ rps::host::LoadPresetResult Vst3GuiHost::loadPreset(const std::string& presetId)
         }
     }
 
-    // Strategy C: Minimal audio process pass to deliver the parameter change
-    // to the processor. Without audio processing, the processor never receives
-    // the program change. We set up a minimal process, queue the parameter,
-    // process one silent buffer, then save+sync the state.
+    // Strategy C: Deliver the program-change parameter to the processor.
+    // When audio is actively running on the RT thread, NEVER call setupProcessing /
+    // setActive(false) / process() from the control thread — enqueue the change via
+    // componentHandler so the live audio thread delivers it safely on the next block.
     if (!applied && programChangeParamId != static_cast<ParamID>(-1) && m_processor) {
         ParamValue normValue = 0.0;
         if (programChangeStepCount > 0) {
@@ -2071,68 +2118,76 @@ rps::host::LoadPresetResult Vst3GuiHost::loadPreset(const std::string& presetId)
                         static_cast<ParamValue>(programChangeStepCount);
         }
 
-        spdlog::info("  Strategy C: minimal process pass, param {} = {}", programChangeParamId, normValue);
-
-        // 1. Setup processing
-        ProcessSetup setup{};
-        setup.processMode = Steinberg::Vst::kOffline;
-        setup.symbolicSampleSize = Steinberg::Vst::kSample32;
-        setup.maxSamplesPerBlock = 32;
-        setup.sampleRate = 44100.0;
-
-        auto setupResult = m_processor->setupProcessing(setup);
-        spdlog::info("    setupProcessing: {}", setupResult);
-
-        if (setupResult == kResultOk || setupResult == kResultTrue) {
-            // 2. Activate and start processing
-            m_component->setActive(true);
-            m_processor->setProcessing(true);
-
-            // 3. Create parameter changes with the program change
-            ParameterChanges inputChanges(1);
-            int32 queueIndex = 0;
-            auto* queue = inputChanges.addParameterData(programChangeParamId, queueIndex);
-            if (queue) {
-                int32 pointIndex = 0;
-                queue->addPoint(0, normValue, pointIndex);
-            }
-
-            ParameterChanges outputChanges;
-
-            // 4. Process one silent buffer (no audio needed)
-            ProcessData data{};
-            data.processMode = Steinberg::Vst::kOffline;
-            data.symbolicSampleSize = Steinberg::Vst::kSample32;
-            data.numSamples = 32;
-            data.inputParameterChanges = &inputChanges;
-            data.outputParameterChanges = &outputChanges;
-            data.numInputs = 0;
-            data.numOutputs = 0;
-            data.inputs = nullptr;
-            data.outputs = nullptr;
-
-            auto processResult = m_processor->process(data);
-            spdlog::info("    process: {}", processResult);
-
-            // 5. Stop processing and deactivate
-            m_processor->setProcessing(false);
-            m_component->setActive(false);
-
-            // 6. Save component state and sync to controller
-            auto* stateStream = new MemoryStream();
-            if (m_component->getState(stateStream) == kResultTrue) {
-                stateStream->seek(0, IBStream::kIBSeekSet, nullptr);
-                m_controller->setComponentState(stateStream);
-                spdlog::info("    State synced to controller ({} bytes)", stateStream->getSize());
-            }
-            stateStream->release();
-
+        if (m_audioActive) {
+            spdlog::info("  Strategy C (live audio active): enqueuing param {} = {}",
+                         programChangeParamId, normValue);
+            m_controller->setParamNormalized(programChangeParamId, normValue);
+            m_hostState->componentHandler.performEdit(programChangeParamId, normValue);
             applied = true;
         } else {
-            spdlog::warn("    setupProcessing failed, falling back to setParamNormalized only");
-            // Last resort: just set the parameter (won't fully work but better than nothing)
-            m_controller->setParamNormalized(programChangeParamId, normValue);
-            applied = true;
+            spdlog::info("  Strategy C: minimal process pass, param {} = {}", programChangeParamId, normValue);
+
+            // 1. Setup processing
+            ProcessSetup setup{};
+            setup.processMode = Steinberg::Vst::kOffline;
+            setup.symbolicSampleSize = Steinberg::Vst::kSample32;
+            setup.maxSamplesPerBlock = 32;
+            setup.sampleRate = 44100.0;
+
+            auto setupResult = m_processor->setupProcessing(setup);
+            spdlog::info("    setupProcessing: {}", setupResult);
+
+            if (setupResult == kResultOk || setupResult == kResultTrue) {
+                // 2. Activate and start processing
+                m_component->setActive(true);
+                m_processor->setProcessing(true);
+
+                // 3. Create parameter changes with the program change
+                ParameterChanges inputChanges(1);
+                int32 queueIndex = 0;
+                auto* queue = inputChanges.addParameterData(programChangeParamId, queueIndex);
+                if (queue) {
+                    int32 pointIndex = 0;
+                    queue->addPoint(0, normValue, pointIndex);
+                }
+
+                ParameterChanges outputChanges;
+
+                // 4. Process one silent buffer (no audio needed)
+                ProcessData data{};
+                data.processMode = Steinberg::Vst::kOffline;
+                data.symbolicSampleSize = Steinberg::Vst::kSample32;
+                data.numSamples = 32;
+                data.inputParameterChanges = &inputChanges;
+                data.outputParameterChanges = &outputChanges;
+                data.numInputs = 0;
+                data.numOutputs = 0;
+                data.inputs = nullptr;
+                data.outputs = nullptr;
+
+                auto processResult = m_processor->process(data);
+                spdlog::info("    process: {}", processResult);
+
+                // 5. Stop processing and deactivate
+                m_processor->setProcessing(false);
+                m_component->setActive(false);
+
+                // 6. Save component state and sync to controller
+                auto* stateStream = new MemoryStream();
+                if (m_component->getState(stateStream) == kResultTrue) {
+                    stateStream->seek(0, IBStream::kIBSeekSet, nullptr);
+                    m_controller->setComponentState(stateStream);
+                    spdlog::info("    State synced to controller ({} bytes)", stateStream->getSize());
+                }
+                stateStream->release();
+
+                applied = true;
+            } else {
+                spdlog::warn("    setupProcessing failed, falling back to setParamNormalized only");
+                // Last resort: just set the parameter (won't fully work but better than nothing)
+                m_controller->setParamNormalized(programChangeParamId, normValue);
+                applied = true;
+            }
         }
     }
 

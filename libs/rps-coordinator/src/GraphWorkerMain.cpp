@@ -213,8 +213,8 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
     }
 
     const auto& cfg = *node.pluginConfig;
-    report(spdlog::level::info, "Loading plugin for node '{}': {} ({})",
-           nodeId, cfg.pluginPath, cfg.format);
+    report(spdlog::level::info, "Loading plugin for node '{}': {} ({}, uid='{}')",
+           nodeId, cfg.pluginPath, cfg.format, cfg.pluginUid);
 
     auto host = factory(cfg.format);
     if (!host) {
@@ -223,17 +223,17 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
 
     bool loadOk = true;
 #ifdef _WIN32
-    struct LoadCtx { rps::gui::IPluginGuiHost* h; const char* path; };
-    LoadCtx lctx{host.get(), cfg.pluginPath.c_str()};
+    struct LoadCtx { rps::gui::IPluginGuiHost* h; const char* path; const char* uid; };
+    LoadCtx lctx{host.get(), cfg.pluginPath.c_str(), cfg.pluginUid.c_str()};
     if (!sehProtectedCall([](void* p) {
         auto* c = static_cast<LoadCtx*>(p);
-        c->h->loadPlugin(boost::filesystem::path(c->path));
+        c->h->loadPlugin(boost::filesystem::path(c->path), c->uid);
     }, &lctx)) {
         report(spdlog::level::err, "  CRASH during loadPlugin: {}", formatSehException());
         loadOk = false;
     }
 #else
-    host->loadPlugin(boost::filesystem::path(cfg.pluginPath));
+    host->loadPlugin(boost::filesystem::path(cfg.pluginPath), cfg.pluginUid);
 #endif
     if (!loadOk) {
         return nullptr;
@@ -745,6 +745,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     // Load plugins for each PluginNode
     std::unordered_map<std::string, std::unique_ptr<rps::gui::IPluginGuiHost>> pluginHosts;
     std::unordered_map<std::string, std::string> pluginPaths;
+    std::unordered_map<std::string, std::string> pluginUids;
     for (const auto& [nodeId, node] : graph.nodes()) {
         if (node.type != NodeType::Plugin) continue;
         try {
@@ -757,7 +758,10 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             if (auto* mutableNode = graph.findNodeMut(nodeId)) {
                 mutableNode->latencySamples = lat;
             }
-            pluginPaths[nodeId] = node.pluginConfig->pluginPath;
+            if (node.pluginConfig.has_value()) {
+                pluginPaths[nodeId] = node.pluginConfig->pluginPath;
+                pluginUids[nodeId] = node.pluginConfig->pluginUid;
+            }
             pluginHosts[nodeId] = std::move(host);
         } catch (const std::exception& e) {
             report(spdlog::level::err, "Failed to load plugin for node '{}': {}", nodeId, e.what());
@@ -1326,7 +1330,8 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     if (n.type != NodeType::Plugin) continue;
                     keepPlugins.insert(nid);
                     bool needLoad = !pluginHosts.contains(nid) ||
-                        (n.pluginConfig && pluginPaths[nid] != n.pluginConfig->pluginPath);
+                        (n.pluginConfig && (pluginPaths[nid] != n.pluginConfig->pluginPath ||
+                                            pluginUids[nid] != n.pluginConfig->pluginUid));
                     if (needLoad) {
                         uint32_t lat = 0;
                         auto newHost = loadPluginForNode(nid, n, nextBase.config(), factory, lat);
@@ -1337,6 +1342,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                             mut->latencySamples = lat;
                         }
                         pluginPaths[nid] = n.pluginConfig->pluginPath;
+                        pluginUids[nid] = n.pluginConfig->pluginUid;
                         lastPluginLatencies[nid] = lat;
                         pluginHosts[nid] = std::move(newHost);
                     }
@@ -1350,6 +1356,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 for (auto it = pluginHosts.begin(); it != pluginHosts.end(); ) {
                     if (!keepPlugins.contains(it->first)) {
                         pluginPaths.erase(it->first);
+                        pluginUids.erase(it->first);
                         lastPluginLatencies.erase(it->first);
                         safeReleaseOnePlugin(it->first, it->second);
                         it = pluginHosts.erase(it);
@@ -1408,6 +1415,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
                 auto* guiHost = hostIt->second.get();
                 const std::string& plugPath = pathIt->second;
+                const std::string plugUid = pluginUids.contains(nodeId) ? pluginUids[nodeId] : "";
 
                 if (!SDL_WasInit(SDL_INIT_VIDEO)) {
 #ifdef __linux__
@@ -1424,7 +1432,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 }
 
                 try {
-                    auto openRes = guiHost->open(boost::filesystem::path(plugPath));
+                    auto openRes = guiHost->open(boost::filesystem::path(plugPath), plugUid);
                     report(spdlog::level::info, "Node '{}' GUI opened: '{}' ({}x{})",
                            nodeId, openRes.name, openRes.width, openRes.height);
 

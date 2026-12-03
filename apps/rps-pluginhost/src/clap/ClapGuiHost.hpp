@@ -33,8 +33,10 @@ public:
     ClapGuiHost(ClapGuiHost&&) = delete;
     ClapGuiHost& operator=(ClapGuiHost&&) = delete;
 
-    OpenResult open(const boost::filesystem::path& pluginPath) override;
-    void loadPlugin(const boost::filesystem::path& pluginPath) override;
+    OpenResult open(const boost::filesystem::path& pluginPath,
+                    const std::string& pluginUid = "") override;
+    void loadPlugin(const boost::filesystem::path& pluginPath,
+                    const std::string& pluginUid = "") override;
     void runEventLoop(
         std::function<void(const std::string& reason)> closedCb,
         std::function<void(std::vector<rps::gui::ParameterValueUpdate>)> paramChangeCb = nullptr) override;

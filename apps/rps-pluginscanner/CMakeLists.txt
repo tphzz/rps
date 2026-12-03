@@ -63,6 +63,12 @@ add_custom_target(rps-pluginscanner-deps ALL
 
 if(WIN32)
     target_link_libraries(rps-pluginscanner PRIVATE ws2_32 ole32)
+    # 8MB stack for JUCE/oversampling plugins during latency probing
+    if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+        target_link_options(rps-pluginscanner PRIVATE "LINKER:/STACK:8388608")
+    else()
+        target_link_options(rps-pluginscanner PRIVATE -Wl,--stack,8388608)
+    endif()
 elseif(APPLE)
     target_link_libraries(rps-pluginscanner PRIVATE dl "-framework CoreFoundation" "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation")
 else()

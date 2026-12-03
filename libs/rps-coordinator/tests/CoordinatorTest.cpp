@@ -158,9 +158,12 @@ TEST(Coordinator_SerializeDeserialize) {
     Coordinator coord;
     auto gId = coord.createGraph({48000, 128});
     coord.addNode(gId, createInputNode("in", {{ChannelFormat::Stereo, 2}, ""}));
+    coord.addNode(gId, createPluginNode("plug", {"/plugins/WaveShell.vst3", "vst3", "565354415043536170692D3235303020"},
+                                        {ChannelFormat::Stereo, 2}));
     coord.addNode(gId, createGainNode("gain", {{ChannelFormat::Stereo, 2}, 0.5f, false, false}));
     coord.addNode(gId, createOutputNode("out", {{ChannelFormat::Stereo, 2}, ""}));
-    coord.connectNodes(gId, "in", 0, "gain", 0);
+    coord.connectNodes(gId, "in", 0, "plug", 0);
+    coord.connectNodes(gId, "plug", 0, "gain", 0);
     coord.connectNodes(gId, "gain", 0, "out", 0);
 
     auto json = coord.serializeGraph(gId);
@@ -171,8 +174,15 @@ TEST(Coordinator_SerializeDeserialize) {
     ASSERT_TRUE(gId != gId2);
 
     auto info = coord.getGraphInfo(gId2);
-    ASSERT_EQ(info.nodeCount, static_cast<uint32_t>(3));
-    ASSERT_EQ(info.edgeCount, static_cast<uint32_t>(2));
+    ASSERT_EQ(info.nodeCount, static_cast<uint32_t>(4));
+    ASSERT_EQ(info.edgeCount, static_cast<uint32_t>(3));
+
+    const auto* g2 = coord.getGraph(gId2);
+    ASSERT_TRUE(g2 != nullptr);
+    const auto* plugNode = g2->findNode("plug");
+    ASSERT_TRUE(plugNode != nullptr && plugNode->pluginConfig.has_value());
+    ASSERT_EQ(plugNode->pluginConfig->pluginPath, std::string("/plugins/WaveShell.vst3"));
+    ASSERT_EQ(plugNode->pluginConfig->pluginUid, std::string("565354415043536170692D3235303020"));
 }
 
 // ---------------------------------------------------------------------------

@@ -175,6 +175,19 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
     border-color: {COLOR_ACCENT};
 }}
+QComboBox QLineEdit {{
+    border: none;
+    padding: 0px;
+    background: transparent;
+}}
+QComboBox QAbstractItemView, QListView {{
+    background-color: {COLOR_BG_PANEL};
+    color: {COLOR_TEXT};
+    border: 1px solid {COLOR_BORDER};
+    selection-background-color: #1E3A5F;
+    selection-color: #FFFFFF;
+    outline: 0;
+}}
 QTableWidget, QTreeWidget, QListWidget {{
     background-color: {COLOR_BG_INPUT};
     alternate-background-color: #1C1F26;

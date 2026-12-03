@@ -75,6 +75,9 @@ json::object nodeToJson(const GraphNode& node) {
             if (node.pluginConfig) {
                 config["pluginPath"] = node.pluginConfig->pluginPath;
                 config["format"] = node.pluginConfig->format;
+                if (!node.pluginConfig->pluginUid.empty()) {
+                    config["pluginUid"] = node.pluginConfig->pluginUid;
+                }
                 // Store the I/O layout from the first input port
                 if (!node.inputPorts.empty()) {
                     config["ioLayout"] = layoutToJson(node.inputPorts[0].layout);
@@ -185,6 +188,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             PluginNodeConfig c;
             if (config.contains("pluginPath")) c.pluginPath = json::value_to<std::string>(config.at("pluginPath"));
             if (config.contains("format")) c.format = json::value_to<std::string>(config.at("format"));
+            if (config.contains("pluginUid")) c.pluginUid = json::value_to<std::string>(config.at("pluginUid"));
             ChannelLayout ioLayout;
             if (config.contains("ioLayout")) ioLayout = layoutFromJson(config.at("ioLayout").as_object());
             auto node = createPluginNode(id, c, ioLayout);

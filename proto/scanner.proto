@@ -6,6 +6,9 @@ message ScanCommand {
   string plugin_path = 1;
   string format = 2;
   bool requires_ui = 3;
+  bool probe_latency = 4;
+  uint32 latency_sample_rate = 5;
+  string plugin_uid = 6;
 }
 
 // Scanner IPC — scanner worker → orchestrator (wrapper)
@@ -31,6 +34,9 @@ message ScanResultEvent {
   uint32 num_outputs = 11;
   repeated ParameterInfo parameters = 12;
   map<string, string> extra_data = 13;
+  int32 latency_samples = 14;
+  bool has_latency = 15;
+  uint32 latency_sample_rate = 16;
 
   message ParameterInfo {
     uint32 id = 1;

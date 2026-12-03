@@ -93,6 +93,37 @@ RpsServiceImpl::RpsServiceImpl(const std::string& dbPath, const std::string& sca
         }
     }
     m_coordinator.setHostBinaryPath(hostBin.string());
+    m_guiManager.setLatencyLearnedCallback(
+        [this](const std::string& path, const std::string& uid, uint32_t lat, uint32_t sr) {
+            recordLearnedLatency(path, uid, lat, sr);
+        });
+}
+
+void RpsServiceImpl::recordLearnedLatency(const std::string& pluginPath,
+                                          const std::string& pluginUid,
+                                          uint32_t latencySamples,
+                                          uint32_t sampleRate) {
+    if (pluginPath.empty() || sampleRate == 0) return;
+    const std::string cacheKey = pluginUid.empty() ? pluginPath : (pluginPath + "#" + pluginUid);
+    {
+        std::lock_guard<std::mutex> lock(m_latencyCacheMutex);
+        auto it = m_persistedLatency.find(cacheKey);
+        if (it != m_persistedLatency.end() &&
+            it->second.first == latencySamples &&
+            it->second.second == sampleRate) {
+            return;
+        }
+        m_persistedLatency[cacheKey] = {latencySamples, sampleRate};
+    }
+    try {
+        rps::engine::db::DatabaseManager db(m_dbPath);
+        db.initializeSchema();
+        db.updatePluginLatency(pluginPath, static_cast<int32_t>(latencySamples), sampleRate, pluginUid);
+        spdlog::debug("Persisted learned latency for '{}' (uid='{}'): {} samples @ {}Hz",
+                      pluginPath, pluginUid, latencySamples, sampleRate);
+    } catch (const std::exception& e) {
+        spdlog::warn("Failed to persist learned latency for '{}': {}", pluginPath, e.what());
+    }
 }
 
 void RpsServiceImpl::setServer(grpc::Server* server) {
@@ -189,13 +220,128 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
         rps::engine::db::DatabaseManager db(m_dbPath);
         db.initializeSchema();
 
-        std::string sql = "SELECT id, format, path, name, uid, vendor, version, category, num_inputs, num_outputs "
-                          "FROM plugins WHERE status = 'SUCCESS'";
-        auto formatFilter = request->format_filter();
+        std::string sql = R"(
+            SELECT
+                p.id,
+                p.format,
+                p.path,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.name, ''), p.name, '')
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.name, ''), p.name, '')
+                    ELSE COALESCE(p.name, '')
+                END AS eff_name,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.uid, ''), p.uid, '')
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.uid, ''), p.uid, '')
+                    ELSE COALESCE(p.uid, '')
+                END AS eff_uid,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.vendor, ''), p.vendor, '')
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.vendor, ''), p.vendor, '')
+                    ELSE COALESCE(p.vendor, '')
+                END AS eff_vendor,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.version, ''), p.version, '')
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.version, ''), p.version, '')
+                    ELSE COALESCE(p.version, '')
+                END AS eff_version,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.sub_categories, ''), NULLIF(c.category, ''), p.category, '')
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.category, ''), p.category, '')
+                    ELSE COALESCE(p.category, '')
+                END AS eff_category,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(c.num_inputs, 0) > 0 THEN c.num_inputs
+                             WHEN lower(COALESCE(c.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_inputs, 0)
+                             ELSE 0 END
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(cp.num_inputs, 0) > 0 THEN cp.num_inputs
+                             WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_inputs, 0)
+                             ELSE 0 END
+                    ELSE COALESCE(p.num_inputs, 0)
+                END AS eff_inputs,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(c.num_outputs, 0) > 0 THEN c.num_outputs
+                             WHEN lower(COALESCE(c.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_outputs, 0)
+                             ELSE 0 END
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(cp.num_outputs, 0) > 0 THEN cp.num_outputs
+                             WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_outputs, 0)
+                             ELSE 0 END
+                    ELSE COALESCE(p.num_outputs, 0)
+                END AS eff_outputs,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(c.latency_samples, -1) >= 0 THEN c.latency_samples
+                             WHEN lower(COALESCE(c.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_samples, -1)
+                             ELSE -1 END
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(cp.latency_samples, -1) >= 0 THEN cp.latency_samples
+                             WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_samples, -1)
+                             ELSE -1 END
+                    ELSE COALESCE(p.latency_samples, -1)
+                END AS eff_latency_samples,
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(c.latency_samples, -1) >= 0 THEN COALESCE(c.latency_sample_rate, 0)
+                             WHEN lower(COALESCE(c.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_sample_rate, 0)
+                             ELSE 0 END
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(cp.latency_samples, -1) >= 0 THEN COALESCE(cp.latency_sample_rate, 0)
+                             WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_sample_rate, 0)
+                             ELSE 0 END
+                    ELSE COALESCE(p.latency_sample_rate, 0)
+                END AS eff_latency_sr,
+                CASE
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.description, ''), p.description, '')
+                    ELSE COALESCE(p.description, '')
+                END AS eff_description,
+                CASE
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.url, ''), p.url, '')
+                    ELSE COALESCE(p.url, '')
+                END AS eff_url,
+                COALESCE(p.status, ''),
+                COALESCE(p.error_message, ''),
+                COALESCE(p.scan_time_ms, 0),
+                COALESCE(p.file_mtime, ''),
+                COALESCE(p.file_hash, ''),
+                COALESCE(p.factory_email, ''),
+                COALESCE(p.factory_flags, 0),
+                COALESCE(p.architecture, ''),
+                COALESCE(p.last_scanned, ''),
+                COALESCE(pc.param_count, 0),
+                CASE
+                    WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN c.class_index
+                    WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN cp.plugin_index
+                    ELSE -1
+                END AS eff_class_index,
+                COALESCE(c.class_category, ''),
+                COALESCE(c.sub_categories, ''),
+                COALESCE(c.sdk_version, ''),
+                COALESCE(c.class_flags, 0),
+                COALESCE(c.cardinality, 0)
+            FROM plugins p
+            LEFT JOIN vst3_classes c
+                ON p.format = 'vst3'
+                AND c.plugin_id = p.id
+                AND c.class_category IN ('Audio Module Class', 'Audio Mix Processor', '')
+            LEFT JOIN clap_plugins cp
+                ON p.format = 'clap'
+                AND cp.plugin_id = p.id
+            LEFT JOIN (
+                SELECT plugin_id, COUNT(*) AS param_count
+                FROM parameters
+                GROUP BY plugin_id
+            ) pc ON pc.plugin_id = p.id
+            WHERE p.status = 'SUCCESS'
+        )";
+        const auto& formatFilter = request->format_filter();
         if (!formatFilter.empty()) {
-            sql += " AND format = ?";
+            sql += " AND p.format = ?";
         }
-        sql += " ORDER BY name";
+        sql += " ORDER BY eff_name COLLATE NOCASE";
 
         sqlite3* rawDb = db.rawDb();
         sqlite3_stmt* stmt = nullptr;
@@ -207,25 +353,43 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
             sqlite3_bind_text(stmt, 1, formatFilter.c_str(), -1, SQLITE_TRANSIENT);
         }
 
+        auto colStr = [&](int col) -> const char* {
+            const auto* txt = sqlite3_column_text(stmt, col);
+            return txt ? reinterpret_cast<const char*>(txt) : "";
+        };
+
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             auto* plugin = response->add_plugins();
             plugin->set_id(sqlite3_column_int64(stmt, 0));
-            if (sqlite3_column_text(stmt, 1))
-                plugin->set_format(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1)));
-            if (sqlite3_column_text(stmt, 2))
-                plugin->set_path(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)));
-            if (sqlite3_column_text(stmt, 3))
-                plugin->set_name(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3)));
-            if (sqlite3_column_text(stmt, 4))
-                plugin->set_uid(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4)));
-            if (sqlite3_column_text(stmt, 5))
-                plugin->set_vendor(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5)));
-            if (sqlite3_column_text(stmt, 6))
-                plugin->set_version(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6)));
-            if (sqlite3_column_text(stmt, 7))
-                plugin->set_category(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 7)));
+            plugin->set_format(colStr(1));
+            plugin->set_path(colStr(2));
+            plugin->set_name(colStr(3));
+            plugin->set_uid(colStr(4));
+            plugin->set_vendor(colStr(5));
+            plugin->set_version(colStr(6));
+            plugin->set_category(colStr(7));
             plugin->set_num_inputs(static_cast<uint32_t>(sqlite3_column_int(stmt, 8)));
             plugin->set_num_outputs(static_cast<uint32_t>(sqlite3_column_int(stmt, 9)));
+            plugin->set_latency_samples(sqlite3_column_int(stmt, 10));
+            plugin->set_latency_sample_rate(static_cast<uint32_t>(sqlite3_column_int(stmt, 11)));
+            plugin->set_description(colStr(12));
+            plugin->set_url(colStr(13));
+            plugin->set_status(colStr(14));
+            plugin->set_error_message(colStr(15));
+            plugin->set_scan_time_ms(sqlite3_column_int64(stmt, 16));
+            plugin->set_file_mtime(colStr(17));
+            plugin->set_file_hash(colStr(18));
+            plugin->set_factory_email(colStr(19));
+            plugin->set_factory_flags(sqlite3_column_int(stmt, 20));
+            plugin->set_architecture(colStr(21));
+            plugin->set_last_scanned(colStr(22));
+            plugin->set_parameter_count(static_cast<uint32_t>(sqlite3_column_int(stmt, 23)));
+            plugin->set_class_index(sqlite3_column_int(stmt, 24));
+            plugin->set_class_category(colStr(25));
+            plugin->set_sub_categories(colStr(26));
+            plugin->set_sdk_version(colStr(27));
+            plugin->set_class_flags(sqlite3_column_int64(stmt, 28));
+            plugin->set_cardinality(sqlite3_column_int64(stmt, 29));
         }
         sqlite3_finalize(stmt);
 
@@ -253,8 +417,8 @@ grpc::Status RpsServiceImpl::OpenPluginGui(grpc::ServerContext* /*context*/,
         return grpc::Status::OK;
     }
 
-    spdlog::info("OpenPluginGui: path={} format={} audio={}", pluginPath, format,
-                 request->enable_audio());
+    spdlog::info("OpenPluginGui: path={} uid='{}' format={} audio={}", pluginPath,
+                 request->plugin_uid(), format, request->enable_audio());
 
     AudioConfig audioConfig;
     audioConfig.enabled = request->enable_audio();
@@ -265,7 +429,7 @@ grpc::Status RpsServiceImpl::OpenPluginGui(grpc::ServerContext* /*context*/,
         audioConfig.audioDevice = request->audio_device();
     }
 
-    m_guiManager.openGui(pluginPath, format, writer, audioConfig);
+    m_guiManager.openGui(pluginPath, format, writer, audioConfig, request->plugin_uid());
     return grpc::Status::OK;
 }
 
@@ -273,9 +437,9 @@ grpc::Status RpsServiceImpl::ClosePluginGui(grpc::ServerContext* /*context*/,
                                              const rps::v1::ClosePluginGuiRequest* request,
                                              rps::v1::ClosePluginGuiResponse* response) {
     auto pluginPath = request->plugin_path();
-    bool wasOpen = m_guiManager.closeGui(pluginPath);
+    bool wasOpen = m_guiManager.closeGui(pluginPath, request->plugin_uid());
     response->set_was_open(wasOpen);
-    spdlog::info("ClosePluginGui: path={} was_open={}", pluginPath, wasOpen);
+    spdlog::info("ClosePluginGui: path={} uid='{}' was_open={}", pluginPath, request->plugin_uid(), wasOpen);
     return grpc::Status::OK;
 }
 
@@ -283,9 +447,9 @@ grpc::Status RpsServiceImpl::ShowPluginGui(grpc::ServerContext* /*context*/,
                                             const rps::v1::ShowPluginGuiRequest* request,
                                             rps::v1::ShowPluginGuiResponse* response) {
     auto pluginPath = request->plugin_path();
-    bool ok = m_guiManager.showGui(pluginPath);
+    bool ok = m_guiManager.showGui(pluginPath, request->plugin_uid());
     response->set_success(ok);
-    spdlog::info("ShowPluginGui: path={} success={}", pluginPath, ok);
+    spdlog::info("ShowPluginGui: path={} uid='{}' success={}", pluginPath, request->plugin_uid(), ok);
     return grpc::Status::OK;
 }
 
@@ -295,10 +459,10 @@ grpc::Status RpsServiceImpl::SetPluginGuiAlwaysOnTop(
         rps::v1::SetPluginGuiAlwaysOnTopResponse* response) {
     const auto& pluginPath = request->plugin_path();
     const bool alwaysOnTop = request->always_on_top();
-    const bool ok = m_guiManager.setGuiAlwaysOnTop(pluginPath, alwaysOnTop);
+    const bool ok = m_guiManager.setGuiAlwaysOnTop(pluginPath, alwaysOnTop, request->plugin_uid());
     response->set_success(ok);
-    spdlog::debug("SetPluginGuiAlwaysOnTop: path={} always_on_top={} success={}",
-                  pluginPath, alwaysOnTop, ok);
+    spdlog::debug("SetPluginGuiAlwaysOnTop: path={} uid='{}' always_on_top={} success={}",
+                  pluginPath, request->plugin_uid(), alwaysOnTop, ok);
     return grpc::Status::OK;
 }
 
@@ -306,9 +470,9 @@ grpc::Status RpsServiceImpl::ClosePluginSession(grpc::ServerContext* /*context*/
                                                  const rps::v1::ClosePluginSessionRequest* request,
                                                  rps::v1::ClosePluginSessionResponse* response) {
     auto pluginPath = request->plugin_path();
-    bool wasOpen = m_guiManager.closeSession(pluginPath);
+    bool wasOpen = m_guiManager.closeSession(pluginPath, request->plugin_uid());
     response->set_was_open(wasOpen);
-    spdlog::info("ClosePluginSession: path={} was_open={}", pluginPath, wasOpen);
+    spdlog::info("ClosePluginSession: path={} uid='{}' was_open={}", pluginPath, request->plugin_uid(), wasOpen);
     return grpc::Status::OK;
 }
 
@@ -320,10 +484,10 @@ grpc::Status RpsServiceImpl::GetPluginState(grpc::ServerContext* /*context*/,
                                              const rps::v1::GetPluginStateRequest* request,
                                              rps::v1::GetPluginStateResponse* response) {
     auto pluginPath = request->plugin_path();
-    spdlog::info("GetPluginState: path={}", pluginPath);
+    spdlog::info("GetPluginState: path={} uid='{}'", pluginPath, request->plugin_uid());
 
     std::string sessionFormat;
-    auto result = m_guiManager.getState(pluginPath, &sessionFormat);
+    auto result = m_guiManager.getState(pluginPath, &sessionFormat, request->plugin_uid());
     response->set_state_data(result.state_data());
     response->set_success(result.success());
     if (!result.error().empty()) {
@@ -339,9 +503,9 @@ grpc::Status RpsServiceImpl::SetPluginState(grpc::ServerContext* /*context*/,
                                              const rps::v1::SetPluginStateRequest* request,
                                              rps::v1::SetPluginStateResponse* response) {
     auto pluginPath = request->plugin_path();
-    spdlog::info("SetPluginState: path={} size={}", pluginPath, request->state_data().size());
+    spdlog::info("SetPluginState: path={} uid='{}' size={}", pluginPath, request->plugin_uid(), request->state_data().size());
 
-    auto result = m_guiManager.setState(pluginPath, request->state_data());
+    auto result = m_guiManager.setState(pluginPath, request->state_data(), request->plugin_uid());
     response->set_success(result.success());
     if (!result.error().empty()) {
         response->set_error(result.error());
@@ -356,9 +520,9 @@ grpc::Status RpsServiceImpl::LoadPreset(grpc::ServerContext* /*context*/,
                                          rps::v1::LoadPresetResponse* response) {
     auto pluginPath = request->plugin_path();
     auto presetId = request->preset_id();
-    spdlog::info("LoadPreset: path={} preset_id={}", pluginPath, presetId);
+    spdlog::info("LoadPreset: path={} uid='{}' preset_id={}", pluginPath, request->plugin_uid(), presetId);
 
-    auto result = m_guiManager.loadPreset(pluginPath, presetId);
+    auto result = m_guiManager.loadPreset(pluginPath, presetId, request->plugin_uid());
     response->set_success(result.success());
     if (!result.error().empty()) {
         response->set_error(result.error());
@@ -594,7 +758,8 @@ grpc::Status RpsServiceImpl::StreamAudio(
     // Plugin mode: route through GUI session's audio ring (existing behavior)
     // ---------------------------------------------------------------------------
     const auto& pluginPath = firstBlock.plugin_path();
-    auto* ring = m_guiManager.getAudioRing(pluginPath);
+    const auto& pluginUid = firstBlock.plugin_uid();
+    auto* ring = m_guiManager.getAudioRing(pluginPath, pluginUid);
     if (!ring) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND,
                             "No audio session for plugin: " + pluginPath);
@@ -746,6 +911,7 @@ coordinator::GraphNode protoNodeToGraphNode(const rps::v1::GraphNodeMsg& msg) {
             coordinator::PluginNodeConfig c;
             c.pluginPath = msg.plugin_path();
             c.format = msg.plugin_format();
+            c.pluginUid = msg.plugin_uid();
             coordinator::ChannelLayout ioLayout;
             if (msg.has_plugin_io_layout()) {
                 ioLayout = protoToLayout(msg.plugin_io_layout());
@@ -1026,6 +1192,7 @@ grpc::Status RpsServiceImpl::CreateChain(grpc::ServerContext* /*context*/,
             coordinator::PluginNodeConfig pc;
             pc.pluginPath = entry.plugin_path();
             pc.format = entry.format();
+            pc.pluginUid = entry.plugin_uid();
             m_coordinator.addNode(graphId, coordinator::createPluginNode(nodeId, pc, layout));
             nodeIds.push_back(nodeId);
         }
@@ -1120,6 +1287,14 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
 
             if (auto it = telemetry.nodeOwnLatency.find(nodeId); it != telemetry.nodeOwnLatency.end()) {
                 nd->set_latency_samples(it->second);
+                if (info.state == coordinator::GraphState::Active &&
+                    node.type == coordinator::NodeType::Plugin &&
+                    node.pluginConfig) {
+                    recordLearnedLatency(node.pluginConfig->pluginPath,
+                                         node.pluginConfig->pluginUid,
+                                         it->second,
+                                         telemetry.sampleRate);
+                }
             } else {
                 nd->set_latency_samples(node.latencySamples);
             }
@@ -1136,6 +1311,7 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
             if (node.pluginConfig) {
                 nd->set_plugin_path(node.pluginConfig->pluginPath);
                 nd->set_format(node.pluginConfig->format);
+                nd->set_plugin_uid(node.pluginConfig->pluginUid);
             }
             if (node.inputConfig) {
                 nd->set_shm_name(node.inputConfig->shmName);

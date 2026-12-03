@@ -26,7 +26,7 @@ def cli(ctx, server, server_bin, port, db):
 
 @cli.command()
 @click.option("--formats", "-f", default="all", help="Comma-separated formats or 'all'")
-@click.option("--mode", "-m", default="incremental", type=click.Choice(["full", "incremental"]))
+@click.option("--mode", "-m", default="incremental", type=click.Choice(["full", "incremental", "scan-latencies", "scan-latencies-all"]))
 @click.option("--jobs", "-j", default=6, type=int, help="Parallel workers")
 @click.option("--retries", "-r", default=3, type=int, help="Max retries per plugin")
 @click.option("--timeout", "-t", default=120000, type=int, help="Per-plugin timeout in ms")

@@ -60,6 +60,8 @@ class InspectorWidget(QWidget):
         self._node_params_by_id: dict[str, dict[str, dict]] = {}
         self._param_row_map: dict[str, int] = {}
         self._node_presets_cache: dict[str, list[dict]] = {}
+        self._rendered_param_node_id: str | None = None
+        self._rendered_preset_node_id: str | None = None
 
         self._build_ui()
 
@@ -144,6 +146,7 @@ class InspectorWidget(QWidget):
         form = QFormLayout(info_box)
         self.p_id_lbl = QLabel("—")
         self.p_id_lbl.setFont(mono_font(9.0))
+        self.p_name_lbl = QLabel("—")
         self.p_fmt_lbl = QLabel("—")
         self.p_slice_lbl = QLabel("—")
         self.p_own_lat_lbl = QLabel("—")
@@ -153,12 +156,17 @@ class InspectorWidget(QWidget):
         self.p_path_lbl = QLabel("—")
         self.p_path_lbl.setWordWrap(True)
         self.p_path_lbl.setFont(mono_font(8.0))
+        self.p_uid_lbl = QLabel("—")
+        self.p_uid_lbl.setWordWrap(True)
+        self.p_uid_lbl.setFont(mono_font(8.0))
         form.addRow("Node ID:", self.p_id_lbl)
+        form.addRow("Plugin:", self.p_name_lbl)
         form.addRow("Format:", self.p_fmt_lbl)
         form.addRow("Slice:", self.p_slice_lbl)
         form.addRow("Own Latency:", self.p_own_lat_lbl)
         form.addRow("Cumulative Latency:", self.p_cum_lat_lbl)
         form.addRow("Path:", self.p_path_lbl)
+        form.addRow("UID:", self.p_uid_lbl)
         layout.addWidget(info_box)
 
         # Action buttons
@@ -218,10 +226,17 @@ class InspectorWidget(QWidget):
         self.p_param_table.setHorizontalHeaderLabels(["#", "Name", "Value", "Display"])
         self.p_param_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.p_param_table.setAlternatingRowColors(True)
-        self.p_param_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.p_param_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.p_param_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.p_param_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.p_param_table.verticalHeader().setVisible(False)
+        self.p_param_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.p_param_table.verticalHeader().setDefaultSectionSize(22)
+        p_hdr = self.p_param_table.horizontalHeader()
+        p_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        p_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        p_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        p_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.p_param_table.setColumnWidth(0, 46)
+        self.p_param_table.setColumnWidth(2, 72)
+        self.p_param_table.setColumnWidth(3, 96)
         pl.addWidget(self.p_param_table)
         sub_tabs.addTab(ptab, "Parameters")
 
@@ -246,9 +261,15 @@ class InspectorWidget(QWidget):
         self.p_preset_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.p_preset_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.p_preset_table.setAlternatingRowColors(True)
-        self.p_preset_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.p_preset_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.p_preset_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.p_preset_table.verticalHeader().setVisible(False)
+        self.p_preset_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.p_preset_table.verticalHeader().setDefaultSectionSize(22)
+        pr_hdr = self.p_preset_table.horizontalHeader()
+        pr_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        pr_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        pr_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.p_preset_table.setColumnWidth(0, 44)
+        self.p_preset_table.setColumnWidth(2, 100)
         self.p_preset_table.itemDoubleClicked.connect(lambda _: self._emit_load_selected_preset())
         prl.addWidget(self.p_preset_table)
 
@@ -413,11 +434,19 @@ class InspectorWidget(QWidget):
         self.slices_table = QTableWidget(0, 5)
         self.slices_table.setHorizontalHeaderLabels(["#", "Slice ID", "State", "PID", "Nodes"])
         self.slices_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.slices_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.slices_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.slices_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.slices_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.slices_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.slices_table.verticalHeader().setVisible(False)
+        self.slices_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.slices_table.verticalHeader().setDefaultSectionSize(22)
+        s_hdr = self.slices_table.horizontalHeader()
+        s_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        s_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        s_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        s_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        s_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.slices_table.setColumnWidth(0, 36)
+        self.slices_table.setColumnWidth(1, 90)
+        self.slices_table.setColumnWidth(2, 74)
+        self.slices_table.setColumnWidth(3, 64)
         self.slices_table.itemSelectionChanged.connect(self._on_diag_slice_selected)
         layout.addWidget(self.slices_table)
 
@@ -425,20 +454,34 @@ class InspectorWidget(QWidget):
         self.pdc_table = QTableWidget(0, 4)
         self.pdc_table.setHorizontalHeaderLabels(["PDC Node", "Compensated Edge", "Delay", "Slice"])
         self.pdc_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.pdc_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.pdc_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.pdc_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.pdc_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.pdc_table.verticalHeader().setVisible(False)
+        self.pdc_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.pdc_table.verticalHeader().setDefaultSectionSize(22)
+        pdc_hdr = self.pdc_table.horizontalHeader()
+        pdc_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        pdc_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        pdc_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        pdc_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.pdc_table.setColumnWidth(0, 76)
+        self.pdc_table.setColumnWidth(2, 92)
+        self.pdc_table.setColumnWidth(3, 46)
         layout.addWidget(self.pdc_table)
 
         layout.addWidget(QLabel("Cross-Slice SHM Bridges"))
         self.bridges_table = QTableWidget(0, 4)
         self.bridges_table.setHorizontalHeaderLabels(["SHM Name", "Slices", "Edge", "Latency"])
         self.bridges_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.bridges_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.bridges_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.bridges_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.bridges_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.bridges_table.verticalHeader().setVisible(False)
+        self.bridges_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.bridges_table.verticalHeader().setDefaultSectionSize(22)
+        br_hdr = self.bridges_table.horizontalHeader()
+        br_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        br_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        br_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        br_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        self.bridges_table.setColumnWidth(1, 68)
+        self.bridges_table.setColumnWidth(2, 110)
+        self.bridges_table.setColumnWidth(3, 86)
         layout.addWidget(self.bridges_table)
 
         layout.addWidget(QLabel("Selected Slice stderr:"))
@@ -452,11 +495,22 @@ class InspectorWidget(QWidget):
     # --- Public update methods ---
 
     def set_graph(self, graph: GraphDetailModel | None) -> None:
+        prev_gid = self._graph.graph_id if self._graph else None
+        new_gid = graph.graph_id if graph else None
+        if new_gid != prev_gid:
+            self._node_params_cache.clear()
+            self._node_params_by_id.clear()
+            self._param_row_map.clear()
+            self._node_presets_cache.clear()
+            self._rendered_param_node_id = None
+            self._rendered_preset_node_id = None
         self._graph = graph
         if graph is None:
             self._selected_node = None
             self._selected_edge = None
             self._selected_slice = None
+            self._rendered_param_node_id = None
+            self._rendered_preset_node_id = None
             self.g_id_lbl.setText("—")
             self.g_state_lbl.setText("—")
             self.g_strat_lbl.setText("—")
@@ -480,35 +534,47 @@ class InspectorWidget(QWidget):
         self.g_shm_lbl.setText(graph.audio_shm_name or "(inactive)")
 
         # Populate Slices table
-        self.slices_table.setRowCount(len(graph.slices))
-        for row, s in enumerate(graph.slices):
-            idx_item = QTableWidgetItem(f"S{s.slice_index}")
-            idx_item.setData(Qt.ItemDataRole.UserRole, s)
-            self.slices_table.setItem(row, 0, idx_item)
-            self.slices_table.setItem(row, 1, QTableWidgetItem(s.slice_id))
-            self.slices_table.setItem(row, 2, QTableWidgetItem(s.state.upper()))
-            self.slices_table.setItem(row, 3, QTableWidgetItem(str(s.pid) if s.pid > 0 else "—"))
-            self.slices_table.setItem(row, 4, QTableWidgetItem(", ".join(s.node_ids)))
+        self.slices_table.setUpdatesEnabled(False)
+        try:
+            self.slices_table.setRowCount(len(graph.slices))
+            for row, s in enumerate(graph.slices):
+                idx_item = QTableWidgetItem(f"S{s.slice_index}")
+                idx_item.setData(Qt.ItemDataRole.UserRole, s)
+                self.slices_table.setItem(row, 0, idx_item)
+                self.slices_table.setItem(row, 1, QTableWidgetItem(s.slice_id))
+                self.slices_table.setItem(row, 2, QTableWidgetItem(s.state.upper()))
+                self.slices_table.setItem(row, 3, QTableWidgetItem(str(s.pid) if s.pid > 0 else "—"))
+                self.slices_table.setItem(row, 4, QTableWidgetItem(", ".join(s.node_ids)))
+        finally:
+            self.slices_table.setUpdatesEnabled(True)
 
         # Populate PDC table
-        self.pdc_table.setRowCount(len(graph.pdc_nodes))
-        for row, p in enumerate(graph.pdc_nodes):
-            self.pdc_table.setItem(row, 0, QTableWidgetItem(p.pdc_node_id))
-            self.pdc_table.setItem(
-                row, 1, QTableWidgetItem(f"{p.source_node_id}:{p.source_port} → {p.dest_node_id}:{p.dest_port}")
-            )
-            self.pdc_table.setItem(row, 2, QTableWidgetItem(f"+{format_latency(p.delay_samples, sr)}"))
-            self.pdc_table.setItem(row, 3, QTableWidgetItem(f"S{p.slice_index}" if p.slice_index >= 0 else "—"))
+        self.pdc_table.setUpdatesEnabled(False)
+        try:
+            self.pdc_table.setRowCount(len(graph.pdc_nodes))
+            for row, p in enumerate(graph.pdc_nodes):
+                self.pdc_table.setItem(row, 0, QTableWidgetItem(p.pdc_node_id))
+                self.pdc_table.setItem(
+                    row, 1, QTableWidgetItem(f"{p.source_node_id}:{p.source_port} → {p.dest_node_id}:{p.dest_port}")
+                )
+                self.pdc_table.setItem(row, 2, QTableWidgetItem(f"+{format_latency(p.delay_samples, sr)}"))
+                self.pdc_table.setItem(row, 3, QTableWidgetItem(f"S{p.slice_index}" if p.slice_index >= 0 else "—"))
+        finally:
+            self.pdc_table.setUpdatesEnabled(True)
 
         # Populate Bridges table
-        self.bridges_table.setRowCount(len(graph.bridges))
-        for row, b in enumerate(graph.bridges):
-            self.bridges_table.setItem(row, 0, QTableWidgetItem(b.shm_name))
-            self.bridges_table.setItem(row, 1, QTableWidgetItem(f"S{b.source_slice_index} → S{b.dest_slice_index}"))
-            self.bridges_table.setItem(
-                row, 2, QTableWidgetItem(f"{b.source_node_id}:{b.source_port} → {b.dest_node_id}:{b.dest_port}")
-            )
-            self.bridges_table.setItem(row, 3, QTableWidgetItem(format_latency(b.latency_samples, sr)))
+        self.bridges_table.setUpdatesEnabled(False)
+        try:
+            self.bridges_table.setRowCount(len(graph.bridges))
+            for row, b in enumerate(graph.bridges):
+                self.bridges_table.setItem(row, 0, QTableWidgetItem(b.shm_name))
+                self.bridges_table.setItem(row, 1, QTableWidgetItem(f"S{b.source_slice_index} → S{b.dest_slice_index}"))
+                self.bridges_table.setItem(
+                    row, 2, QTableWidgetItem(f"{b.source_node_id}:{b.source_port} → {b.dest_node_id}:{b.dest_port}")
+                )
+                self.bridges_table.setItem(row, 3, QTableWidgetItem(format_latency(b.latency_samples, sr)))
+        finally:
+            self.bridges_table.setUpdatesEnabled(True)
 
         # Refresh currently inspected item if still present
         if self._selected_node is not None and not self._selected_node.is_pdc_node:
@@ -535,6 +601,7 @@ class InspectorWidget(QWidget):
         sr = self._graph.sample_rate if self._graph else 48000
         if node.node_type == "plugin":
             self.p_id_lbl.setText(node.node_id)
+            self.p_name_lbl.setText(node.display_title)
             self.p_fmt_lbl.setText(node.plugin_format.upper())
             s_txt = f"S{node.slice_index}" if node.slice_index >= 0 else "unassigned"
             if node.slice_hint:
@@ -543,13 +610,16 @@ class InspectorWidget(QWidget):
             self.p_own_lat_lbl.setText(format_latency(node.latency_samples, sr))
             self.p_cum_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
             self.p_path_lbl.setText(node.plugin_path)
+            self.p_uid_lbl.setText(node.plugin_uid or "—")
             is_active = bool(self._graph and self._graph.state == "active")
             self.p_open_gui_btn.setEnabled(is_active)
             self.p_close_gui_btn.setEnabled(is_active)
             self.p_save_state_btn.setEnabled(is_active)
             self.p_load_state_btn.setEnabled(is_active)
-            self._render_plugin_params()
-            self._render_plugin_presets()
+            if self._rendered_param_node_id != node.node_id:
+                self._render_plugin_params()
+            if self._rendered_preset_node_id != node.node_id:
+                self._render_plugin_presets()
             self.stack.setCurrentWidget(self.page_plugin)
         elif node.node_type == "gain":
             self._updating_gain_ui = True
@@ -628,9 +698,12 @@ class InspectorWidget(QWidget):
         return node_id in self._node_presets_cache
 
     def set_node_parameters(self, node_id: str, params: list[dict]) -> None:
+        prev = self._node_params_cache.get(node_id)
         self._node_params_cache[node_id] = params
         self._node_params_by_id[node_id] = {p["id"]: p for p in params}
         if self._selected_node and self._selected_node.node_id == node_id:
+            if self._rendered_param_node_id == node_id and prev == params:
+                return
             self._render_plugin_params()
 
     def apply_node_parameter_updates(self, node_id: str, updates: list[dict]) -> None:
@@ -654,13 +727,17 @@ class InspectorWidget(QWidget):
                         disp_item.setText(u["display"])
 
     def set_node_presets(self, node_id: str, presets: list[dict]) -> None:
+        prev = self._node_presets_cache.get(node_id)
         self._node_presets_cache[node_id] = presets
         if self._selected_node and self._selected_node.node_id == node_id:
+            if self._rendered_preset_node_id == node_id and prev == presets:
+                return
             self._render_plugin_presets()
 
     def _render_plugin_params(self) -> None:
         if not self._selected_node:
             return
+        self._rendered_param_node_id = self._selected_node.node_id
         params = self._node_params_cache.get(self._selected_node.node_id, [])
         q = self.p_param_filter.text().strip().lower()
         rows = [p for p in params if not (p.get("flags", 0) & 2) and (not q or q in p["name"].lower() or q in p.get("module", "").lower())]
@@ -680,6 +757,7 @@ class InspectorWidget(QWidget):
     def _render_plugin_presets(self) -> None:
         if not self._selected_node:
             return
+        self._rendered_preset_node_id = self._selected_node.node_id
         presets = self._node_presets_cache.get(self._selected_node.node_id, [])
         q = self.p_preset_filter.text().strip().lower()
         rows = [p for p in presets if not q or q in p["name"].lower() or q in p.get("category", "").lower()]

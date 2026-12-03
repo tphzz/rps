@@ -21,7 +21,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from rps_client_gui.models import PluginEntry
+from rps_client_gui.models import (
+    PLUGIN_CATEGORY_FILTERS,
+    PLUGIN_LATENCY_FILTERS,
+    PluginEntry,
+    format_plugin_latency,
+    format_plugin_version,
+    plugin_matches_category,
+    plugin_matches_latency,
+)
+from rps_client_gui.widgets.vendor_filter_combo import VendorFilterCombo
 
 CHANNEL_FORMATS = [
     ("stereo", 2),
@@ -91,7 +100,7 @@ class QuickChainDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("Quick Linear Chain Wizard (CreateChain)")
-        self.resize(620, 460)
+        self.resize(680, 480)
         self._plugins = plugins
 
         root = QVBoxLayout(self)
@@ -120,10 +129,39 @@ class QuickChainDialog(QDialog):
         top.addRow("Audio Config:", cfg_row)
         root.addLayout(top)
 
+        filter_row = QHBoxLayout()
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("Filter available VST3/CLAP plugins…")
+        self.filter_edit.setPlaceholderText("Filter available VST3/CLAP plugins (name, developer, version, category)…")
         self.filter_edit.textChanged.connect(self._populate_available)
-        root.addWidget(self.filter_edit)
+        filter_row.addWidget(self.filter_edit, stretch=1)
+
+        self.fmt_combo = QComboBox()
+        self.fmt_combo.addItems(["All", "vst3", "clap"])
+        self.fmt_combo.currentTextChanged.connect(self._populate_available)
+        filter_row.addWidget(self.fmt_combo)
+
+        self.cat_combo = QComboBox()
+        for key, label in PLUGIN_CATEGORY_FILTERS:
+            self.cat_combo.addItem(label, key)
+        self.cat_combo.currentIndexChanged.connect(self._populate_available)
+        filter_row.addWidget(self.cat_combo)
+        root.addLayout(filter_row)
+
+        filter_row2 = QHBoxLayout()
+        filter_row2.addWidget(QLabel("Developer:"))
+        self.vendor_combo = VendorFilterCombo(min_contents_length=16)
+        hostable = [p for p in self._plugins if p.format.lower() in ("vst3", "clap")]
+        self.vendor_combo.populate_vendors(hostable)
+        self.vendor_combo.vendorChanged.connect(self._populate_available)
+        filter_row2.addWidget(self.vendor_combo, stretch=1)
+
+        filter_row2.addWidget(QLabel("Latency:"))
+        self.latency_combo = QComboBox()
+        for key, label in PLUGIN_LATENCY_FILTERS:
+            self.latency_combo.addItem(label, key)
+        self.latency_combo.currentIndexChanged.connect(self._populate_available)
+        filter_row2.addWidget(self.latency_combo, stretch=1)
+        root.addLayout(filter_row2)
 
         lists = QHBoxLayout()
         left_col = QVBoxLayout()
@@ -166,13 +204,46 @@ class QuickChainDialog(QDialog):
 
     def _populate_available(self) -> None:
         q = self.filter_edit.text().strip().lower()
+        fmt_f = self.fmt_combo.currentText()
+        cat_f = str(self.cat_combo.currentData() or "all")
+        lat_f = str(self.latency_combo.currentData() or "all")
         self.avail_list.clear()
         for p in self._plugins:
             if p.format.lower() not in ("vst3", "clap"):
                 continue
-            if q and q not in p.name.lower() and q not in p.vendor.lower() and q not in p.path.lower():
+            if fmt_f != "All" and p.format.lower() != fmt_f.lower():
                 continue
-            item = QListWidgetItem(f"[{p.format.upper()}] {p.name} ({p.vendor})")
+            if not plugin_matches_category(p.category, cat_f):
+                continue
+            if not self.vendor_combo.matches(p.vendor):
+                continue
+            if not plugin_matches_latency(p.latency_samples, lat_f, p.latency_sample_rate):
+                continue
+            if (
+                q
+                and q not in p.name.lower()
+                and q not in p.vendor.lower()
+                and q not in p.version.lower()
+                and q not in p.category.lower()
+                and q not in p.path.lower()
+            ):
+                continue
+            ver = format_plugin_version(p.version)
+            ver_part = f" {ver}" if ver else ""
+            lat_part = (
+                f" [{format_plugin_latency(p.latency_samples, p.latency_sample_rate, compact=True)}]"
+                if p.latency_samples >= 0
+                else ""
+            )
+            item = QListWidgetItem(f"[{p.format.upper()}] {p.name}{ver_part} ({p.vendor}){lat_part}")
+            tip = f"{p.name}{ver_part} ({p.vendor})"
+            if p.category:
+                tip += f"\nCategory: {p.category}"
+            tip += f"\nLatency: {format_plugin_latency(p.latency_samples, p.latency_sample_rate)}"
+            if p.uid:
+                tip += f"\nUID: {p.uid}"
+            tip += f"\n{p.path}"
+            item.setToolTip(tip)
             item.setData(Qt.ItemDataRole.UserRole, p)
             self.avail_list.addItem(item)
 
@@ -203,7 +274,7 @@ class QuickChainDialog(QDialog):
         plugins = []
         for i in range(self.chain_list.count()):
             p: PluginEntry = self.chain_list.item(i).data(Qt.ItemDataRole.UserRole)
-            plugins.append({"plugin_path": p.path, "format": p.format})
+            plugins.append({"plugin_path": p.path, "format": p.format, "plugin_uid": p.uid})
         return {
             "name": self.name_edit.text().strip(),
             "plugins": plugins,

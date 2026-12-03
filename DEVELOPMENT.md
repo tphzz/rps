@@ -128,7 +128,7 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
   - `ProcessPool.hpp/.cpp`: Worker process lifecycle, IPC message loop, retry logic, watchdog.
   - `ScanObserver.hpp`: Abstract observer interface for scan progress events.
   - `ConsoleScanObserver.hpp/.cpp`: Console-based observer for CLI use.
-  - `db/DatabaseManager.hpp/.cpp`: SQLite database layer — schema, upserts, incremental cache, skipped/blocked management.
+  - `db/DatabaseManager.hpp/.cpp`: SQLite database layer — schema (including per-file and per-class `latency_samples` / `latency_sample_rate` on `plugins`, `vst3_classes`, and `clap_plugins`), upserts (preserving known per-UID latencies across metadata rescans), runtime latency updates, per-class latency-probe target queries, incremental cache, skipped/blocked management.
 - `libs/rps-gui/`: **Shared GUI hosting library** used by both plugin host processes:
   - `IPluginGuiHost.hpp`: Abstract interface for format-specific GUI hosts (open, event loop, params, state, presets, audio processing).
   - `SdlWindow.hpp/.cpp`: SDL3 window management with Dear ImGui integration. Implements the collapsible preset browser sidebar (search filter, multi-column sortable table), "Stationary Content" window expansion pattern, and child HWND positioning to solve the Windows Airspace Problem.
@@ -144,13 +144,13 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 
 #### Applications
 - `apps/rps-standalone/`: Standalone CLI wrapper. A thin `main.cpp` (~100 lines) that parses CLI args into `ScanConfig` and calls `ScanEngine::runScan()`.
-- `apps/rps-pluginscanner/`: The worker application. Loads the plugin DLL natively.
-  - `src/scanners/Vst3Scanner.cpp`: VST3 scanning via native COM/module loading.
-  - `src/scanners/ClapScanner.cpp`: CLAP scanning via the CLAP C API.
+- `apps/rps-pluginscanner/`: The worker application. Loads the plugin DLL natively. Supports `--probe-latency`, `--latency-sample-rate`, and `--plugin-uid` for crash-isolated 48 kHz single-block latency probing on VST3 and CLAP plugins (including individual sub-plugins inside multi-class shells).
+  - `src/scanners/Vst3Scanner.cpp`: VST3 scanning via `moduleinfo.json` or native COM/module loading, plus 48 kHz `IAudioProcessor` latency probing targeting a specific class CID (`pluginUid`) when provided.
+  - `src/scanners/ClapScanner.cpp`: CLAP scanning via the CLAP C API (capturing all descriptors in multi-plugin `.clap` bundles into `clap_p{i}_*` extraData), plus 48 kHz `CLAP_EXT_LATENCY` probing targeting a specific `desc->id` (`pluginUid`).
   - `src/scanners/Vst2Scanner.cpp`: VST2 scanning (compile-time opt-in).
   - `src/scanners/AaxScanner.cpp`: AAX scanning via Pro Tools cache file parsing.
 - `apps/rps-server/`: **gRPC server** exposing the scan engine and GUI hosting to any language.
-  - `src/RpsServiceImpl.cpp`: Implements the `RpsService` gRPC service (StartScan, StopScan, GetStatus, Shutdown, OpenPluginGui, ClosePluginGui, ListPlugins, GetPluginState, SetPluginState, LoadPreset).
+  - `src/RpsServiceImpl.cpp`: Implements the `RpsService` gRPC service (StartScan, StopScan, GetStatus, Shutdown, OpenPluginGui, ClosePluginGui, ListPlugins, GetPluginState, SetPluginState, LoadPreset, plus Graph RPCs), including deduplicated runtime persistence of latencies observed from Single-Plugin Host (`AudioReady`) and active Graphs (`GetGraphDetail`).
   - `src/GrpcScanObserver.cpp`: Implements `ScanObserver`, serializes events into protobuf `ScanEvent` messages and writes them to a `grpc::ServerWriter`.
   - `src/GuiSessionManager.cpp`: Manages active plugin GUI sessions. Spawns `rps-pluginhost` with the selected format and stdin/stdout pipes, establishes IPC via `StdioPipeConnection`, creates shared memory audio ring buffers when audio is requested, and relays events (including `AudioReady`) between the gRPC stream and the host worker.
   - Uses `spdlog` for dual-sink logging (stdout + file).
@@ -266,8 +266,9 @@ FourCC codes containing non-ASCII bytes (invalid UTF-8) are sanitized to hex rep
 | `plugins` | Main plugin data: one row per successfully scanned or failed plugin |
 | `parameters` | Plugin parameters (1:N with `plugins`) |
 | `aax_plugins` | AAX variant-specific triad IDs and stem formats (1:N with `plugins`) |
-| `vst3_classes` | VST3 multi-class entries per plugin (1:N with `plugins`): `class_index`, `name`, `uid`, `category`, `vendor`, `version` |
+| `vst3_classes` | VST3 multi-class entries per plugin (1:N with `plugins`): `class_index`, `name`, `uid`, `category`, `vendor`, `version`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate` |
 | `vst3_compat_uids` | VST3 compatibility UIDs for class migration (1:N with `vst3_classes`) |
+| `clap_plugins` | CLAP multi-plugin bundle entries (1:N with `plugins`): `plugin_index`, `name`, `uid`, `vendor`, `version`, `category`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate` |
 | `au_plugins` | Audio Unit type/subtype/manufacturer data (1:N with `plugins`) |
 | `plugins_skipped` | Non-scannable plugins (empty bundles, no binary) — checked during incremental scan |
 | `plugins_blocked` | Plugins that exhausted retries or timed out — checked during incremental scan |
@@ -289,7 +290,10 @@ SQLite does **not** auto-create indexes for `FOREIGN KEY` columns (unlike Postgr
 | `idx_parameters_plugin_id` | `parameters` | `(plugin_id)` | FK join — cascading deletes |
 | `idx_aax_plugins_plugin_id` | `aax_plugins` | `(plugin_id)` | FK join — cascading deletes |
 | `idx_vst3_classes_plugin_id` | `vst3_classes` | `(plugin_id)` | FK join — cascading deletes |
+| `idx_vst3_classes_plugin_uid` | `vst3_classes` | `(plugin_id, uid COLLATE NOCASE)` | Per-class latency update & multi-class lookup |
 | `idx_vst3_compat_class_id` | `vst3_compat_uids` | `(class_id)` | FK join — nested subselect delete |
+| `idx_clap_plugins_plugin_id` | `clap_plugins` | `(plugin_id)` | FK join — cascading deletes |
+| `idx_clap_plugins_plugin_uid` | `clap_plugins` | `(plugin_id, uid COLLATE NOCASE)` | Per-plugin latency update & multi-plugin CLAP lookup |
 | `idx_au_plugins_plugin_id` | `au_plugins` | `(plugin_id)` | FK join — cascading deletes |
 | `idx_plugins_skipped_format` | `plugins_skipped` | `(format)` | Incremental cache loading |
 | `idx_plugins_blocked_format` | `plugins_blocked` | `(format)` | Incremental cache loading |

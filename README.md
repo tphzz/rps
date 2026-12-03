@@ -239,7 +239,7 @@ RPS Standalone Options:
   -t [ --timeout ] arg (=120000)        Timeout in ms per plugin (default: 2 min)
   -j [ --jobs ] arg (=6)                Number of parallel scanner workers (default: 6)
   -f [ --formats ] arg (=all)           Comma-separated list of formats to scan (e.g. vst3,clap) or 'all'
-  -m [ --mode ] arg (=incremental)      Scan mode: 'full' or 'incremental' (see below)
+  -m [ --mode ] arg (=incremental)      Scan mode: 'full', 'incremental', 'scan-latencies', or 'scan-latencies-all' (see below)
   -r [ --retries ] arg (=3)             Number of retries for failed plugins (0 = no retries)
      --filter arg                       Only scan plugins whose filename contains this string
   -l [ --limit ] arg (=0)               Maximum number of plugins to scan (0 = unlimited)
@@ -335,11 +335,15 @@ If no paths are provided, RPS will automatically search the following directorie
 
 ## Scan Modes
 
-RPS supports two scan modes via `--mode`:
+RPS supports four scan modes via `--mode`:
 
 - **`incremental`** (default): Only scans plugins that are new or have changed since the last scan. Change detection uses file modification time (`mtime`) comparison. Plugins that no longer exist on disk are automatically pruned. Previously **skipped** plugins (e.g., empty bundles) and **blocked** plugins (exhausted all retries) are also remembered and not re-scanned unless their file changes. This makes repeated scans near-instant.
 
 - **`full`**: Clears all database entries **for the requested format(s)** and rescans everything. A `--mode full --formats vst2` will only clear VST2 entries, leaving CLAP and VST3 results intact. This also clears the skipped and blocked lists for the requested formats.
+
+- **`scan-latencies`**: Probes default audio processing latency at **48 kHz** in crash-isolated scanner workers for already-scanned VST3 and CLAP plugins — including every individual audio class inside multi-plugin bundles (such as Waves WaveShells or multi-plugin CLAP containers) — whose latency is still unknown (`latency_samples < 0`), running one silent 512-sample block so plugins that compute latency lazily report accurately. Existing metadata is preserved and failed/timed-out probes never blocklist or degrade catalog entries. Plugin latencies are also learned and persisted per sub-plugin UID automatically whenever a plugin is hosted in Single-Plugin Host or an active Graph.
+
+- **`scan-latencies-all`**: Like `scan-latencies`, but re-probes all already-scanned VST3/CLAP plugins and sub-plugin classes even if a latency was previously recorded. `--filter` matches both plugin filenames and sub-plugin class names.
 
 ## Database Schema
 
@@ -358,13 +362,14 @@ All executables and clients resolve the database path in the following order:
 
 | Table | Purpose |
 |---|---|
-| `plugins` | One row per successfully scanned plugin: `format`, `path`, `name`, `uid`, `vendor`, `version`, `description`, `url`, `category`, `num_inputs`, `num_outputs`, `status`, `error_message`, `scan_time_ms`, `file_mtime`, `file_hash`, `last_scanned` |
+| `plugins` | One row per scanned plugin file: `format`, `path`, `name`, `uid`, `vendor`, `version`, `description`, `url`, `category`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate`, `status`, `error_message`, `scan_time_ms`, `file_mtime`, `file_hash`, `architecture`, `last_scanned` |
 | `parameters` | Plugin parameters linked by `plugin_id`: `param_index`, `name`, `default_value` |
 | `aax_plugins` | AAX-specific variant data (1:N with `plugins`): manufacturer/product/plugin IDs (FourCC + numeric), effect ID, plugin type, stem formats (input/output/sidechain) |
 | `plugins_skipped` | Plugins that are not scannable (e.g., empty bundles, no loadable binary): `path`, `format`, `reason`, `file_mtime` |
 | `plugins_blocked` | Plugins that exhausted all retries or timed out: `path`, `format`, `reason`, `file_mtime` |
-| `vst3_classes` | VST3 multi-class entries (1:N with `plugins`): `class_index`, `name`, `uid`, `category`, `class_category`, `cardinality`, `class_flags`, `sub_categories`, `sdk_version`, `vendor`, `version` |
+| `vst3_classes` | VST3 multi-class entries (1:N with `plugins`): `class_index`, `name`, `uid`, `category`, `class_category`, `cardinality`, `class_flags`, `sub_categories`, `sdk_version`, `vendor`, `version`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate` |
 | `vst3_compat_uids` | VST3 compatibility UIDs (1:N with `vst3_classes`): `class_id`, `new_uid`, `old_uid` |
+| `clap_plugins` | CLAP multi-plugin bundle entries (1:N with `plugins`): `plugin_index`, `name`, `uid`, `vendor`, `version`, `description`, `url`, `category`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate` |
 
 ## VST3 Scanner Master
 
@@ -429,8 +434,8 @@ Defined in `proto/rps.proto`:
 | `StartScan`      | Server streaming | Start a scan, returns a stream of `ScanEvent` messages until completion |
 | `StopScan`       | Unary            | Stop a running scan gracefully                                          |
 | `GetStatus`      | Unary            | Query server state (idle/scanning), uptime, db path                     |
-| `ListPlugins`    | Unary            | List all scanned plugins from the database                              |
-| `OpenPluginGui`  | Server streaming | Open a plugin GUI, returns `PluginEvent` stream (params, presets, audio) |
+| `ListPlugins`    | Unary            | List all scanned plugins (expanding multi-class VST3 `vst3_classes` and multi-plugin CLAP `clap_plugins` with full SQLite metadata and per-UID latency) |
+| `OpenPluginGui`  | Server streaming | Open a plugin GUI (optionally targeting a specific `plugin_uid` inside multi-plugin bundles), returns `PluginEvent` stream (params, presets, audio) |
 | `ClosePluginGui` | Unary            | Close a running plugin GUI                                              |
 | `SetPluginGuiAlwaysOnTop` | Unary   | Toggle OS always-on-top floating state for an open plugin GUI window    |
 | `SetGraphNodeGuiAlwaysOnTop` | Unary | Toggle OS always-on-top floating state for an open graph node GUI window |
@@ -466,7 +471,7 @@ Each example client has its own README.md in its directory.
 
 ### PySide6 Developer GUI (`rps_client_gui`)
 
-A PySide6 visual developer workbench lives alongside the Python TUI in `examples/python/rps_client_gui/`, with full `rps_client` parity, interactive visual node-graph authoring, live per-node/per-edge latency and PDC compensation overlays, process-slice diagnostics (PID/state/stderr), single-plugin hosting, cross-platform DAW-style floating for open native plugin windows (*View → Float Plugin Windows Above Workbench*), and scanner controls:
+A PySide6 visual developer workbench lives alongside the Python TUI in `examples/python/rps_client_gui/`, with full `rps_client` parity, multi-class bundle support (e.g. Waves WaveShell VST3 shells and multi-plugin CLAP containers identified by `(path, uid)`), interactive visual node-graph authoring, live per-node/per-edge latency and PDC compensation overlays, process-slice diagnostics (PID/state/stderr), single-plugin hosting, cross-platform DAW-style floating for open native plugin windows (*View → Float Plugin Windows Above Workbench*), catalog/selector filtering by format, category, autocomplete developer dropdown, and tracking latency presets with version/latency display, filtered Excel (`.xlsx`) / CSV export of all SQLite metadata columns + measured latency, and scanner controls (including one-click 48 kHz latency probing):
 
 ```bash
 cd examples/python
