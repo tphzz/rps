@@ -15,6 +15,130 @@ service RpsService {
 
   // Graceful server shutdown. Drains active scan first.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+
+  // List all successfully scanned plugins from the database.
+  rpc ListPlugins(ListPluginsRequest) returns (ListPluginsResponse);
+
+  // Open a plugin's native GUI in an isolated process.
+  // Returns a stream of GUI lifecycle events until the GUI is closed.
+  rpc OpenPluginGui(OpenPluginGuiRequest) returns (stream PluginEvent);
+
+  // Close a currently open plugin GUI (window closes, session stays alive).
+  rpc ClosePluginGui(ClosePluginGuiRequest) returns (ClosePluginGuiResponse);
+
+  // Show the GUI window for a headless plugin session.
+  rpc ShowPluginGui(ShowPluginGuiRequest) returns (ShowPluginGuiResponse);
+
+  // Toggle OS always-on-top floating state for an open plugin GUI window.
+  rpc SetPluginGuiAlwaysOnTop(SetPluginGuiAlwaysOnTopRequest) returns (SetPluginGuiAlwaysOnTopResponse);
+
+  // Close the entire plugin session (terminates the host process).
+  rpc ClosePluginSession(ClosePluginSessionRequest) returns (ClosePluginSessionResponse);
+
+  // Get the complete state of a running plugin GUI as an opaque binary blob.
+  rpc GetPluginState(GetPluginStateRequest) returns (GetPluginStateResponse);
+
+  // Restore plugin state from a previously saved binary blob.
+  rpc SetPluginState(SetPluginStateRequest) returns (SetPluginStateResponse);
+
+  // Load a preset by its id within a running plugin GUI.
+  rpc LoadPreset(LoadPresetRequest) returns (LoadPresetResponse);
+
+  // Bidirectional audio streaming through a hosted plugin.
+  // Requires an active GUI session with audio enabled (OpenPluginGui with enable_audio=true).
+  // Adds gRPC network latency compared to the local shared memory path.
+  rpc StreamAudio(stream AudioInputBlock) returns (stream AudioOutputBlock);
+
+  // List available audio device backends and their devices.
+  rpc ListAudioDevices(ListAudioDevicesRequest) returns (ListAudioDevicesResponse);
+
+  // ---------------------------------------------------------------------------
+  // Graph lifecycle (Phase 8)
+  // ---------------------------------------------------------------------------
+
+  // Create a new audio processing graph.
+  rpc CreateGraph(CreateGraphRequest) returns (CreateGraphResponse);
+
+  // Destroy a graph and free all resources.
+  rpc DestroyGraph(DestroyGraphRequest) returns (DestroyGraphResponse);
+
+  // Add a typed node to a graph.
+  rpc AddNode(AddNodeRequest) returns (AddNodeResponse);
+
+  // Connect two nodes in a graph.
+  rpc ConnectNodes(ConnectNodesRequest) returns (ConnectNodesResponse);
+
+  // Validate a graph without activating it.
+  rpc ValidateGraph(ValidateGraphRequest) returns (ValidateGraphResponse);
+
+  // Activate a graph for audio processing.
+  rpc ActivateGraph(ActivateGraphRequest) returns (ActivateGraphResponse);
+
+  // Deactivate a running graph.
+  rpc DeactivateGraph(DeactivateGraphRequest) returns (DeactivateGraphResponse);
+
+  // Get summary info about a graph.
+  rpc GetGraphInfo(GetGraphInfoRequest) returns (GetGraphInfoResponse);
+
+  // List all graphs managed by the server.
+  rpc ListGraphs(ListGraphsRequest) returns (ListGraphsResponse);
+
+  // ---------------------------------------------------------------------------
+  // Chain convenience API (Phase 8)
+  // ---------------------------------------------------------------------------
+
+  // Create a linear plugin chain: input -> plugin1 -> ... -> output.
+  // Internally creates a graph, adds nodes, connects them, and activates.
+  rpc CreateChain(CreateChainRequest) returns (CreateChainResponse);
+
+  // Destroy a chain (alias for DestroyGraph).
+  rpc DestroyChain(DestroyChainRequest) returns (DestroyChainResponse);
+
+  // ---------------------------------------------------------------------------
+  // Graph detail & mutation (Phase 11)
+  // ---------------------------------------------------------------------------
+
+  // Get detailed graph content: all nodes and edges.
+  rpc GetGraphDetail(GetGraphDetailRequest) returns (GetGraphDetailResponse);
+
+  // Remove a node and its connected edges from a graph.
+  rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
+
+  // Remove an edge (disconnect two nodes).
+  rpc DisconnectNodes(DisconnectNodesRequest) returns (DisconnectNodesResponse);
+
+  // Open a plugin GUI for a specific node within a graph.
+  rpc OpenGraphNodeGui(OpenGraphNodeGuiRequest) returns (stream PluginEvent);
+
+  // Close a plugin GUI for a specific node within a graph.
+  rpc CloseGraphNodeGui(CloseGraphNodeGuiRequest) returns (CloseGraphNodeGuiResponse);
+
+  // Toggle OS always-on-top floating state for an open graph node plugin GUI window.
+  rpc SetGraphNodeGuiAlwaysOnTop(SetGraphNodeGuiAlwaysOnTopRequest) returns (SetGraphNodeGuiAlwaysOnTopResponse);
+
+  // Per-node plugin state, preset, and parameter control within an active graph.
+  rpc GetGraphNodeState(GetGraphNodeStateRequest) returns (GetPluginStateResponse);
+  rpc SetGraphNodeState(SetGraphNodeStateRequest) returns (SetPluginStateResponse);
+  rpc LoadGraphNodePreset(LoadGraphNodePresetRequest) returns (LoadPresetResponse);
+  rpc GetGraphNodeParameters(GetGraphNodeParametersRequest) returns (ParameterList);
+  rpc GetGraphNodePresets(GetGraphNodePresetsRequest) returns (PresetList);
+
+  // Graph session persistence (Phase 10): save/load topology, configs, and all plugin state blobs.
+  rpc SaveGraph(SaveGraphRequest) returns (SaveGraphResponse);
+  rpc LoadGraph(LoadGraphRequest) returns (LoadGraphResponse);
+
+  // Live dynamic mutation (Slice 5): atomic off-RT graph swap, inline edge splice, live gain, bypass, delta, delay, mixer.
+  rpc SwapGraphLive(SwapGraphLiveRequest) returns (SwapGraphLiveResponse);
+  rpc SetNodeGain(SetNodeGainRequest) returns (SetNodeGainResponse);
+  rpc SetNodeBypass(SetNodeBypassRequest) returns (SetNodeBypassResponse);
+  rpc SetNodeDelta(SetNodeDeltaRequest) returns (SetNodeDeltaResponse);
+  rpc SetNodeDelay(SetNodeDelayRequest) returns (SetNodeDelayResponse);
+  rpc SetNodeMixerGains(SetNodeMixerGainsRequest) returns (SetNodeMixerGainsResponse);
+  rpc InsertNodeOnEdge(InsertNodeOnEdgeRequest) returns (InsertNodeOnEdgeResponse);
+
+  // Slice health monitoring & crash recovery
+  rpc WatchGraphEvents(WatchGraphEventsRequest) returns (stream GraphEvent);
+  rpc RestartGraphSlice(RestartGraphSliceRequest) returns (RestartGraphSliceResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -154,4 +278,793 @@ message ScanCompleted {
 message FailedPlugin {
   string path = 1;
   string reason = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin listing
+// ---------------------------------------------------------------------------
+
+message ListPluginsRequest {
+  string format_filter = 1;       // e.g. "clap", "" = all formats
+}
+
+message PluginInfo {
+  int64 id = 1;
+  string format = 2;
+  string path = 3;
+  string name = 4;
+  string uid = 5;
+  string vendor = 6;
+  string version = 7;
+  string category = 8;
+  uint32 num_inputs = 9;
+  uint32 num_outputs = 10;
+  int32 latency_samples = 11;       // -1 = unknown, 0 = zero latency, >0 = samples
+  uint32 latency_sample_rate = 12;  // Sample rate at which latency_samples was measured (e.g. 48000)
+  // Full SQLite metadata + per-class details (multi-class VST3/CLAP bundles & XLSX/CSV export)
+  string description = 13;
+  string url = 14;
+  string status = 15;
+  string error_message = 16;
+  int64 scan_time_ms = 17;
+  string file_mtime = 18;
+  string file_hash = 19;
+  string factory_email = 20;
+  int32 factory_flags = 21;
+  string architecture = 22;
+  string last_scanned = 23;
+  uint32 parameter_count = 24;
+  int32 class_index = 25;           // -1 if not a multi-class/sub-plugin entry
+  string class_category = 26;
+  string sub_categories = 27;
+  string sdk_version = 28;
+  int64 class_flags = 29;
+  int64 cardinality = 30;
+}
+
+message ListPluginsResponse {
+  repeated PluginInfo plugins = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin GUI lifecycle
+// ---------------------------------------------------------------------------
+
+message OpenPluginGuiRequest {
+  string plugin_path = 1;         // DB path column — unique per scanned plugin
+  string format = 2;              // "clap", "vst3", etc.
+  // Audio processing configuration (Phase 1)
+  bool enable_audio = 3;
+  uint32 sample_rate = 4;         // e.g. 48000
+  uint32 block_size = 5;          // e.g. 128
+  uint32 num_channels = 6;        // e.g. 2 (stereo)
+
+  // Audio device backend for real-time playback (e.g. "sdl3").
+  // Empty = offline only (no device, existing batch mode).
+  string audio_device = 7;
+  // Optional sub-plugin UID (VST3 32-char hex CID or CLAP plugin ID) for multi-plugin bundles (e.g. WaveShell)
+  string plugin_uid = 8;
+}
+
+message PluginEvent {
+  oneof event {
+    GuiOpened gui_opened = 1;
+    GuiClosed gui_closed = 2;
+    GuiError gui_error = 3;
+    ParameterList parameter_list = 4;       // Full param list, sent once after open
+    ParameterUpdates parameter_updates = 5; // Delta updates, streamed
+    PresetList preset_list = 6;             // Available presets, sent once after open
+    PresetLoaded preset_loaded = 7;         // Preset was loaded (via GUI or API)
+    AudioReady audio_ready = 8;             // Audio processing ready, shm info
+    AudioDeviceStarted audio_device_started = 9; // Real-time audio device opened
+  }
+}
+
+message AudioReady {
+  string shm_name = 1;             // Shared memory segment name for mmap
+  uint32 sample_rate = 2;
+  uint32 block_size = 3;
+  uint32 num_channels = 4;
+  uint32 ring_blocks = 5;
+  uint32 latency_samples = 6;      // Plugin-reported latency (for future PDC)
+}
+
+// ---------------------------------------------------------------------------
+// gRPC Audio Streaming (network-transparent, higher latency than shared memory)
+// ---------------------------------------------------------------------------
+
+message AudioInputBlock {
+  string plugin_path = 1;          // Route to a GUI session (single-plugin mode)
+  bytes audio_data = 2;            // Interleaved float32 samples (blockSize × numChannels × 4 bytes)
+  uint64 sequence = 3;             // Monotonic sequence number for ordering
+  string graph_id = 4;             // Route to a graph executor (chain/graph mode)
+  string audio_device = 5;         // Audio device backend for playback (e.g. "sdl3")
+  string plugin_uid = 6;           // Optional sub-plugin UID (single-plugin mode)
+}
+
+message AudioOutputBlock {
+  bytes audio_data = 1;            // Processed interleaved float32 samples
+  uint64 sequence = 2;             // Echoed sequence number
+}
+
+message GuiOpened {
+  string plugin_name = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+}
+
+message GuiClosed {
+  string reason = 1;              // "user", "host", "crash"
+}
+
+message GuiError {
+  string error = 1;
+  string details = 2;
+}
+
+message ClosePluginGuiRequest {
+  string plugin_path = 1;
+  string plugin_uid = 2;
+}
+
+message ClosePluginGuiResponse {
+  bool was_open = 1;
+}
+
+message ShowPluginGuiRequest {
+  string plugin_path = 1;
+  string plugin_uid = 2;
+}
+
+message ShowPluginGuiResponse {
+  bool success = 1;
+}
+
+message SetPluginGuiAlwaysOnTopRequest {
+  string plugin_path = 1;
+  bool always_on_top = 2;
+  string plugin_uid = 3;
+}
+
+message SetPluginGuiAlwaysOnTopResponse {
+  bool success = 1;
+}
+
+message ClosePluginSessionRequest {
+  string plugin_path = 1;
+  string plugin_uid = 2;
+}
+
+message ClosePluginSessionResponse {
+  bool was_open = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin parameters (universal, format-agnostic)
+// ---------------------------------------------------------------------------
+
+message PluginParameter {
+  string id = 1;                // Unique identifier (string for cross-format compat)
+  uint32 index = 2;             // Positional index
+  string name = 3;              // Human-readable display name
+  string module = 4;            // Hierarchical group path (e.g. "Osc/Filter"), empty if N/A
+  double min_value = 5;         // Minimum plain value
+  double max_value = 6;         // Maximum plain value
+  double default_value = 7;     // Default plain value
+  double current_value = 8;     // Current plain value
+  string display_text = 9;      // Formatted display (e.g. "2.3 kHz")
+  uint32 flags = 10;            // Bitmask: STEPPED=1, HIDDEN=2, READONLY=4, BYPASS=8, ENUM=16
+}
+
+message ParameterList {
+  repeated PluginParameter parameters = 1;
+}
+
+message ParameterUpdate {
+  string param_id = 1;
+  double value = 2;
+  string display_text = 3;
+}
+
+message ParameterUpdates {
+  repeated ParameterUpdate updates = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin State Save/Restore
+// ---------------------------------------------------------------------------
+
+message GetPluginStateRequest {
+  string plugin_path = 1;
+  string plugin_uid = 2;
+}
+
+message GetPluginStateResponse {
+  bytes state_data = 1;    // Opaque binary blob from the plugin
+  string format = 2;       // Plugin format (e.g. "clap") for validation
+  bool success = 3;
+  string error = 4;
+}
+
+message SetPluginStateRequest {
+  string plugin_path = 1;
+  bytes state_data = 2;
+  string plugin_uid = 3;
+}
+
+message SetPluginStateResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Preset Enumeration / Loading
+// ---------------------------------------------------------------------------
+
+message PresetInfo {
+  string id = 1;                // Unique key (load_key for CLAP, program index for VST3, etc.)
+  string name = 2;              // Human-readable display name
+  string category = 3;          // Category/module path from plugin features
+  string creator = 4;           // Preset author (optional)
+  uint32 index = 5;             // Ordering index
+  uint32 flags = 6;             // Bitmask: FACTORY=1, USER=2, FAVORITE=4
+}
+
+message PresetList {
+  repeated PresetInfo presets = 1;
+}
+
+message PresetLoaded {
+  string preset_id = 1;
+  string preset_name = 2;
+}
+
+message LoadPresetRequest {
+  string plugin_path = 1;
+  string preset_id = 2;
+  string plugin_uid = 3;
+}
+
+message LoadPresetResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Audio device messages
+// ---------------------------------------------------------------------------
+
+message AudioDeviceStarted {
+  string backend = 1;              // e.g. "SDL3"
+  string device_name = 2;          // Human-readable device name
+  uint32 actual_sample_rate = 3;   // Negotiated sample rate
+  uint32 actual_block_size = 4;    // Negotiated block size
+}
+
+message ListAudioDevicesRequest {
+  string backend = 1;              // Filter by backend (e.g. "sdl3"), empty = all
+}
+
+message AudioDeviceEntry {
+  string backend = 1;
+  string device_id = 2;
+  string name = 3;
+  uint32 max_input_channels = 4;
+  uint32 max_output_channels = 5;
+  bool is_default = 6;
+}
+
+message ListAudioDevicesResponse {
+  repeated AudioDeviceEntry devices = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Graph API messages (Phase 8)
+// ---------------------------------------------------------------------------
+
+message ChannelLayoutMsg {
+  string format = 1;              // "stereo", "mono", "5.1", etc.
+  uint32 channel_count = 2;
+}
+
+// A graph node description. Use the type field to determine which config is populated.
+message GraphNodeMsg {
+  string id = 1;
+  string type = 2;                // "input", "output", "plugin", "gain", "mixer", etc.
+  uint32 latency_samples = 3;
+  string slice_hint = 4;          // For default slicing strategy
+  bool bypassed = 5;              // Initial bypass state (1-in/1-out processing nodes)
+
+  // Plugin config (type="plugin")
+  string plugin_path = 10;
+  string plugin_format = 11;      // "vst3", "clap"
+  ChannelLayoutMsg plugin_io_layout = 12;
+  string plugin_uid = 13;         // Optional sub-plugin UID for multi-class bundles (e.g. WaveShell)
+
+  // Input/Output config (type="input" or "output")
+  ChannelLayoutMsg io_layout = 20;
+  string shm_name = 21;
+
+  // Gain config (type="gain")
+  float gain_value = 30;
+  bool gain_mute = 31;
+  bool gain_bypass = 32;
+  ChannelLayoutMsg gain_layout = 33;
+
+  // Mixer config (type="mixer")
+  ChannelLayoutMsg mixer_output_layout = 40;
+  uint32 mixer_num_inputs = 41;
+  repeated float mixer_input_gains = 42;
+
+  // ChannelRouter config (type="channel_router")
+  ChannelLayoutMsg router_input_layout = 50;
+  ChannelLayoutMsg router_output_layout = 51;
+  repeated uint32 router_routing = 52;
+
+  // Downmix config (type="downmix")
+  ChannelLayoutMsg downmix_input_layout = 60;
+  ChannelLayoutMsg downmix_output_layout = 61;
+
+  // Delay config (type="delay")
+  ChannelLayoutMsg delay_layout = 70;
+  uint32 delay_samples = 71;
+}
+
+message CreateGraphRequest {
+  uint32 sample_rate = 1;         // e.g. 48000
+  uint32 block_size = 2;          // e.g. 128
+  string name = 3;                // Optional user-friendly graph name
+}
+
+message CreateGraphResponse {
+  string graph_id = 1;
+}
+
+message DestroyGraphRequest {
+  string graph_id = 1;
+}
+
+message DestroyGraphResponse {}
+
+message AddNodeRequest {
+  string graph_id = 1;
+  GraphNodeMsg node = 2;
+}
+
+message AddNodeResponse {
+  string node_id = 1;
+}
+
+message ConnectNodesRequest {
+  string graph_id = 1;
+  string source_node_id = 2;
+  uint32 source_port = 3;
+  string dest_node_id = 4;
+  uint32 dest_port = 5;
+  bool replace_existing = 6;      // If true, atomically replace any existing edge into (dest_node_id, dest_port)
+}
+
+message ConnectNodesResponse {
+  string edge_id = 1;
+}
+
+message ValidateGraphRequest {
+  string graph_id = 1;
+}
+
+message ValidateGraphResponse {
+  bool valid = 1;
+  repeated string errors = 2;
+}
+
+message ActivateGraphRequest {
+  string graph_id = 1;
+  string strategy = 2;            // "performance" (default), "default", "crash_isolation"
+  bool auto_restart_on_crash = 3; // Opt-in crash recovery for worker slices (default: false)
+  uint32 max_restarts = 4;        // Max consecutive crash restarts before giving up (0 = default 3)
+}
+
+message ActivateGraphResponse {
+  bool success = 1;
+  string error = 2;
+  uint32 slice_count = 3;
+}
+
+message DeactivateGraphRequest {
+  string graph_id = 1;
+}
+
+message DeactivateGraphResponse {}
+
+message GetGraphInfoRequest {
+  string graph_id = 1;
+}
+
+message GetGraphInfoResponse {
+  string graph_id = 1;
+  string state = 2;               // "inactive", "active"
+  uint32 node_count = 3;
+  uint32 edge_count = 4;
+  uint32 slice_count = 5;
+  string strategy = 6;
+  string name = 7;                // User-assigned graph name (may be empty)
+}
+
+message ListGraphsRequest {}
+
+message ListGraphsResponse {
+  repeated GetGraphInfoResponse graphs = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Chain API messages (Phase 8)
+// ---------------------------------------------------------------------------
+
+message ChainPluginEntry {
+  string plugin_path = 1;         // DB path to the plugin
+  string format = 2;              // "vst3", "clap"
+  string plugin_uid = 3;          // Optional sub-plugin UID for multi-class bundles
+}
+
+message CreateChainRequest {
+  repeated ChainPluginEntry plugins = 1;
+  uint32 sample_rate = 2;         // e.g. 48000 (default if 0)
+  uint32 block_size = 3;          // e.g. 128 (default if 0)
+  uint32 num_channels = 4;        // e.g. 2 (stereo, default if 0)
+  string name = 5;                // Optional user-friendly name
+  optional bool auto_activate = 6; // Default true when omitted (backward-compatible)
+}
+
+message CreateChainResponse {
+  string graph_id = 1;            // The underlying graph ID
+  bool success = 2;
+  string error = 3;
+}
+
+message DestroyChainRequest {
+  string graph_id = 1;
+}
+
+message DestroyChainResponse {}
+
+// ---------------------------------------------------------------------------
+// Phase 11: Graph detail & mutation messages
+// ---------------------------------------------------------------------------
+
+message GetGraphDetailRequest {
+  string graph_id = 1;
+  string preview_strategy = 2;    // Optional when inactive: preview slicing for "performance"|"default"|"crash_isolation"
+}
+
+message GraphNodeDetail {
+  string node_id = 1;
+  string type = 2;                // "input", "output", "plugin", "gain", "mixer", etc.
+  string plugin_path = 3;         // Only for plugin nodes
+  string format = 4;              // Only for plugin nodes ("vst3", "clap")
+  uint32 input_channels = 5;      // Channel count of first input port
+  uint32 output_channels = 6;     // Channel count of first output port
+  uint32 input_port_count = 7;    // Number of input ports (valid indices: 0..N-1)
+  uint32 output_port_count = 8;   // Number of output ports (valid indices: 0..N-1)
+  // Live developer telemetry & node configuration
+  uint32 latency_samples = 9;             // Own latency (live plugin latency or DelayNode samples)
+  uint32 cumulative_latency_samples = 10; // Cumulative path latency at this node's output
+  string slice_hint = 11;                 // User slice_hint for "default" strategy
+  int32 slice_index = 12;                 // Assigned slice index (-1 if unassigned)
+  string channel_format = 13;             // Primary layout format string (e.g. "stereo", "5.1")
+  string shm_name = 14;                   // SHM name (input/output/sidechain/send/receive)
+  float gain_value = 15;                  // GainNode linear gain
+  bool gain_mute = 16;                    // GainNode mute state
+  bool gain_bypass = 17;                  // GainNode bypass state
+  uint32 delay_samples = 18;              // DelayNode configured samples
+  repeated float mixer_input_gains = 19;  // MixerNode per-input gains
+  string plugin_uid = 20;                 // Optional sub-plugin UID for plugin nodes
+  bool bypassed = 21;                     // Universal live bypass state (Plugin, Gain, Delay, ChannelRouter)
+  bool delta = 22;                        // Session-only wet-minus-dry delta monitoring state (Plugin nodes)
+}
+
+message GraphEdgeDetail {
+  string edge_id = 1;
+  string source_node_id = 2;
+  uint32 source_port = 3;
+  string dest_node_id = 4;
+  uint32 dest_port = 5;
+  // Live PDC & cross-slice bridge telemetry
+  uint32 pdc_delay_samples = 6;           // Compensating PDC delay inserted on this edge (0 if none)
+  string pdc_node_id = 7;                 // Synthetic __pdc_* node ID if compensated
+  bool is_cross_slice = 8;                // True if edge crosses a process-slice SHM bridge
+  string bridge_shm_name = 9;             // SHM bridge name when is_cross_slice is true
+  uint32 bridge_latency_samples = 10;     // Cumulative latency published across this bridge
+}
+
+message GraphSliceDetail {
+  uint32 slice_index = 1;
+  string slice_id = 2;
+  string state = 3;                       // "preview", "running", "stopped", "crashed", "in_process"
+  int64 pid = 4;                          // OS process ID (0 when inactive/in-process)
+  repeated string node_ids = 5;           // Logical nodes assigned to this slice
+  string recent_stderr = 6;               // Recent worker stderr diagnostics
+  uint32 restart_count = 7;               // Total restarts performed for this slice during active session
+}
+
+message GraphBridgeDetail {
+  string shm_name = 1;
+  uint32 source_slice_index = 2;
+  uint32 dest_slice_index = 3;
+  string source_node_id = 4;
+  uint32 source_port = 5;
+  string dest_node_id = 6;
+  uint32 dest_port = 7;
+  uint32 channel_count = 8;
+  uint32 latency_samples = 9;
+}
+
+message GraphPdcNodeDetail {
+  string pdc_node_id = 1;
+  uint32 delay_samples = 2;
+  string source_node_id = 3;
+  uint32 source_port = 4;
+  string dest_node_id = 5;
+  uint32 dest_port = 6;
+  int32 slice_index = 7;
+}
+
+message GetGraphDetailResponse {
+  string graph_id = 1;
+  string name = 2;
+  string state = 3;               // "inactive", "active"
+  string strategy = 4;
+  repeated GraphNodeDetail nodes = 5;
+  repeated GraphEdgeDetail edges = 6;
+  // Live graph-wide telemetry
+  uint32 sample_rate = 7;
+  uint32 block_size = 8;
+  uint32 total_output_latency_samples = 9;
+  string audio_shm_name = 10;
+  uint64 telemetry_generation = 11;
+  repeated GraphSliceDetail slices = 12;
+  repeated GraphBridgeDetail bridges = 13;
+  repeated GraphPdcNodeDetail pdc_nodes = 14;
+}
+
+message RemoveNodeRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool heal_bypass = 3;           // If true, bridge single incoming edge to compatible outgoing edges before removing
+}
+
+message RemoveNodeResponse {}
+
+message DisconnectNodesRequest {
+  string graph_id = 1;
+  string edge_id = 2;
+}
+
+message DisconnectNodesResponse {}
+
+message OpenGraphNodeGuiRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool enable_audio = 3;
+  string audio_device = 4;
+}
+
+message CloseGraphNodeGuiRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message CloseGraphNodeGuiResponse {}
+
+message SetGraphNodeGuiAlwaysOnTopRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool always_on_top = 3;
+}
+
+message SetGraphNodeGuiAlwaysOnTopResponse {
+  bool success = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Per-node graph control & session persistence messages (Phases 10 & 11D)
+// ---------------------------------------------------------------------------
+
+message GetGraphNodeStateRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message SetGraphNodeStateRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bytes state_data = 3;
+}
+
+message LoadGraphNodePresetRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  string preset_id = 3;
+}
+
+message GetGraphNodeParametersRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message GetGraphNodePresetsRequest {
+  string graph_id = 1;
+  string node_id = 2;
+}
+
+message SaveGraphRequest {
+  string graph_id = 1;
+  string file_path = 2;           // Optional: also write JSON snapshot to this file
+}
+
+message SaveGraphResponse {
+  bool success = 1;
+  string error = 2;
+  string graph_json = 3;          // Portable JSON envelope (topology + plugin states)
+  uint32 saved_plugin_states = 4; // Number of plugin node state blobs captured
+}
+
+message LoadGraphRequest {
+  string graph_json = 1;          // Portable JSON envelope (from SaveGraph)
+  string file_path = 2;           // Alternative: read JSON envelope from this file
+  bool activate = 3;              // If true, activate graph and restore live plugin states
+  string strategy = 4;            // Optional override ("performance", "default", "crash_isolation")
+}
+
+message LoadGraphResponse {
+  string graph_id = 1;
+  bool success = 2;
+  string error = 3;
+  uint32 slice_count = 4;
+  uint32 restored_plugin_states = 5;
+}
+
+message SwapGraphLiveRequest {
+  string graph_id = 1;
+  string graph_json = 2;          // Updated GraphSerializer JSON to prepare off-RT & hot-swap
+}
+
+message SwapGraphLiveResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeGainRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  float gain = 3;
+  bool mute = 4;
+  bool bypass = 5;
+}
+
+message SetNodeGainResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeBypassRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool bypassed = 3;
+}
+
+message SetNodeBypassResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeDeltaRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool delta = 3;
+}
+
+message SetNodeDeltaResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeDelayRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  uint32 delay_samples = 3;
+}
+
+message SetNodeDelayResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeMixerGainsRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  repeated float input_gains = 3;
+}
+
+message SetNodeMixerGainsResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message InsertNodeOnEdgeRequest {
+  string graph_id = 1;
+  GraphNodeMsg node = 2;
+  string edge_id = 3;             // Existing edge (A -> B) to splice the new node onto
+  uint32 node_input_port = 4;     // Input port index on the inserted node (default 0)
+  uint32 node_output_port = 5;    // Output port index on the inserted node (default 0)
+}
+
+message InsertNodeOnEdgeResponse {
+  bool success = 1;
+  string error = 2;
+  string node_id = 3;
+  string in_edge_id = 4;
+  string out_edge_id = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Slice health monitoring & crash recovery
+// ---------------------------------------------------------------------------
+
+message WatchGraphEventsRequest {
+  string graph_id = 1;
+}
+
+message SliceCrashedEvent {
+  string slice_id = 1;
+  uint32 slice_index = 2;
+  int32 exit_code = 3;
+  string stderr_summary = 4;
+  repeated string affected_node_ids = 5;
+}
+
+message SliceRestartingEvent {
+  string slice_id = 1;
+  uint32 slice_index = 2;
+  uint32 attempt = 3;
+  uint32 max_attempts = 4;
+  uint32 backoff_ms = 5;
+}
+
+message SliceRestartedEvent {
+  string slice_id = 1;
+  uint32 slice_index = 2;
+  int64 new_pid = 3;
+  uint32 restored_plugin_states = 4;
+}
+
+message SliceFailedPermanentlyEvent {
+  string slice_id = 1;
+  uint32 slice_index = 2;
+  string reason = 3;
+}
+
+message GraphDeactivatedEvent {}
+
+message GraphEvent {
+  string graph_id = 1;
+  int64 timestamp_ms = 2;
+  oneof event {
+    SliceCrashedEvent slice_crashed = 3;
+    SliceRestartingEvent slice_restarting = 4;
+    SliceRestartedEvent slice_restarted = 5;
+    SliceFailedPermanentlyEvent slice_failed_permanently = 6;
+    GraphDeactivatedEvent graph_deactivated = 7;
+  }
+}
+
+message RestartGraphSliceRequest {
+  string graph_id = 1;
+  string slice_id = 2;
+}
+
+message RestartGraphSliceResponse {
+  bool success = 1;
+  string error = 2;
+  int64 new_pid = 3;
+  uint32 restored_plugin_states = 4;
 }

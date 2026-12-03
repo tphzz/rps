@@ -58,7 +58,7 @@ add_custom_command(
 )
 
 # Suppress warnings on generated code
-if(MSVC)
+if(RPS_MSVC_FRONTEND)
     set_source_files_properties(${PROTO_SRCS} ${GRPC_SRCS} PROPERTIES
         COMPILE_FLAGS "/W0"
     )
@@ -91,6 +91,9 @@ target_link_libraries(rps-example-client
         Boost::filesystem
 )
 
+add_dependencies(rps-example-client rps-server rps-pluginscanner rps-pluginhost)
+
+# Always-run: keep co-located server & worker binaries fresh even when rps-example-client does not relink
 add_custom_target(rps-example-client-deps ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:rps-server>
@@ -98,7 +101,14 @@ add_custom_target(rps-example-client-deps ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:rps-pluginscanner>
         "$<TARGET_FILE_DIR:rps-example-client>/$<TARGET_FILE_NAME:rps-pluginscanner>"
-    DEPENDS rps-server rps-pluginscanner
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:rps-pluginhost>
+        "$<TARGET_FILE_DIR:rps-example-client>/$<TARGET_FILE_NAME:rps-pluginhost>"
+    # Optional Rosetta fallback scanner
+    COMMAND ${CMAKE_COMMAND} 
+        "-DSRC=$<TARGET_FILE_DIR:rps-pluginscanner>/rps-pluginscanner_x86_64"
+        "-DDST=$<TARGET_FILE_DIR:rps-example-client>/rps-pluginscanner_x86_64"
+        -P "${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake"
+    DEPENDS rps-example-client rps-server rps-pluginscanner rps-pluginhost
     COMMENT "Ensuring server binaries are present for C++ example"
 )
-add_dependencies(rps-example-client rps-example-client-deps)

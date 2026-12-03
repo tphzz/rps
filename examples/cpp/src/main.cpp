@@ -96,19 +96,17 @@ static bool processDebugEnabled() {
 // ---------------------------------------------------------------------------
 class ServerManager {
 public:
-    ServerManager(const std::string& bin, int port, const std::string& db,
-                  const std::string& logLevel)
-        : m_bin(bin), m_port(port), m_db(db), m_logLevel(logLevel) {}
+    ServerManager(const std::string& bin, int port, const std::string& db = "")
+        : m_bin(bin), m_port(port), m_db(db) {}
 
     ~ServerManager() { stop(); }
 
     bool start(int timeoutSec = 10) {
-        std::string cmd = m_bin
-            + " --port " + std::to_string(m_port)
-            + " --db " + m_db
-            + " --log-level " + m_logLevel;
-
 #ifdef _WIN32
+        std::string cmd = "\"" + m_bin + "\" --port " + std::to_string(m_port);
+        if (!m_db.empty()) {
+            cmd += " --db \"" + m_db + "\"";
+        }
         STARTUPINFOA si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -141,18 +139,24 @@ public:
         // Fork + exec on POSIX
         m_pid = fork();
         if (m_pid == 0) {
-            // Suppress stdout/stderr — server logs to file already
+            // Suppress stdout/stderr — server logs to file when env vars are set
             int devnull = open("/dev/null", O_WRONLY);
             if (devnull >= 0) {
                 dup2(devnull, STDOUT_FILENO);
                 dup2(devnull, STDERR_FILENO);
                 close(devnull);
             }
-            execlp(m_bin.c_str(), m_bin.c_str(),
-                   "--port", std::to_string(m_port).c_str(),
-                   "--db", m_db.c_str(),
-                   "--log-level", m_logLevel.c_str(),
-                   nullptr);
+            std::string portStr = std::to_string(m_port);
+            std::vector<char*> execArgs;
+            execArgs.push_back(const_cast<char*>(m_bin.c_str()));
+            execArgs.push_back(const_cast<char*>("--port"));
+            execArgs.push_back(const_cast<char*>(portStr.c_str()));
+            if (!m_db.empty()) {
+                execArgs.push_back(const_cast<char*>("--db"));
+                execArgs.push_back(const_cast<char*>(m_db.c_str()));
+            }
+            execArgs.push_back(nullptr);
+            execvp(m_bin.c_str(), execArgs.data());
             _exit(1);
         }
         if (m_pid < 0) return false;
@@ -229,7 +233,6 @@ private:
     std::string m_bin;
     int m_port;
     std::string m_db;
-    std::string m_logLevel;
     bool m_running = false;
 #ifdef _WIN32
     HANDLE m_processHandle = nullptr;
@@ -649,7 +652,7 @@ int main(int argc, char* argv[]) {
         ("server", po::value<std::string>(), "Connect to existing server (host:port)")
         ("server-bin", po::value<std::string>(), "Path to rps-server binary")
         ("port", po::value<int>()->default_value(50051), "Server port")
-        ("db", po::value<std::string>()->default_value("rps-plugins.db"), "Database file")
+        ("db", po::value<std::string>(), "Database file (overrides RPS_DB_PATH and platform default)")
         ("command", po::value<std::string>()->default_value("scan"), "Command: scan, status, shutdown")
     ;
 
@@ -743,9 +746,9 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        std::string logLevel = vm.count("verbose") ? "debug" : "info";
+        const std::string dbArg = vm.count("db") ? vm["db"].as<std::string>() : "";
         mgr = std::make_unique<ServerManager>(
-            serverBin, vm["port"].as<int>(), vm["db"].as<std::string>(), logLevel);
+            serverBin, vm["port"].as<int>(), dbArg);
 
         std::cout << "Starting rps-server (" << serverBin << ")...\n";
         if (!mgr->start()) {

@@ -22,9 +22,13 @@ public:
     // Initialize the schema if it doesn't exist
     void initializeSchema();
 
+    // Get the raw SQLite3 handle (for direct queries)
+    sqlite3* rawDb() { return m_db; }
+
     // Insert or update a plugin scan result
     void upsertPluginResult(const boost::filesystem::path& pluginPath, const rps::ipc::ScanResult& result,
-                            int64_t scanTimeMs, const std::string& fileMtime = "", const std::string& fileHash = "");
+                            int64_t scanTimeMs, const std::string& fileMtime, const std::string& fileHash,
+                            const std::string& architecture = "");
 
     // Record a failed scan
     void recordPluginFailure(const boost::filesystem::path& pluginPath, const std::string& errorMsg,
@@ -37,6 +41,10 @@ public:
     // Insert VST3 class entries from extraData into vst3_classes table.
     // Called automatically by upsertPluginResult when format is "vst3".
     void upsertVst3Classes(int64_t pluginId, const rps::ipc::ScanResult& result);
+
+    // Insert CLAP sub-plugin entries from extraData into clap_plugins table.
+    // Called automatically by upsertPluginResult when format is "clap".
+    void upsertClapPlugins(int64_t pluginId, const rps::ipc::ScanResult& result);
 
     // Insert AU plugin entries from extraData into au_plugins table.
     // Called automatically by upsertPluginResult when format is "au".
@@ -72,6 +80,30 @@ public:
 
     // Remove DB entries for plugins no longer present on disk (filtered by formats). Returns count removed.
     size_t removeStaleEntries(const std::set<std::string>& validPaths, const std::vector<std::string>& formats = {});
+
+    // --- Latency persistence & batch probing support ---
+
+    struct LatencyProbeTarget {
+        std::string path;
+        std::string format;
+        std::string uid;
+        std::string name;
+        int32_t latencySamples = -1;
+    };
+
+    // Update persisted plugin latency in samples (and reference sample rate) for an existing scanned plugin.
+    // When pluginUid is non-empty, updates the matching sub-plugin row in vst3_classes/clap_plugins
+    // (and updates plugins when pluginUid matches plugins.uid or is empty).
+    void updatePluginLatency(const std::string& pluginPath,
+                             int32_t latencySamples,
+                             uint32_t sampleRate,
+                             const std::string& pluginUid = "");
+
+    // Load already-scanned SUCCESS plugins eligible for latency probing (filtered by formats).
+    // If onlyUnknown is true, only plugins with latency_samples < 0 (or NULL) are returned.
+    std::vector<LatencyProbeTarget> loadPluginsForLatencyProbe(
+        const std::vector<std::string>& formats = {},
+        bool onlyUnknown = true);
 
     // Compute CRC32 hash of a file (hex string)
     static std::string computeFileHash(const boost::filesystem::path& filePath);

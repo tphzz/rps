@@ -8,6 +8,7 @@
 
 #include <iostream>
 #include <string>
+#include <fstream>
 #include <thread>
 #include <chrono>
 #include <vector>
@@ -24,6 +25,9 @@
 #pragma warning(pop)
 #endif
 #include <rps/ipc/Connection.hpp>
+#include <rps/core/LoggingInit.hpp>
+#include <spdlog/spdlog.h>
+#include <scanner.pb.h>
 #include <rps/scanner/IPluginFormatScanner.hpp>
 #include <rps/scanner/ClapScanner.hpp>
 #include <rps/scanner/Vst3Scanner.hpp>
@@ -40,6 +44,8 @@
 #endif
 #include <rps/core/FormatTraits.hpp>
 
+// g_verbose is referenced by individual scanner implementations (extern bool g_verbose).
+// It's set based on the RPS_PLUGINSCANNER_LOGLEVEL environment variable.
 bool g_verbose = false;
 
 namespace rps::scanner {
@@ -81,7 +87,12 @@ int main(int argc, char* argv[]) {
         ("help,h", "Produce help message")
         ("ipc-id,i", po::value<std::string>(), "IPC connection handle ID")
         ("plugin-path,p", po::value<std::string>(), "Path to plugin to scan")
-        ("verbose,v", "Enable verbose/debug output");
+        ("rosetta-file", po::value<std::string>(), "Output ScanResult to temp file (bypass MQ)")
+        ("format", po::value<std::string>(), "Plugin format (for rosetta fallback)")
+        ("probe-latency", "Probe default audio processing latency instead of full metadata scan")
+        ("latency-sample-rate", po::value<uint32_t>()->default_value(48000), "Sample rate in Hz for latency probe")
+        ("plugin-uid", po::value<std::string>()->default_value(""), "Optional sub-plugin UID for multi-plugin bundles")
+        ("worker-id,w", po::value<int>()->default_value(0), "Worker ID (for log file naming)");
         
     po::variables_map vm;
     try {
@@ -97,51 +108,73 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (!vm.count("ipc-id")) {
-        std::cerr << "Error: --ipc-id is required.\n";
+    if (!vm.count("ipc-id") && !vm.count("rosetta-file")) {
+        std::cerr << "Error: --ipc-id or --rosetta-file is required.\n";
         return 1;
     }
 
-    g_verbose = vm.count("verbose") > 0;
+    int workerId = vm["worker-id"].as<int>();
 
-    std::string ipcId = vm["ipc-id"].as<std::string>();
+    // Initialize logging from RPS_PLUGINSCANNER_LOGGING / RPS_PLUGINSCANNER_LOGLEVEL
+    std::string logFileName = "rps-pluginscanner.worker_" + std::to_string(workerId) + ".log";
+    rps::core::initLogging("PLUGINSCANNER", logFileName);
+
+    // Set g_verbose based on the effective spdlog level (used by scanner implementations)
+    g_verbose = (spdlog::default_logger()->level() <= spdlog::level::debug);
+
+    std::string ipcId = vm.count("ipc-id") ? vm["ipc-id"].as<std::string>() : "";
     std::string pluginPathStr = vm.count("plugin-path") ? vm["plugin-path"].as<std::string>() : "unknown";
+    std::string rosettaFile = vm.count("rosetta-file") ? vm["rosetta-file"].as<std::string>() : "";
+    std::string reqFormat = vm.count("format") ? vm["format"].as<std::string>() : "";
+    bool probeLatency = vm.count("probe-latency") > 0;
+    uint32_t latencySampleRate = vm["latency-sample-rate"].as<uint32_t>();
+    if (latencySampleRate == 0) latencySampleRate = 48000;
+    std::string pluginUid = vm["plugin-uid"].as<std::string>();
+
     fs::path pluginPath(pluginPathStr);
 
-    // Stage logging: flushed immediately so orchestrator captures output even on crash
-    auto logStage = [&](const std::string& stage) {
-        if (g_verbose) {
-            std::cerr << "[scanner] " << pluginPath.filename().string() << ": " << stage << std::endl;
-        }
-    };
-
     try {
-        logStage("Connecting to IPC queue...");
-        // 1. Connect to Orchestrator IPC Queue
-        auto connection = rps::ipc::MessageQueueConnection::createClient(ipcId);
+        std::unique_ptr<rps::ipc::MessageQueueConnection> connection;
+        
+        if (rosettaFile.empty()) {
+            spdlog::info("{}: Connecting to IPC queue...", pluginPath.filename().string());
+            // 1. Connect to Orchestrator IPC Queue
+            connection = rps::ipc::MessageQueueConnection::createClient(ipcId);
 
-        logStage("Waiting for ScanRequest...");
-        // 2. Wait for the ScanRequest
-        auto maybeMsg = connection->receiveMessage(5000); // 5 sec timeout
-        if (!maybeMsg.has_value() || maybeMsg.value().type != rps::ipc::MessageType::ScanRequest) {
-            std::cerr << "Failed to receive ScanRequest from Orchestrator.\n";
-            return 1;
+            spdlog::info("{}: Waiting for ScanCommand...", pluginPath.filename().string());
+            // 2. Wait for the ScanCommand (protobuf over MQ)
+            rps::scanner::ScanCommand scanCmd;
+            if (!connection->receiveProto(scanCmd, 5000)) {
+                spdlog::error("Failed to receive ScanCommand from Orchestrator.");
+                std::cerr << "Failed to receive ScanCommand from Orchestrator." << std::endl;
+                return 1;
+            }
+
+            reqFormat = scanCmd.format();
+            pluginPathStr = scanCmd.plugin_path();
+            pluginPath = boost::filesystem::path(pluginPathStr);
+            if (scanCmd.probe_latency()) {
+                probeLatency = true;
+                if (scanCmd.latency_sample_rate() > 0) {
+                    latencySampleRate = scanCmd.latency_sample_rate();
+                }
+            }
+            if (!scanCmd.plugin_uid().empty()) {
+                pluginUid = scanCmd.plugin_uid();
+            }
         }
 
-        auto req = std::get<rps::ipc::ScanRequest>(maybeMsg.value().payload);
-
-        logStage("Finding appropriate scanner...");
+        spdlog::info("{}: Finding {} scanner...", pluginPath.filename().string(), reqFormat);
         // 3. Find appropriate scanner
         auto scanners = rps::scanner::ScannerFactory::createAllScanners();
         rps::scanner::IPluginFormatScanner* activeScanner = nullptr;
 
         // Ensure we only try to parse the plugin with a scanner that natively handles its format.
-        // E.g. don't try to parse a .vst3 file with a ClapScanner.
         rps::core::FormatRegistry formatRegistry;
 
         for (auto& s : scanners) {
             auto formatName = s->getFormatName();
-            if (formatName == req.format) {
+            if (formatName == reqFormat) {
                 const auto* traits = formatRegistry.getTraits(formatName);
                 if (traits && traits->isPluginPath(pluginPath)) {
                     if (s->canHandle(pluginPath)) {
@@ -153,24 +186,38 @@ int main(int argc, char* argv[]) {
         }
 
         if (!activeScanner && pluginPathStr != "CRASH_ME" && pluginPathStr != "HANG_ME") {
-            rps::ipc::Message errMsg;
-            errMsg.type = rps::ipc::MessageType::ErrorMessage;
-            errMsg.payload = rps::ipc::ErrorMessage{"Unsupported Format", "No scanner handles: " + pluginPathStr};
-            connection->sendMessage(errMsg);
-            return 1;
+            spdlog::error("{}: No scanner handles format '{}'", pluginPath.filename().string(), reqFormat);
+            rps::scanner::ScannerEvent evtMsg;
+            auto* err = evtMsg.mutable_error();
+            err->set_error("Unsupported Format");
+            err->set_details("No scanner handles: " + pluginPathStr);
+            if (connection) {
+                connection->sendProto(evtMsg);
+            } else {
+                std::ofstream ofs(rosettaFile, std::ios::binary);
+                if (ofs.is_open()) {
+                    evtMsg.SerializeToOstream(&ofs);
+                    ofs.close();
+                }
+            }
+            _exit(1);
         }
 
         // 4. Progress Callback closure
         auto progressCb = [&connection](int percentage, const std::string& status) {
-            rps::ipc::Message progMsg;
-            progMsg.type = rps::ipc::MessageType::ProgressEvent;
-            progMsg.payload = rps::ipc::ProgressEvent{status, percentage};
-            connection->sendMessage(progMsg);
+            if (connection) {
+                rps::scanner::ScannerEvent evtMsg;
+                auto* prog = evtMsg.mutable_progress();
+                prog->set_status(status);
+                prog->set_progress_percentage(percentage);
+                connection->sendProto(evtMsg);
+            }
         };
 
         // --- CRASH TEST SIMULATION ---
         if (pluginPathStr == "CRASH_ME") {
             progressCb(10, "Simulating crash...");
+            spdlog::error("Scanner triggering intentional crash!");
             std::cerr << "Scanner triggering intentional crash!\n";
             int* ptr = nullptr;
             *ptr = 42; // Segmentation fault
@@ -178,6 +225,7 @@ int main(int argc, char* argv[]) {
         
         if (pluginPathStr == "HANG_ME") {
             progressCb(10, "Simulating hang...");
+            spdlog::error("Scanner triggering intentional hang!");
             std::cerr << "Scanner triggering intentional hang!\n";
             while (true) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -185,42 +233,99 @@ int main(int argc, char* argv[]) {
         }
         // -----------------------------
 
-        // 5. Execute Scan
-        logStage("Starting scan with " + activeScanner->getFormatName() + " scanner...");
+        // 5. Execute Scan (or Latency Probe)
+        spdlog::info("{}: Starting {} with {} scanner...",
+                     pluginPath.filename().string(),
+                     probeLatency ? "latency probe" : "scan",
+                     activeScanner->getFormatName());
         if (activeScanner) {
             try {
                 auto t0 = std::chrono::steady_clock::now();
-                auto result = activeScanner->scan(pluginPath, progressCb);
-                auto t1 = std::chrono::steady_clock::now();
-
-                if (g_verbose) {
+                rps::scanner::ScannerEvent evtMsg;
+                auto* pbRes = evtMsg.mutable_scan_result();
+                if (probeLatency) {
+                    std::string probedName;
+                    int32_t lat = activeScanner->probeLatency(pluginPath, latencySampleRate, progressCb, pluginUid, &probedName);
+                    auto t1 = std::chrono::steady_clock::now();
                     auto scanMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
-                    std::cerr << "[scanner] " << pluginPath.filename().string()
-                              << ": scan() returned in " << scanMs << "ms"
-                              << " (" << result.parameters.size() << " params)" << std::endl;
+                    spdlog::debug("{}: probeLatency(uid={}) returned {} samples @ {}Hz in {}ms",
+                                  pluginPath.filename().string(), pluginUid, lat, latencySampleRate, scanMs);
+                    pbRes->set_format(reqFormat);
+                    pbRes->set_name(probedName.empty() ? pluginPath.stem().string() : probedName);
+                    pbRes->set_uid(pluginUid);
+                    pbRes->set_scan_method("latency-probe");
+                    pbRes->set_has_latency(lat >= 0);
+                    pbRes->set_latency_samples(lat);
+                    pbRes->set_latency_sample_rate(latencySampleRate);
+                } else {
+                    auto result = activeScanner->scan(pluginPath, progressCb);
+                    auto t1 = std::chrono::steady_clock::now();
+
+                    auto scanMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+                    spdlog::debug("{}: scan() returned in {}ms ({} params)",
+                                  pluginPath.filename().string(), scanMs, result.parameters.size());
+
+                    // Convert C++ struct → proto at the IPC boundary
+                    pbRes->set_name(result.name);
+                    pbRes->set_vendor(result.vendor);
+                    pbRes->set_version(result.version);
+                    pbRes->set_uid(result.uid);
+                    pbRes->set_description(result.description);
+                    pbRes->set_url(result.url);
+                    pbRes->set_category(result.category);
+                    pbRes->set_format(result.format);
+                    pbRes->set_scan_method(result.scanMethod);
+                    pbRes->set_num_inputs(result.numInputs);
+                    pbRes->set_num_outputs(result.numOutputs);
+                    if (result.latencySamples >= 0) {
+                        pbRes->set_has_latency(true);
+                        pbRes->set_latency_samples(result.latencySamples);
+                        pbRes->set_latency_sample_rate(result.latencySampleRate);
+                    }
+                    for (const auto& p : result.parameters) {
+                        auto* pp = pbRes->add_parameters();
+                        pp->set_id(p.id);
+                        pp->set_name(p.name);
+                        pp->set_default_value(p.defaultValue);
+                    }
+                    for (const auto& [k, v] : result.extraData) {
+                        (*pbRes->mutable_extra_data())[k] = v;
+                    }
                 }
 
-                rps::ipc::Message resMsg;
-                resMsg.type = rps::ipc::MessageType::ScanResult;
-                resMsg.payload = result;
-
                 auto t2 = std::chrono::steady_clock::now();
-                bool sent = connection->sendMessage(resMsg);
-                auto t3 = std::chrono::steady_clock::now();
-
-                if (g_verbose) {
+                if (connection) {
+                    bool sent = connection->sendProto(evtMsg);
+                    auto t3 = std::chrono::steady_clock::now();
                     auto sendMs = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
-                    std::cerr << "[scanner] " << pluginPath.filename().string()
-                              << ": IPC sendMessage " << (sent ? "OK" : "FAILED")
-                              << " in " << sendMs << "ms" << std::endl;
+                    spdlog::debug("{}: IPC sendProto {} in {}ms",
+                                  pluginPath.filename().string(), sent ? "OK" : "FAILED", sendMs);
+                } else {
+                    std::ofstream ofs(rosettaFile, std::ios::binary);
+                    if (ofs.is_open()) {
+                        evtMsg.SerializeToOstream(&ofs);
+                        ofs.close();
+                        spdlog::debug("{}: Wrote to rosetta-file {}", pluginPath.filename().string(), rosettaFile);
+                    } else {
+                        std::cerr << "Failed to open rosetta-file for writing: " << rosettaFile << "\n";
+                    }
                 }
             } catch (const std::exception& scanErr) {
                 std::string what = scanErr.what();
-                std::cerr << "Scanner Fatal Error: " << what << "\n";
-                rps::ipc::Message errMsg;
-                errMsg.type = rps::ipc::MessageType::ErrorMessage;
-                errMsg.payload = rps::ipc::ErrorMessage{"Scan Error", what};
-                connection->sendMessage(errMsg);
+                spdlog::error("{}: Scan error: {}", pluginPath.filename().string(), what);
+                rps::scanner::ScannerEvent evtMsg;
+                auto* err = evtMsg.mutable_error();
+                err->set_error("Scan Error");
+                err->set_details(what);
+                if (connection) {
+                    connection->sendProto(evtMsg);
+                } else {
+                    std::ofstream ofs(rosettaFile, std::ios::binary);
+                    if (ofs.is_open()) {
+                        evtMsg.SerializeToOstream(&ofs);
+                        ofs.close();
+                    }
+                }
             }
         }
 
@@ -228,19 +333,25 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     } catch (const std::exception& e) {
-        std::cerr << "Scanner Fatal Error: " << e.what() << "\n";
-        // Fall through to _exit below
+        spdlog::error("Scanner fatal error: {}", e.what());
+        // Ensure error is written to rosetta-file if requested
+        if (!rosettaFile.empty()) {
+            rps::scanner::ScannerEvent evtMsg;
+            auto* err = evtMsg.mutable_error();
+            err->set_error("Fatal Error");
+            err->set_details(e.what());
+            std::ofstream ofs(rosettaFile, std::ios::binary);
+            if (ofs.is_open()) {
+                evtMsg.SerializeToOstream(&ofs);
+                ofs.close();
+            }
+        }
+        _exit(1);
     }
 
     // Terminate immediately. All IPC data has been sent; nothing left to clean up.
-    // On Windows, _exit() still calls ExitProcess() which triggers DLL_PROCESS_DETACH
-    // for every loaded plugin DLL -- many plugins hang there for 30-60+ seconds.
-    // TerminateProcess bypasses DLL_PROCESS_DETACH entirely.
+    _exit(0);
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 0);
-#else
-    _exit(0);
 #endif
 }
-
-

@@ -1,8 +1,8 @@
 #include <rps/server/RpsServiceImpl.hpp>
+#include <rps/core/AppPaths.hpp>
+#include <rps/core/LoggingInit.hpp>
 #include <grpcpp/grpcpp.h>
 #include <spdlog/spdlog.h>
-#include <spdlog/sinks/stdout_color_sinks.h>
-#include <spdlog/sinks/basic_file_sink.h>
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4100)
@@ -46,20 +46,22 @@ int main(int argc, char* argv[]) {
     namespace po = boost::program_options;
     namespace fs = boost::filesystem;
 
+    const std::string dbHelp =
+        "Path to the SQLite database file (overrides RPS_DB_PATH; default: " +
+        rps::core::defaultDatabasePath().string() + ")";
+
     po::options_description desc("RPS Server Options");
     desc.add_options()
         ("help,h", "Produce help message")
         ("port,p", po::value<int>()->default_value(50051), "gRPC listen port")
-        ("db", po::value<std::string>()->default_value("rps-plugins.db"), "Path to the SQLite database file")
+        ("db", po::value<std::string>(), dbHelp.c_str())
         ("scanner-bin,b", po::value<std::string>()->default_value(
 #ifdef _WIN32
             "rps-pluginscanner.exe"
 #else
             "rps-pluginscanner"
 #endif
-        ), "Path to the scanner binary")
-        ("log", po::value<std::string>()->default_value("rps-server.log"), "Log file path")
-        ("log-level", po::value<std::string>()->default_value("info"), "Log level: trace, debug, info, warn, error");
+        ), "Path to the scanner binary");
 
     po::variables_map vm;
     try {
@@ -75,26 +77,26 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // --- Setup logging ---
-    std::string logFile = vm["log"].as<std::string>();
-    std::string logLevel = vm["log-level"].as<std::string>();
+    // --- Setup logging via environment variables ---
+    rps::core::initLogging("SERVER", "rps-server.log");
 
-    try {
-        auto consoleSink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        auto fileSink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(logFile, true);
-        auto logger = std::make_shared<spdlog::logger>("rps", spdlog::sinks_init_list{consoleSink, fileSink});
-        spdlog::set_default_logger(logger);
-        spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] %v");
-
-        if (logLevel == "trace") spdlog::set_level(spdlog::level::trace);
-        else if (logLevel == "debug") spdlog::set_level(spdlog::level::debug);
-        else if (logLevel == "info") spdlog::set_level(spdlog::level::info);
-        else if (logLevel == "warn") spdlog::set_level(spdlog::level::warn);
-        else if (logLevel == "error") spdlog::set_level(spdlog::level::err);
-        else spdlog::set_level(spdlog::level::info);
-    } catch (const spdlog::spdlog_ex& ex) {
-        std::cerr << "Log init failed: " << ex.what() << std::endl;
-        return 1;
+    // Ensure RPS_LOG_DIR is set to an absolute path so child processes
+    // (scanner, pluginhost) running in temp directories resolve it correctly.
+    {
+        std::string logDir;
+        if (const char* envDir = std::getenv("RPS_LOG_DIR")) {
+            // User provided — resolve relative paths against server CWD
+            auto p = boost::filesystem::absolute(envDir);
+            logDir = p.string();
+        } else {
+            // Default to server's CWD
+            logDir = boost::filesystem::current_path().string();
+        }
+#ifdef _WIN32
+        _putenv_s("RPS_LOG_DIR", logDir.c_str());
+#else
+        setenv("RPS_LOG_DIR", logDir.c_str(), 1);
+#endif
     }
 
 #ifdef _WIN32
@@ -133,27 +135,50 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::string dbPath = vm["db"].as<std::string>();
+    const std::string cliDb = vm.count("db") ? vm["db"].as<std::string>() : "";
+    const std::string dbPath = rps::core::resolveDatabasePath(cliDb).string();
     int port = vm["port"].as<int>();
     std::string serverAddress = "0.0.0.0:" + std::to_string(port);
 
     spdlog::info("RPS Server starting on {}", serverAddress);
     spdlog::info("Database: {}", dbPath);
     spdlog::info("Scanner: {}", scannerPath.string());
-    spdlog::info("Log file: {}", logFile);
-    spdlog::info("Log level: {}", logLevel);
+
+    // --- Compute UDS path for local IPC ---
+    std::string udsPath;
+    {
+        auto tempDir = boost::filesystem::temp_directory_path();
+        udsPath = (tempDir / ("rps-server-" + std::to_string(port) + ".sock")).string();
+        // Remove stale socket file from a previous crash
+        boost::system::error_code ec;
+        boost::filesystem::remove(udsPath, ec);
+    }
 
     // --- Build and start gRPC server ---
     rps::server::RpsServiceImpl service(dbPath, scannerPath.string());
 
+    // Try TCP + UDS dual-listen first, fall back to TCP-only if UDS fails
     grpc::ServerBuilder builder;
     builder.AddListeningPort(serverAddress, grpc::InsecureServerCredentials());
+    // gRPC URI: "unix:" prefix (no "//") for cross-platform compatibility
+    // with Windows drive letters (e.g. unix:C:\Users\...\rps-server.sock)
+    std::string udsAddress = "unix:" + udsPath;
+    builder.AddListeningPort(udsAddress, grpc::InsecureServerCredentials());
     builder.RegisterService(&service);
 
     auto server = builder.BuildAndStart();
     if (!server) {
-        spdlog::error("Failed to start gRPC server on {}", serverAddress);
-        return 1;
+        // UDS may have failed — retry with TCP only
+        spdlog::warn("Dual-listen (TCP+UDS) failed, retrying TCP-only...");
+        udsPath.clear();
+        grpc::ServerBuilder fallbackBuilder;
+        fallbackBuilder.AddListeningPort(serverAddress, grpc::InsecureServerCredentials());
+        fallbackBuilder.RegisterService(&service);
+        server = fallbackBuilder.BuildAndStart();
+        if (!server) {
+            spdlog::error("Failed to start gRPC server on {}", serverAddress);
+            return 1;
+        }
     }
 
     service.setServer(server.get());
@@ -164,8 +189,18 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signalHandler);
     std::signal(SIGTERM, signalHandler);
 
-    spdlog::info("RPS Server listening on {}", serverAddress);
+    if (!udsPath.empty()) {
+        spdlog::info("RPS Server listening on {} and UDS: {}", serverAddress, udsPath);
+    } else {
+        spdlog::info("RPS Server listening on {} (UDS unavailable)", serverAddress);
+    }
     server->Wait();
+
+    // Clean up UDS socket file
+    {
+        boost::system::error_code ec;
+        boost::filesystem::remove(udsPath, ec);
+    }
 
     spdlog::info("RPS Server stopped.");
     return 0;

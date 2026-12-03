@@ -1,5 +1,11 @@
 build/
 build/*
+build-clang/
+build-clang/*
+build-vc/
+build-vc/*
+build-gcc/
+build-gcc/*
 rps-plugins.db
 build/.ninja_log
 build/CMakeFiles/CMakeConfigureLog.yaml
@@ -22,6 +28,7 @@ rps-plugins.db-shm
 rps-plugins.db-wal
 # Python example client artifacts
 __pycache__/
+*.py[cod]
 *.egg-info/
 examples/python/.venv/
 examples/python/rps_client/proto/rps_pb2*.py
@@ -32,10 +39,6 @@ rps-server.log
 #_private/
 GEMINI.md
 
-# Java artifacts
-examples/java/src/main/proto/rps.proto
-examples/java/target/
-examples/java/rps-server-java.log
 examples/python/kiloHearts.log
 kiloHearts.log
 
@@ -47,3 +50,36 @@ build_ninja_msvc/CMakeCache.txt
 build_ninja_msvc/CMakeFiles/cmake.check_cache
 
 _private
+examples/python/rps-pluginhost-clap.exe
+examples/python/rps-pluginhost-clap.log
+examples/python/rps-pluginhost-vst3.log
+examples/python/rps-pluginhost-vst3.exe
+examples/python/rps_client/proto/__pycache__
+examples/python/rps_client/proto/__pycache__/*
+examples/python/rps_client/__pycache__
+examples/python/rps_client/__pycache__/*
+examples/python/foo.vstpreset
+examples/python/*.wav
+examples/python/*.state
+examples/python/rps-pluginhost.exe
+examples/python/test.state
+libs/rps-gui/src/GuiWorkerMain.cpp
+examples/python/rps-pluginhost.log
+examples/python/logs
+examples/python/logs/*
+vcpkg_installed
+vcpkg_installed/*
+CMakeFiles/*
+cmake_install.cmake
+examples/python/rps-pluginhost
+vcpkg-manifest-install.log
+build.ninja
+CMakeCache.txt
+plans
+build_output.txt
+obj_sym.txt
+lib_sym.txt
+examples/python/rps-pluginhost.*.log
+build_x86_64/*
+rps_private/
+.tmp-clap-plugins/

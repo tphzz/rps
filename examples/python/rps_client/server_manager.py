@@ -5,6 +5,8 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING
 from pathlib import Path
@@ -15,6 +17,11 @@ if TYPE_CHECKING:
     from rps_client.windows_job import WindowsJobObject
 
 
+def _uds_path(port: int) -> str:
+    """Compute UDS socket path matching rps-server's convention."""
+    return os.path.join(tempfile.gettempdir(), f"rps-server-{port}.sock")
+
+
 class ServerManager:
     """Spawns and kills the rps-server binary as a subprocess."""
 
@@ -22,15 +29,13 @@ class ServerManager:
         self,
         server_bin: str = "rps-server",
         port: int = 50051,
-        db: str = "rps-plugins.db",
-        log_file: str = "rps-server.log",
-        log_level: str = "info",
+        db: str | None = None,
+        install_signal_handlers: bool = True,
     ):
         self.server_bin = server_bin
         self.port = port
         self.db = db
-        self.log_file = log_file
-        self.log_level = log_level
+        self._install_signal_handlers = install_signal_handlers
         self._process: subprocess.Popen | None = None
         self._windows_job: WindowsJobObject | None = None
         self._old_sigint_handler = None
@@ -58,18 +63,18 @@ class ServerManager:
         if not scanner_path.exists() or not scanner_path.is_file():
             raise FileNotFoundError(f"Cannot find {scanner_name} alongside rps-server at: {scanner_path}")
 
-        self._old_sigint_handler = signal.getsignal(signal.SIGINT)
-        self._old_sigterm_handler = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGINT, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
+        if self._install_signal_handlers and threading.current_thread() is threading.main_thread():
+            self._old_sigint_handler = signal.getsignal(signal.SIGINT)
+            self._old_sigterm_handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
 
         cmd = [
             self.server_bin,
             "--port", str(self.port),
-            "--db", self.db,
-            "--log", self.log_file,
-            "--log-level", self.log_level,
         ]
+        if self.db:
+            cmd.extend(["--db", self.db])
         self._process = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -108,6 +113,17 @@ class ServerManager:
             except (ConnectionRefusedError, OSError, socket.timeout):
                 time.sleep(0.2)
 
+        # Also verify the UDS socket file was created
+        uds = _uds_path(self.port)
+        if not os.path.exists(uds):
+            # Server started on TCP but UDS may not be ready yet —
+            # give it a brief extra wait
+            extra_deadline = time.monotonic() + 2.0
+            while time.monotonic() < extra_deadline:
+                if os.path.exists(uds):
+                    break
+                time.sleep(0.1)
+
         self.stop(in_hurry=True)
         raise TimeoutError(
             f"rps-server did not start within {timeout}s on port {self.port}"
@@ -115,12 +131,13 @@ class ServerManager:
 
     def stop(self, in_hurry: bool = False) -> None:
         """Stop the server subprocess gracefully, then forcefully if needed."""
-        if self._old_sigint_handler:
-            signal.signal(signal.SIGINT, self._old_sigint_handler)
-            self._old_sigint_handler = None
-        if self._old_sigterm_handler:
-            signal.signal(signal.SIGTERM, self._old_sigterm_handler)
-            self._old_sigterm_handler = None
+        if threading.current_thread() is threading.main_thread():
+            if self._old_sigint_handler is not None:
+                signal.signal(signal.SIGINT, self._old_sigint_handler)
+                self._old_sigint_handler = None
+            if self._old_sigterm_handler is not None:
+                signal.signal(signal.SIGTERM, self._old_sigterm_handler)
+                self._old_sigterm_handler = None
 
         if self._process is None:
             self._close_windows_job()
@@ -141,7 +158,7 @@ class ServerManager:
             try:
                 from rps_client.proto import rps_pb2, rps_pb2_grpc
 
-                channel = grpc.insecure_channel(f"localhost:{self.port}")
+                channel = grpc.insecure_channel(self.uds_address)
                 stub = rps_pb2_grpc.RpsServiceStub(channel)
                 stub.Shutdown(rps_pb2.ShutdownRequest(), timeout=2)
                 channel.close()
@@ -175,6 +192,11 @@ class ServerManager:
     @property
     def address(self) -> str:
         return f"localhost:{self.port}"
+
+    @property
+    def uds_address(self) -> str:
+        """gRPC URI for the Unix domain socket."""
+        return f"unix:{_uds_path(self.port)}"
 
     @property
     def is_running(self) -> bool:

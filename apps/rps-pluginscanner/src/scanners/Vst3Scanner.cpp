@@ -38,6 +38,8 @@
 #include <pluginterfaces/base/ipluginbase.h>
 #include <pluginterfaces/vst/ivstcomponent.h>
 #include <pluginterfaces/vst/ivstaudioprocessor.h>
+#include <pluginterfaces/vst/ivstprocesscontext.h>
+#include <pluginterfaces/vst/ivstparameterchanges.h>
 #include <pluginterfaces/vst/ivsteditcontroller.h>
 #include <pluginterfaces/vst/ivsthostapplication.h>
 #include <pluginterfaces/base/iplugincompatibility.h>
@@ -72,6 +74,9 @@ namespace Steinberg {
     const FUID IPluginCompatibility::iid(0x4AFD4B6A, 0x35D7C240, 0xA5C31414, 0xFB7D15E6);
     namespace Vst {
         const FUID IComponent::iid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802);
+        const FUID IAudioProcessor::iid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D);
+        const FUID IParamValueQueue::iid(0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA);
+        const FUID IParameterChanges::iid(0xA4779663, 0x0BB64A56, 0xB44384A8, 0x466FEB9D);
         const FUID IEditController::iid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E);
         const FUID IComponentHandler::iid(0x93A0BEA3, 0x0BD045DB, 0x8E890B0C, 0xC1E46AC6);
         const FUID IHostApplication::iid(0x58E595CC, 0xDB2D4969, 0x8B6AAF8C, 0x36A664E5);
@@ -721,14 +726,34 @@ bool Vst3Scanner::canHandle(const boost::filesystem::path& pluginPath) const {
 }
 
 rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath, ProgressCallback progressCb) {
+    return scanInternal(pluginPath, progressCb, false, 48000, "");
+}
+
+int32_t Vst3Scanner::probeLatency(const boost::filesystem::path& pluginPath,
+                                  uint32_t sampleRate,
+                                  const ProgressCallback& progressCb,
+                                  const std::string& pluginUid,
+                                  std::string* outPluginName) {
+    auto res = scanInternal(pluginPath, progressCb, true, sampleRate > 0 ? sampleRate : 48000, pluginUid);
+    if (outPluginName && !res.name.empty()) {
+        *outPluginName = res.name;
+    }
+    return res.latencySamples;
+}
+
+rps::ipc::ScanResult Vst3Scanner::scanInternal(const boost::filesystem::path& pluginPath,
+                                               const ProgressCallback& progressCb,
+                                               bool probeLatencyOnly,
+                                               uint32_t sampleRate,
+                                               const std::string& targetUid) {
     auto logStage = [&](const std::string& stage) {
         if (g_verbose) {
-            std::cerr << "[vst3] " << pluginPath.filename().string() << ": " << stage << std::endl;
+            std::cerr << "[vst3] " << pluginPath.filename().string() << ": " << stage << '\n';
         }
     };
 
-    // Fast path: try moduleinfo.json first (no DLL loading needed)
-    {
+    // Fast path: try moduleinfo.json first (no DLL loading needed) — skipped when probing audio latency
+    if (!probeLatencyOnly) {
         rps::ipc::ScanResult jsonResult;
         if (tryLoadModuleInfo(pluginPath, jsonResult, g_verbose, progressCb)) {
             logStage("Metadata extracted from moduleinfo.json — skipping DLL load.");
@@ -794,7 +819,13 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
 #else
     void* handle = dlopen(binaryPath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
-        throw std::runtime_error(std::string("Failed to load VST3 library: ") + dlerror());
+        const char* errPtr = dlerror();
+        std::string errStr = errPtr ? errPtr : "Unknown error";
+        if (errStr.find("missing compatible architecture") != std::string::npos ||
+            errStr.find("wrong architecture") != std::string::npos) {
+            throw std::runtime_error("SKIP: Architecture mismatch: " + errStr);
+        }
+        throw std::runtime_error("Failed to load VST3 library: " + errStr);
     }
     logStage("dlopen succeeded.");
 
@@ -934,7 +965,8 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
 
     // Enumerate ALL processor classes and pack into extraData.
     // The first processor class becomes the "main" result.
-    Steinberg::PClassInfo classInfo;
+    Steinberg::PClassInfo classInfo{};
+    Steinberg::PClassInfo processorClassInfo{};
     int32_t foundClassIndex = -1;
     int processorCount = 0;
 
@@ -943,22 +975,46 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
     result.vendor = factoryVendor.empty() ? "Unknown VST3 Vendor" : factoryVendor;
     result.url = factoryUrl;
 
+    auto iequals = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t idx = 0; idx < a.size(); ++idx) {
+            if (std::tolower(static_cast<unsigned char>(a[idx])) !=
+                std::tolower(static_cast<unsigned char>(b[idx]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     for (int32_t i = 0; i < numClasses; ++i) {
         if (factory->getClassInfo(i, &classInfo) != Steinberg::kResultOk) continue;
 
         bool isProcessor = (std::strcmp(classInfo.category, kVstAudioEffectClass) == 0 ||
                             std::strcmp(classInfo.category, "Audio Mix Processor") == 0);
 
-        if (g_verbose) {
+        if (g_verbose && !probeLatencyOnly) {
             std::cerr << "[vst3] " << pluginPath.filename().string()
                       << ":   class[" << i << "] name=\"" << classInfo.name
-                      << "\" category=\"" << classInfo.category << "\"" << std::endl;
+                      << "\" category=\"" << classInfo.category << "\"\n";
         }
 
         if (!isProcessor) continue;
 
         // Convert 16-byte FUID to hex string
         std::string uidStr = tuidToHex(classInfo.cid);
+
+        if (probeLatencyOnly) {
+            // Fast path: match requested targetUid (or first processor class if empty) and stop scanning
+            if (!targetUid.empty() && !iequals(uidStr, targetUid)) {
+                continue;
+            }
+            foundClassIndex = i;
+            processorClassInfo = classInfo;
+            result.name = classInfo.name;
+            result.uid = uidStr;
+            logStage("Matched class[" + std::to_string(i) + "] \"" + result.name + "\" UID=" + result.uid);
+            break;
+        }
 
         std::string classVendor = factoryVendor;
         std::string classVersion;
@@ -984,6 +1040,7 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
         // First processor class becomes the main result
         if (foundClassIndex < 0) {
             foundClassIndex = i;
+            processorClassInfo = classInfo;
             result.name = classInfo.name;
             result.uid = uidStr;
             if (!classVendor.empty()) result.vendor = classVendor;
@@ -999,153 +1056,160 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
         processorCount++;
     }
 
-    result.extraData["vst3_class_count"] = std::to_string(processorCount);
-    logStage("Total processor classes: " + std::to_string(processorCount));
+    if (!probeLatencyOnly) {
+        result.extraData["vst3_class_count"] = std::to_string(processorCount);
+        logStage("Total processor classes: " + std::to_string(processorCount));
 
-    // -----------------------------------------------------------------------
-    // Store factory-level email and flags for vstscannermaster XML output
-    // -----------------------------------------------------------------------
-    result.extraData["vst3_factory_email"] = factoryInfo.email;
-    result.extraData["vst3_factory_flags"] = std::to_string(factoryInfo.flags);
+        // -----------------------------------------------------------------------
+        // Store factory-level email and flags for vstscannermaster XML output
+        // -----------------------------------------------------------------------
+        result.extraData["vst3_factory_email"] = factoryInfo.email;
+        result.extraData["vst3_factory_flags"] = std::to_string(factoryInfo.flags);
 
-    // -----------------------------------------------------------------------
-    // Second pass: capture ALL classes (processors + controllers + compat + ARA)
-    // for the vstscannermaster XML output using vst3_all_c{N}_ prefix.
-    // -----------------------------------------------------------------------
-    logStage("Enumerating ALL classes for vstscannermaster...");
+        // -----------------------------------------------------------------------
+        // Second pass: capture ALL classes (processors + controllers + compat + ARA)
+        // for the vstscannermaster XML output using vst3_all_c{N}_ prefix.
+        // -----------------------------------------------------------------------
+        logStage("Enumerating ALL classes for vstscannermaster...");
 
-    // Query IPluginFactory3 for PClassInfoW (sdkVersion, classFlags, unicode names)
-    Steinberg::IPluginFactory3* factory3 = nullptr;
-    bool hasFactory3 = (factory->queryInterface(Steinberg::IPluginFactory3::iid,
-        reinterpret_cast<void**>(&factory3)) == Steinberg::kResultOk && factory3);
-    if (hasFactory3) {
-        logStage("IPluginFactory3 supported.");
-    }
-
-    for (int32_t i = 0; i < numClasses; ++i) {
-        Steinberg::PClassInfo ci;
-        if (factory->getClassInfo(i, &ci) != Steinberg::kResultOk) continue;
-
-        std::string prefix = "vst3_all_c" + std::to_string(i) + "_";
-        result.extraData[prefix + "cid"] = tuidToHex(ci.cid);
-        result.extraData[prefix + "name"] = ci.name;
-        result.extraData[prefix + "category"] = ci.category;
-        result.extraData[prefix + "cardinality"] = std::to_string(ci.cardinality);
-
-        // Try to get extended info from Factory3 (best), Factory2 (fallback)
-        std::string classVendor, classVersion, sdkVersion, subCategories;
-        uint32_t classFlags = 0;
-
+        // Query IPluginFactory3 for PClassInfoW (sdkVersion, classFlags, unicode names)
+        Steinberg::IPluginFactory3* factory3 = nullptr;
+        bool hasFactory3 = (factory->queryInterface(Steinberg::IPluginFactory3::iid,
+            reinterpret_cast<void**>(&factory3)) == Steinberg::kResultOk && factory3);
         if (hasFactory3) {
-            Steinberg::PClassInfoW ciw;
-            if (factory3->getClassInfoUnicode(i, &ciw) == Steinberg::kResultOk) {
-                classVendor = utf16ToUtf8(ciw.vendor);
-                classVersion = utf16ToUtf8(ciw.version);
-                sdkVersion = utf16ToUtf8(ciw.sdkVersion);
-                subCategories = ciw.subCategories;
-                classFlags = ciw.classFlags;
-                // Prefer unicode name if available
-                std::string uniName = utf16ToUtf8(ciw.name);
-                if (!uniName.empty()) result.extraData[prefix + "name"] = uniName;
-            }
-        } else if (hasFactory2) {
-            Steinberg::PClassInfo2 ci2;
-            if (factory2->getClassInfo2(i, &ci2) == Steinberg::kResultOk) {
-                classVendor = ci2.vendor;
-                classVersion = ci2.version;
-                sdkVersion = ci2.sdkVersion;
-                subCategories = ci2.subCategories;
-                classFlags = ci2.classFlags;
-            }
+            logStage("IPluginFactory3 supported.");
         }
 
-        // Fall back to factory vendor if per-class vendor is empty
-        if (classVendor.empty()) classVendor = factoryInfo.vendor;
-        result.extraData[prefix + "vendor"] = classVendor;
-        result.extraData[prefix + "version"] = classVersion;
-        result.extraData[prefix + "sdkVersion"] = sdkVersion;
-        result.extraData[prefix + "subCategories"] = subCategories;
-        result.extraData[prefix + "classFlags"] = std::to_string(classFlags);
+        for (int32_t i = 0; i < numClasses; ++i) {
+            Steinberg::PClassInfo ci;
+            if (factory->getClassInfo(i, &ci) != Steinberg::kResultOk) continue;
 
-        // For "Plugin Compatibility Class" entries, extract compatibility UIDs
-        if (std::strcmp(ci.category, "Plugin Compatibility Class") == 0) {
-            logStage("Found Plugin Compatibility Class at index " + std::to_string(i)
-                     + " CID=" + tuidToHex(ci.cid) + ", querying compat UIDs...");
-            Steinberg::IPluginCompatibility* compat = nullptr;
-            Steinberg::tresult compatRes = factory->createInstance(
-                ci.cid,
-                Steinberg::IPluginCompatibility::iid.toTUID(),
-                reinterpret_cast<void**>(&compat));
-            if (compatRes == Steinberg::kResultOk && compat) {
-                MemoryStream stream;
-                Steinberg::tresult jsonRes = compat->getCompatibilityJSON(&stream);
-                if (jsonRes == Steinberg::kResultTrue) {
-                    std::string json = stream.str();
-                    logStage("Compat JSON (" + std::to_string(json.size()) + " bytes): " + json);
-                    // Strip trailing commas (some plugins emit JSON5-style output)
-                    {
-                        std::string cleaned;
-                        cleaned.reserve(json.size());
-                        bool inStr = false;
-                        for (size_t charIdx = 0; charIdx < json.size(); ++charIdx) {
-                            char ch = json[charIdx];
-                            if (ch == '"' && (charIdx == 0 || json[charIdx - 1] != '\\')) inStr = !inStr;
-                            if (!inStr && ch == ',') {
-                                size_t nj = charIdx + 1;
-                                while (nj < json.size() && (json[nj] == ' ' || json[nj] == '\t' ||
-                                       json[nj] == '\n' || json[nj] == '\r')) ++nj;
-                                if (nj < json.size() && (json[nj] == '}' || json[nj] == ']'))
-                                    continue;
+            std::string prefix = "vst3_all_c" + std::to_string(i) + "_";
+            result.extraData[prefix + "cid"] = tuidToHex(ci.cid);
+            result.extraData[prefix + "name"] = ci.name;
+            result.extraData[prefix + "category"] = ci.category;
+            result.extraData[prefix + "cardinality"] = std::to_string(ci.cardinality);
+
+            // Read PClassInfo2 first for clean ASCII version/sdkVersion/subCategories,
+            // then enrich Unicode name/vendor (and any missing fields) from PClassInfoW.
+            // Some third-party VST3 plugins (e.g. LSP Plugins 1.2.x) emit byte-swapped
+            // UTF-16 in PClassInfoW::version/sdkVersion while PClassInfo2 is valid ASCII.
+            std::string classVendor, classVersion, sdkVersion, subCategories;
+            uint32_t classFlags = 0;
+
+            if (hasFactory2) {
+                Steinberg::PClassInfo2 ci2;
+                if (factory2->getClassInfo2(i, &ci2) == Steinberg::kResultOk) {
+                    classVendor = ci2.vendor;
+                    classVersion = ci2.version;
+                    sdkVersion = ci2.sdkVersion;
+                    subCategories = ci2.subCategories;
+                    classFlags = ci2.classFlags;
+                }
+            }
+            if (hasFactory3) {
+                Steinberg::PClassInfoW ciw;
+                if (factory3->getClassInfoUnicode(i, &ciw) == Steinberg::kResultOk) {
+                    std::string uniVendor = utf16ToUtf8(ciw.vendor);
+                    if (!uniVendor.empty()) classVendor = std::move(uniVendor);
+                    if (classVersion.empty()) classVersion = utf16ToUtf8(ciw.version);
+                    if (sdkVersion.empty()) sdkVersion = utf16ToUtf8(ciw.sdkVersion);
+                    if (subCategories.empty()) subCategories = ciw.subCategories;
+                    if (!hasFactory2) classFlags = ciw.classFlags;
+                    // Prefer unicode name if available
+                    std::string uniName = utf16ToUtf8(ciw.name);
+                    if (!uniName.empty()) result.extraData[prefix + "name"] = uniName;
+                }
+            }
+
+            // Fall back to factory vendor if per-class vendor is empty
+            if (classVendor.empty()) classVendor = factoryInfo.vendor;
+            result.extraData[prefix + "vendor"] = classVendor;
+            result.extraData[prefix + "version"] = classVersion;
+            result.extraData[prefix + "sdkVersion"] = sdkVersion;
+            result.extraData[prefix + "subCategories"] = subCategories;
+            result.extraData[prefix + "classFlags"] = std::to_string(classFlags);
+
+            // For "Plugin Compatibility Class" entries, extract compatibility UIDs
+            if (std::strcmp(ci.category, "Plugin Compatibility Class") == 0) {
+                logStage("Found Plugin Compatibility Class at index " + std::to_string(i)
+                         + " CID=" + tuidToHex(ci.cid) + ", querying compat UIDs...");
+                Steinberg::IPluginCompatibility* compat = nullptr;
+                Steinberg::tresult compatRes = factory->createInstance(
+                    ci.cid,
+                    Steinberg::IPluginCompatibility::iid.toTUID(),
+                    reinterpret_cast<void**>(&compat));
+                if (compatRes == Steinberg::kResultOk && compat) {
+                    MemoryStream stream;
+                    Steinberg::tresult jsonRes = compat->getCompatibilityJSON(&stream);
+                    if (jsonRes == Steinberg::kResultTrue) {
+                        std::string json = stream.str();
+                        logStage("Compat JSON (" + std::to_string(json.size()) + " bytes): " + json);
+                        // Strip trailing commas (some plugins emit JSON5-style output)
+                        {
+                            std::string cleaned;
+                            cleaned.reserve(json.size());
+                            bool inStr = false;
+                            for (size_t charIdx = 0; charIdx < json.size(); ++charIdx) {
+                                char ch = json[charIdx];
+                                if (ch == '"' && (charIdx == 0 || json[charIdx - 1] != '\\')) inStr = !inStr;
+                                if (!inStr && ch == ',') {
+                                    size_t nj = charIdx + 1;
+                                    while (nj < json.size() && (json[nj] == ' ' || json[nj] == '\t' ||
+                                           json[nj] == '\n' || json[nj] == '\r')) ++nj;
+                                    if (nj < json.size() && (json[nj] == '}' || json[nj] == ']'))
+                                        continue;
+                                }
+                                cleaned += ch;
                             }
-                            cleaned += ch;
+                            json = std::move(cleaned);
                         }
-                        json = std::move(cleaned);
-                    }
-                    // Parse the JSON array to extract Old UIDs
-                    // Format: [{"New":"HEXUID","Old":["HEXUID1","HEXUID2"]}]
-                    try {
-                        auto jv = boost::json::parse(json);
-                        if (jv.is_array()) {
-                            int compatIdx = 0;
-                            for (auto& entry : jv.as_array()) {
-                                if (!entry.is_object()) continue;
-                                auto& obj = entry.as_object();
-                                std::string newUid;
-                                if (obj.contains("New") && obj["New"].is_string())
-                                    newUid = std::string(obj["New"].as_string());
-                                if (obj.contains("Old") && obj["Old"].is_array()) {
-                                    for (auto& old : obj["Old"].as_array()) {
-                                        if (old.is_string()) {
-                                            std::string cPrefix = prefix + "compat_" + std::to_string(compatIdx) + "_";
-                                            result.extraData[cPrefix + "new"] = newUid;
-                                            result.extraData[cPrefix + "old"] = std::string(old.as_string());
-                                            compatIdx++;
+                        // Parse the JSON array to extract Old UIDs
+                        // Format: [{"New":"HEXUID","Old":["HEXUID1","HEXUID2"]}]
+                        try {
+                            auto jv = boost::json::parse(json);
+                            if (jv.is_array()) {
+                                int compatIdx = 0;
+                                for (auto& entry : jv.as_array()) {
+                                    if (!entry.is_object()) continue;
+                                    auto& obj = entry.as_object();
+                                    std::string newUid;
+                                    if (obj.contains("New") && obj["New"].is_string())
+                                        newUid = std::string(obj["New"].as_string());
+                                    if (obj.contains("Old") && obj["Old"].is_array()) {
+                                        for (auto& old : obj["Old"].as_array()) {
+                                            if (old.is_string()) {
+                                                std::string cPrefix = prefix + "compat_" + std::to_string(compatIdx) + "_";
+                                                result.extraData[cPrefix + "new"] = newUid;
+                                                result.extraData[cPrefix + "old"] = std::string(old.as_string());
+                                                compatIdx++;
+                                            }
                                         }
                                     }
                                 }
+                                result.extraData[prefix + "compat_count"] = std::to_string(compatIdx);
+                                logStage("Extracted " + std::to_string(compatIdx) + " compat UIDs");
+                            } else {
+                                logStage("Compat JSON is not an array");
                             }
-                            result.extraData[prefix + "compat_count"] = std::to_string(compatIdx);
-                            logStage("Extracted " + std::to_string(compatIdx) + " compat UIDs");
-                        } else {
-                            logStage("Compat JSON is not an array");
+                        } catch (const std::exception& e) {
+                            logStage("Failed to parse compat JSON: " + std::string(e.what()));
                         }
-                    } catch (const std::exception& e) {
-                        logStage("Failed to parse compat JSON: " + std::string(e.what()));
+                    } else {
+                        logStage("getCompatibilityJSON returned " + std::to_string(jsonRes));
                     }
+                    compat->release();
                 } else {
-                    logStage("getCompatibilityJSON returned " + std::to_string(jsonRes));
+                    logStage("createInstance for IPluginCompatibility failed: " + std::to_string(compatRes));
                 }
-                compat->release();
-            } else {
-                logStage("createInstance for IPluginCompatibility failed: " + std::to_string(compatRes));
             }
         }
-    }
-    result.extraData["vst3_all_class_count"] = std::to_string(numClasses);
-    logStage("Total ALL classes captured: " + std::to_string(numClasses));
+        result.extraData["vst3_all_class_count"] = std::to_string(numClasses);
+        logStage("Total ALL classes captured: " + std::to_string(numClasses));
 
-    if (hasFactory3) {
-        factory3->release();
+        if (hasFactory3) {
+            factory3->release();
+        }
     }
     if (hasFactory2) {
         factory2->release();
@@ -1176,7 +1240,7 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
 
     Steinberg::Vst::IComponent* component = nullptr;
     Steinberg::tresult createRes = factory->createInstance(
-        classInfo.cid,
+        processorClassInfo.cid,
         Steinberg::Vst::IComponent::iid.toTUID(),
         reinterpret_cast<void**>(&component));
 
@@ -1188,6 +1252,190 @@ rps::ipc::ScanResult Vst3Scanner::scan(const boost::filesystem::path& pluginPath
         if (initRes == Steinberg::kResultOk) {
             logStage("IComponent initialized.");
             result.scanMethod = "component";
+
+            if (probeLatencyOnly) {
+                using namespace Steinberg::Vst;
+                progressCb(80, "Probing audio latency...");
+                IAudioProcessor* processor = nullptr;
+                if (component->queryInterface(IAudioProcessor::iid.toTUID(),
+                                              reinterpret_cast<void**>(&processor)) != Steinberg::kResultOk ||
+                    !processor) {
+                    throw std::runtime_error("SKIP: VST3 component does not implement IAudioProcessor");
+                }
+
+                constexpr uint32_t kProbeBlockSize = 512;
+                const int32_t numInBusesRaw = component->getBusCount(kAudio, kInput);
+                const int32_t numOutBusesRaw = component->getBusCount(kAudio, kOutput);
+                const uint32_t numInBuses = static_cast<uint32_t>(std::max<int32_t>(numInBusesRaw, 0));
+                const uint32_t numOutBuses = static_cast<uint32_t>(std::max<int32_t>(numOutBusesRaw, 0));
+
+                for (int32_t i = 0; i < numInBusesRaw; ++i) {
+                    component->activateBus(kAudio, kInput, i, true);
+                }
+                for (int32_t i = 0; i < numOutBusesRaw; ++i) {
+                    component->activateBus(kAudio, kOutput, i, true);
+                }
+
+                auto channelsToArr = [](int32_t ch) -> SpeakerArrangement {
+                    return (ch == 1) ? SpeakerArr::kMono : SpeakerArr::kStereo;
+                };
+                std::vector<SpeakerArrangement> inArrs(numInBuses);
+                std::vector<SpeakerArrangement> outArrs(numOutBuses);
+                for (uint32_t i = 0; i < numInBuses; ++i) {
+                    BusInfo bi{};
+                    if (component->getBusInfo(kAudio, kInput, static_cast<int32_t>(i), bi) == Steinberg::kResultOk) {
+                        inArrs[i] = channelsToArr(bi.channelCount);
+                    } else {
+                        inArrs[i] = SpeakerArr::kStereo;
+                    }
+                }
+                for (uint32_t i = 0; i < numOutBuses; ++i) {
+                    BusInfo bi{};
+                    if (component->getBusInfo(kAudio, kOutput, static_cast<int32_t>(i), bi) == Steinberg::kResultOk) {
+                        outArrs[i] = channelsToArr(bi.channelCount);
+                    } else {
+                        outArrs[i] = SpeakerArr::kStereo;
+                    }
+                }
+
+                if (numInBuses > 0 || numOutBuses > 0) {
+                    auto arrRes = processor->setBusArrangements(
+                        numInBuses > 0 ? inArrs.data() : nullptr, static_cast<Steinberg::int32>(numInBuses),
+                        numOutBuses > 0 ? outArrs.data() : nullptr, static_cast<Steinberg::int32>(numOutBuses));
+                    if (arrRes != Steinberg::kResultOk && arrRes != Steinberg::kResultTrue) {
+                        for (uint32_t i = 0; i < numInBuses; ++i) {
+                            processor->getBusArrangement(kInput, static_cast<Steinberg::int32>(i), inArrs[i]);
+                        }
+                        for (uint32_t i = 0; i < numOutBuses; ++i) {
+                            processor->getBusArrangement(kOutput, static_cast<Steinberg::int32>(i), outArrs[i]);
+                        }
+                    }
+                }
+
+                ProcessSetup setup{};
+                setup.processMode = kRealtime;
+                setup.symbolicSampleSize = kSample32;
+                setup.maxSamplesPerBlock = static_cast<Steinberg::int32>(kProbeBlockSize);
+                setup.sampleRate = static_cast<double>(sampleRate);
+                if (processor->setupProcessing(setup) != Steinberg::kResultOk) {
+                    throw std::runtime_error("SKIP: VST3 setupProcessing() failed during latency probe");
+                }
+
+                if (component->setActive(true) != Steinberg::kResultOk) {
+                    throw std::runtime_error("SKIP: VST3 setActive(true) failed during latency probe");
+                }
+                processor->setProcessing(true);
+
+                // Run one silent block so plugins that compute latency lazily on first process report accurately
+                std::vector<std::vector<std::vector<float>>> inBufs(numInBuses);
+                std::vector<std::vector<float*>> inPtrs(numInBuses);
+                std::vector<AudioBusBuffers> inBusBufs(numInBuses);
+                for (uint32_t b = 0; b < numInBuses; ++b) {
+                    uint32_t ch = static_cast<uint32_t>(std::max<int32_t>(SpeakerArr::getChannelCount(inArrs[b]), 1));
+                    inBufs[b].assign(ch, std::vector<float>(kProbeBlockSize, 0.0f));
+                    inPtrs[b].resize(ch);
+                    for (uint32_t c = 0; c < ch; ++c) inPtrs[b][c] = inBufs[b][c].data();
+                    inBusBufs[b] = {};
+                    inBusBufs[b].numChannels = static_cast<Steinberg::int32>(ch);
+                    inBusBufs[b].channelBuffers32 = inPtrs[b].data();
+                    inBusBufs[b].silenceFlags = ~uint64_t(0);
+                }
+
+                std::vector<std::vector<std::vector<float>>> outBufs(numOutBuses);
+                std::vector<std::vector<float*>> outPtrs(numOutBuses);
+                std::vector<AudioBusBuffers> outBusBufs(numOutBuses);
+                for (uint32_t b = 0; b < numOutBuses; ++b) {
+                    uint32_t ch = static_cast<uint32_t>(std::max<int32_t>(SpeakerArr::getChannelCount(outArrs[b]), 1));
+                    outBufs[b].assign(ch, std::vector<float>(kProbeBlockSize, 0.0f));
+                    outPtrs[b].resize(ch);
+                    for (uint32_t c = 0; c < ch; ++c) outPtrs[b][c] = outBufs[b][c].data();
+                    outBusBufs[b] = {};
+                    outBusBufs[b].numChannels = static_cast<Steinberg::int32>(ch);
+                    outBusBufs[b].channelBuffers32 = outPtrs[b].data();
+                    outBusBufs[b].silenceFlags = 0;
+                }
+
+                class SinkParamValueQueue final : public IParamValueQueue {
+                public:
+                    ParamID m_paramId = 0;
+
+                    ParamID PLUGIN_API getParameterId() override { return m_paramId; }
+                    Steinberg::int32 PLUGIN_API getPointCount() override { return 0; }
+                    Steinberg::tresult PLUGIN_API getPoint(Steinberg::int32, Steinberg::int32& sampleOffset, ParamValue& value) override {
+                        sampleOffset = 0;
+                        value = 0.0;
+                        return Steinberg::kResultFalse;
+                    }
+                    Steinberg::tresult PLUGIN_API addPoint(Steinberg::int32, ParamValue, Steinberg::int32& index) override {
+                        index = 0;
+                        return Steinberg::kResultOk;
+                    }
+                    Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID _iid, void** obj) override {
+                        if (Steinberg::FUnknownPrivate::iidEqual(_iid, IParamValueQueue::iid) ||
+                            Steinberg::FUnknownPrivate::iidEqual(_iid, Steinberg::FUnknown::iid)) {
+                            *obj = static_cast<IParamValueQueue*>(this);
+                            return Steinberg::kResultOk;
+                        }
+                        *obj = nullptr;
+                        return Steinberg::kNoInterface;
+                    }
+                    Steinberg::uint32 PLUGIN_API addRef() override { return 1; }
+                    Steinberg::uint32 PLUGIN_API release() override { return 1; }
+                };
+
+                class SinkParamChanges final : public IParameterChanges {
+                public:
+                    SinkParamValueQueue m_sinkQueue;
+
+                    Steinberg::int32 PLUGIN_API getParameterCount() override { return 0; }
+                    IParamValueQueue* PLUGIN_API getParameterData(Steinberg::int32) override { return nullptr; }
+                    IParamValueQueue* PLUGIN_API addParameterData(const ParamID& id, Steinberg::int32& index) override {
+                        m_sinkQueue.m_paramId = id;
+                        index = 0;
+                        return &m_sinkQueue;
+                    }
+                    Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID _iid, void** obj) override {
+                        if (Steinberg::FUnknownPrivate::iidEqual(_iid, IParameterChanges::iid) ||
+                            Steinberg::FUnknownPrivate::iidEqual(_iid, Steinberg::FUnknown::iid)) {
+                            *obj = static_cast<IParameterChanges*>(this);
+                            return Steinberg::kResultOk;
+                        }
+                        *obj = nullptr;
+                        return Steinberg::kNoInterface;
+                    }
+                    Steinberg::uint32 PLUGIN_API addRef() override { return 1; }
+                    Steinberg::uint32 PLUGIN_API release() override { return 1; }
+                };
+                SinkParamChanges inParams;
+                SinkParamChanges outParams;
+
+                ProcessContext ctx{};
+                ctx.state = ProcessContext::kPlaying | ProcessContext::kTempoValid | ProcessContext::kTimeSigValid;
+                ctx.sampleRate = static_cast<double>(sampleRate);
+                ctx.tempo = 120.0;
+                ctx.timeSigNumerator = 4;
+                ctx.timeSigDenominator = 4;
+
+                ProcessData data{};
+                data.processMode = kRealtime;
+                data.symbolicSampleSize = kSample32;
+                data.numSamples = static_cast<Steinberg::int32>(kProbeBlockSize);
+                data.numInputs = static_cast<Steinberg::int32>(numInBuses);
+                data.numOutputs = static_cast<Steinberg::int32>(numOutBuses);
+                data.inputs = numInBuses > 0 ? inBusBufs.data() : nullptr;
+                data.outputs = numOutBuses > 0 ? outBusBufs.data() : nullptr;
+                data.inputParameterChanges = &inParams;
+                data.outputParameterChanges = &outParams;
+                data.processContext = &ctx;
+
+                processor->process(data);
+                const uint32_t lat = processor->getLatencySamples();
+                result.latencySamples = static_cast<int32_t>(lat);
+                result.latencySampleRate = sampleRate;
+                logStage("Probed VST3 latency: " + std::to_string(lat) + " samples @ " + std::to_string(sampleRate) + "Hz");
+                progressCb(100, "Done.");
+                return result;
+            }
 
             // --- Extract audio bus info (I/O channel counts) ---
             progressCb(75, "Querying audio buses...");

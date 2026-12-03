@@ -1,0 +1,162 @@
+syntax = "proto3";
+package rps.host;
+
+import "rps.proto";
+
+// ===========================================================================
+// Internal IPC protocol between rps-server and rps-pluginhost.
+// These messages are NOT part of the public gRPC API.
+// ===========================================================================
+
+// Wrapper for all server → host commands
+message HostCommand {
+  oneof command {
+    ShowGuiCommand show_gui = 1;
+    CloseGuiCommand close_gui = 2;
+    CloseSessionCommand close_session = 3;
+    GetStateCommand get_state = 4;
+    SetStateCommand set_state = 5;
+    LoadPresetCommand load_preset = 6;
+    GetParametersCommand get_parameters = 7;
+    GetPresetsCommand get_presets = 8;
+    SwapGraphCommand swap_graph = 9;
+    GetSliceMetricsCommand get_slice_metrics = 12;
+    SetGuiAlwaysOnTopCommand set_gui_always_on_top = 13;
+    SetNodeBypassCommand set_node_bypass = 14;
+    SetNodeDeltaCommand set_node_delta = 15;
+  }
+  string node_id = 10;       // Empty in single-plugin mode; targets a node ID in graph mode
+  uint64 request_id = 11;    // Optional correlation ID echoed in response HostEvent
+}
+
+// Wrapper for all host → server events
+message HostEvent {
+  oneof event {
+    PluginLoadedEvent plugin_loaded = 1;
+    rps.v1.GuiOpened gui_opened = 2;
+    rps.v1.GuiClosed gui_closed = 3;
+    rps.v1.ParameterList parameter_list = 4;
+    rps.v1.ParameterUpdates parameter_updates = 5;
+    GetStateResult get_state_result = 6;
+    SetStateResult set_state_result = 7;
+    rps.v1.PresetList preset_list = 8;
+    LoadPresetResult load_preset_result = 9;
+    rps.v1.PresetLoaded preset_loaded = 10;
+    SwapGraphResult swap_graph_result = 11;
+    rps.v1.GuiError gui_error = 12;
+    SliceMetricsResult slice_metrics = 13;
+    SetNodeBypassResult set_node_bypass_result = 14;
+    SetNodeDeltaResult set_node_delta_result = 15;
+  }
+  string node_id = 20;       // Originating node ID in graph mode
+  uint64 request_id = 21;    // Echoed HostCommand.request_id for request/response matching
+}
+
+// ---------------------------------------------------------------------------
+// Server → host commands
+// ---------------------------------------------------------------------------
+
+message ShowGuiCommand {}
+message CloseGuiCommand {}
+message CloseSessionCommand {}
+message GetStateCommand {}
+message GetParametersCommand {}
+message GetPresetsCommand {}
+
+message SetStateCommand {
+  bytes state_data = 1;
+}
+
+message LoadPresetCommand {
+  string preset_id = 1;
+}
+
+message SwapGraphCommand {
+  string graph_json = 1;     // Updated subgraph JSON to prepare off-RT and swap atomically
+}
+
+message GetSliceMetricsCommand {}
+
+message SetGuiAlwaysOnTopCommand {
+  bool always_on_top = 1;
+}
+
+message SetNodeBypassCommand {
+  bool bypassed = 1;
+}
+
+message SetNodeDeltaCommand {
+  bool delta = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Host → server events
+// ---------------------------------------------------------------------------
+
+message PluginLoadedEvent {
+  string plugin_name = 1;
+  string plugin_vendor = 2;
+  bool has_gui = 3;
+}
+
+message GetStateResult {
+  bytes state_data = 1;
+  bool success = 2;
+  string error = 3;
+}
+
+message SetStateResult {
+  bool success = 1;
+  string error = 2;
+}
+
+message LoadPresetResult {
+  bool success = 1;
+  string error = 2;
+}
+
+message SwapGraphResult {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeBypassResult {
+  bool success = 1;
+  string error = 2;
+}
+
+message SetNodeDeltaResult {
+  bool success = 1;
+  string error = 2;
+}
+
+message SliceNodeMetric {
+  string node_id = 1;
+  uint32 own_latency_samples = 2;
+  uint32 cumulative_latency_samples = 3;
+  bool is_pdc_node = 4;
+  bool bypassed = 5;
+  bool delta = 6;
+}
+
+message SlicePdcInsertion {
+  string pdc_node_id = 1;
+  string source_node_id = 2;
+  uint32 source_port = 3;
+  string dest_node_id = 4;
+  uint32 dest_port = 5;
+  uint32 delay_samples = 6;
+}
+
+message SliceEndpointLatency {
+  string node_id = 1;
+  string shm_name = 2;
+  uint32 latency_samples = 3;
+}
+
+message SliceMetricsResult {
+  repeated SliceNodeMetric nodes = 1;
+  repeated SlicePdcInsertion pdc_insertions = 2;
+  repeated SliceEndpointLatency endpoints = 3;
+  uint64 plan_generation = 4;
+}

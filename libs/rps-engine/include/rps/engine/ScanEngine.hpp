@@ -15,7 +15,7 @@ struct ScanConfig {
 #else
     std::string scannerBin = "rps-pluginscanner";
 #endif
-    std::string dbPath = "rps-plugins.db";
+    std::string dbPath;                      // --db (empty = resolve via RPS_DB_PATH or platform default)
     std::string mode = "incremental";        // "full" | "incremental"
     std::string formats = "all";             // comma-separated or "all"
     std::string filter;                      // filename substring filter

@@ -8,7 +8,9 @@
 #endif
 
 #include <rps/engine/ProcessPool.hpp>
+#include <scanner.pb.h>
 #include <string>
+#include <fstream>
 #include <iostream>
 #include <algorithm>
 #include <thread>
@@ -305,10 +307,44 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
     };
 
     try {
-        auto connection = rps::ipc::MessageQueueConnection::createServer(ipcId);
+        std::string uuidStr = boost::uuids::to_string(uuid);
+        ipcId = "rps_scan_" + uuidStr;
+        std::unique_ptr<rps::ipc::MessageQueueConnection> connection;
+        std::string rosettaFile;
 
-        std::vector<std::string> scanArgs = {"--ipc-id", ipcId, "--plugin-path", job.pluginPath.string()};
-        if (job.verbose) scanArgs.push_back("--verbose");
+#if defined(__APPLE__) && defined(__aarch64__)
+        // Only Apple Silicon Rosetta fallback workers bypass Boost.Interprocess MQ
+        if (job.architecture == "x86_64") {
+            rosettaFile = (fs::temp_directory_path() / ("rps_rosetta_" + uuidStr + ".bin")).string();
+        } else
+#endif
+        {
+            connection = rps::ipc::MessageQueueConnection::createServer(ipcId);
+        }
+
+        std::vector<std::string> scanArgs = {"--worker-id", std::to_string(workerId)};
+        if (!rosettaFile.empty()) {
+            scanArgs.push_back("--rosetta-file");
+            scanArgs.push_back(rosettaFile);
+            scanArgs.push_back("--plugin-path");
+            scanArgs.push_back(job.pluginPath.string());
+            scanArgs.push_back("--format");
+            scanArgs.push_back(job.format);
+            if (job.probeLatency) {
+                scanArgs.push_back("--probe-latency");
+                scanArgs.push_back("--latency-sample-rate");
+                scanArgs.push_back(std::to_string(job.latencySampleRate));
+                if (!job.pluginUid.empty()) {
+                    scanArgs.push_back("--plugin-uid");
+                    scanArgs.push_back(job.pluginUid);
+                }
+            }
+        } else {
+            scanArgs.push_back("--ipc-id");
+            scanArgs.push_back(ipcId);
+            scanArgs.push_back("--plugin-path");
+            scanArgs.push_back(job.pluginPath.string());
+        }
 
         bp::ipstream errStream;
         bp::ipstream outStream;
@@ -354,6 +390,10 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
             std::string line;
             while (std::getline(errStream, line)) {
                 std::string cleaned = stripAnsiCodes(line);
+                // Strip trailing \r left by std::getline on Windows (\r\n line endings)
+                if (!cleaned.empty() && cleaned.back() == '\r')
+                    cleaned.pop_back();
+                if (cleaned.empty()) continue;
                 {
                     std::lock_guard<std::mutex> lock(stderrMutex);
                     stderrLines.push_back(cleaned);
@@ -395,23 +435,31 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
         // joinable, triggering std::terminate().
         try {
 
-        rps::ipc::Message reqMsg;
-        reqMsg.type = rps::ipc::MessageType::ScanRequest;
-        reqMsg.payload = rps::ipc::ScanRequest{ job.pluginPath.string(), job.format, false };
-        
-        if (!connection->sendMessage(reqMsg)) {
-            std::string errMsg = "Failed to send ScanRequest";
-            if (!enqueueRetry(job, errMsg, workerId)) {
-                if (m_observer) {
-                    m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Fail, 0, nullptr, &errMsg);
-                }
-                recordFailure(pluginFullPath, errMsg);
-                ++m_fail;
+        if (connection) {
+            rps::scanner::ScanCommand scanCmd;
+            scanCmd.set_plugin_path(job.pluginPath.string());
+            scanCmd.set_format(job.format);
+            scanCmd.set_requires_ui(false);
+            scanCmd.set_probe_latency(job.probeLatency);
+            scanCmd.set_latency_sample_rate(job.latencySampleRate);
+            if (!job.pluginUid.empty()) {
+                scanCmd.set_plugin_uid(job.pluginUid);
             }
-            scannerProc.terminate();
-            safeJoinDrainer();
-            deregisterWorker();
-            return;
+            
+            if (!connection->sendProto(scanCmd)) {
+                std::string errMsg = "Failed to send ScanCommand";
+                if (!enqueueRetry(job, errMsg, workerId)) {
+                    if (m_observer) {
+                        m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Fail, 0, nullptr, &errMsg);
+                    }
+                    recordFailure(pluginFullPath, errMsg);
+                    ++m_fail;
+                }
+                scannerProc.terminate();
+                safeJoinDrainer();
+                deregisterWorker();
+                return;
+            }
         }
 
         bool done = false;
@@ -421,7 +469,29 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
         auto lastResponseTime = startTime;
 
         while (!done && !m_stop) {
-            auto maybeMsg = connection->receiveMessage(100); // 100ms polling
+            rps::scanner::ScannerEvent evt;
+            bool gotEvent = false;
+            
+            if (connection) {
+                gotEvent = connection->receiveProto(evt, 100); // 100ms polling
+            } else {
+                // Rosetta file fallback: poll process exit
+                if (!scannerProc.running()) {
+                    // Process exited. Try to read the result file.
+                    for (int retry = 0; retry < 10; ++retry) {
+                        std::ifstream ifs(rosettaFile, std::ios::binary);
+                        if (ifs.is_open() && evt.ParseFromIstream(&ifs)) {
+                            gotEvent = true;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                    if (!gotEvent) break; 
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+            
             auto now = std::chrono::steady_clock::now();
 
             // Warn once if scan is taking unusually long
@@ -435,30 +505,74 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                 }
             }
             
-            if (maybeMsg.has_value()) {
-                lastResponseTime = now; 
-                const auto& msg = maybeMsg.value();
-                if (msg.type == rps::ipc::MessageType::ProgressEvent) {
-                    auto evt = std::get<rps::ipc::ProgressEvent>(msg.payload);
+            if (gotEvent) {
+                lastResponseTime = now;
+                if (evt.has_progress()) {
+                    const auto& prog = evt.progress();
                     if (m_observer) {
-                        m_observer->onPluginProgress(workerId, pluginFullPath, evt.progressPercentage, evt.status);
+                        m_observer->onPluginProgress(workerId, pluginFullPath, prog.progress_percentage(), prog.status());
                     }
                 } 
-                else if (msg.type == rps::ipc::MessageType::ScanResult) {
-                    auto res = std::get<rps::ipc::ScanResult>(msg.payload);
+                else if (evt.has_scan_result()) {
+                    const auto& pbRes = evt.scan_result();
                     auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count();
-                    if (m_observer) {
-                        m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Success, elapsedMs, &res, nullptr);
+
+                    // Convert proto → C++ struct at the IPC boundary
+                    rps::ipc::ScanResult res;
+                    res.name = pbRes.name();
+                    res.vendor = pbRes.vendor();
+                    res.version = pbRes.version();
+                    res.uid = pbRes.uid();
+                    res.description = pbRes.description();
+                    res.url = pbRes.url();
+                    res.category = pbRes.category();
+                    res.format = pbRes.format();
+                    res.scanMethod = pbRes.scan_method();
+                    res.numInputs = pbRes.num_inputs();
+                    res.numOutputs = pbRes.num_outputs();
+                    if (pbRes.has_latency()) {
+                        res.latencySamples = pbRes.latency_samples();
+                        res.latencySampleRate = pbRes.latency_sample_rate();
                     }
-                    if (m_db) {
-                        auto dbT0 = std::chrono::steady_clock::now();
-                        m_db->upsertPluginResult(job.pluginPath, res, elapsedMs, fileMtime, fileHash);
-                        auto dbMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - dbT0).count();
-                        if (job.verbose) {
-                            std::cerr << "[Worker #" << workerId << " DBG] DB upsert: "
-                                      << dbMs << "ms (" << res.parameters.size() << " params)\n";
+                    for (const auto& pp : pbRes.parameters()) {
+                        res.parameters.push_back({ pp.id(), pp.name(), pp.default_value() });
+                    }
+                    for (const auto& [k, v] : pbRes.extra_data()) {
+                        res.extraData[k] = v;
+                    }
+
+                    if (job.probeLatency) {
+                        if (res.latencySamples >= 0) {
+                            if (m_db) {
+                                const std::string targetUid = !job.pluginUid.empty() ? job.pluginUid : res.uid;
+                                m_db->updatePluginLatency(pluginFullPath, res.latencySamples, res.latencySampleRate, targetUid);
+                            }
+                            if (m_observer) {
+                                m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Success, elapsedMs, &res, nullptr);
+                            }
+                            ++m_success;
+                        } else {
+                            std::string skipReason = "Format/plugin did not report audio latency";
+                            if (m_observer) {
+                                m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Skipped, elapsedMs, nullptr, &skipReason);
+                            }
+                            ++m_skipped;
                         }
+                    } else {
+                        if (m_observer) {
+                            m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Success, elapsedMs, &res, nullptr);
+                        }
+                        if (m_db) {
+                            auto dbT0 = std::chrono::steady_clock::now();
+                            m_db->upsertPluginResult(job.pluginPath, res, elapsedMs, fileMtime, fileHash, job.architecture);
+                            auto dbMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - dbT0).count();
+                            if (job.verbose) {
+                                std::cerr << "[Worker #" << workerId << " DBG] DB upsert: "
+                                          << dbMs << "ms (" << res.parameters.size() << " params)\n";
+                            }
+                        }
+                        ++m_success;
                     }
                     // Remove from failures list if this was a successful retry
                     {
@@ -468,20 +582,45 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                                 [&](const auto& f) { return f.first == pluginFullPath; }),
                             m_failures.end());
                     }
-                    ++m_success;
                     done = true;
                 }
-                else if (msg.type == rps::ipc::MessageType::ErrorMessage) {
-                    auto err = std::get<rps::ipc::ErrorMessage>(msg.payload);
+                else if (evt.has_error()) {
+                    const auto& pbErr = evt.error();
                     auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count();
-                    std::string errMsg = err.error + ": " + err.details;
+                    std::string errMsg = pbErr.error() + ": " + pbErr.details();
                     // Detect SKIP: prefix — plugin is not scannable (e.g. empty bundle)
-                    bool isSkip = err.details.rfind("SKIP:", 0) == 0;
-                    if (isSkip) {
+                    bool isSkip = pbErr.details().rfind("SKIP:", 0) == 0;
+                    
+                    bool rosettaFallbackTriggered = false;
+#if defined(__APPLE__) && defined(__aarch64__)
+                    if (isSkip && job.architecture == "arm64" && pbErr.details().find("Architecture mismatch") != std::string::npos) {
+                        // Determine the path to the x86_64 scanner binary
+                        boost::filesystem::path nativeScannerPath(job.scannerBin);
+                        std::string fallbackBinName = nativeScannerPath.stem().string() + "_x86_64" + nativeScannerPath.extension().string();
+                        boost::filesystem::path fallbackScannerPath = nativeScannerPath.parent_path() / fallbackBinName;
+                        
+                        if (boost::filesystem::exists(fallbackScannerPath)) {
+                            rosettaFallbackTriggered = true;
+                            if (m_observer) {
+                                m_observer->onPluginRetry(workerId, pluginFullPath, 1, 1, "Rosetta fallback (Architecture mismatch)");
+                            }
+                            ScanJob fallbackJob = job;
+                            fallbackJob.attempt = 0; // Reset attempts for the new architecture
+                            fallbackJob.scannerBin = fallbackScannerPath.string();
+                            fallbackJob.architecture = "x86_64";
+                            {
+                                std::lock_guard<std::mutex> lock(m_retryMutex);
+                                m_retryQueue.push_back(fallbackJob);
+                            }
+                        }
+                    }
+#endif
+
+                    if (isSkip && !rosettaFallbackTriggered) {
                         if (m_observer) {
                             m_observer->onPluginCompleted(workerId, pluginFullPath, ScanOutcome::Skipped, elapsedMs, nullptr, &errMsg);
                         }
-                        if (m_db) m_db->recordPluginSkip(job.pluginPath, job.format, err.details, fileMtime);
+                        if (m_db && !job.probeLatency) m_db->recordPluginSkip(job.pluginPath, job.format, pbErr.details(), fileMtime);
                         ++m_skipped;
                     } else if (!enqueueRetry(job, errMsg, workerId)) {
                         if (m_observer) {
@@ -491,7 +630,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                             m_observer->onWorkerStderrDump(workerId, pluginFullPath, stderrLines);
                             m_observer->onWorkerStdoutDump(workerId, pluginFullPath, stdoutLines);
                         }
-                        if (m_db) {
+                        if (m_db && !job.probeLatency) {
                             m_db->recordPluginFailure(job.pluginPath, errMsg, elapsedMs, fileMtime, fileHash);
                             m_db->recordPluginBlocked(job.pluginPath, job.format, errMsg, fileMtime);
                         }
@@ -504,6 +643,18 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                 if (!scannerProc.running()) {
                     auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime).count();
                     int exitCode = scannerProc.exit_code();
+
+                    // IF ROSETTA JOB: Try reading the file ONE LAST TIME before treating it as a crash
+                    if (!rosettaFile.empty()) {
+                        std::ifstream ifs(rosettaFile, std::ios::binary);
+                        if (ifs.is_open() && evt.ParseFromIstream(&ifs)) {
+                            // We got it! Set gotEvent and continue the while loop one more time to hit the Success block.
+                            gotEvent = true;
+                            lastResponseTime = now;
+                            continue; 
+                        }
+                    }
+
                     bool isHardCrash = (exitCode < 0 || exitCode > 1);
                     std::string codeDesc = describeExitCode(exitCode);
                     std::string errMsg = isHardCrash
@@ -520,7 +671,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                             m_observer->onWorkerStderrDump(workerId, pluginFullPath, stderrLines);
                             m_observer->onWorkerStdoutDump(workerId, pluginFullPath, stdoutLines);
                         }
-                        if (m_db) {
+                        if (m_db && !job.probeLatency) {
                             m_db->recordPluginFailure(job.pluginPath, errMsg, elapsedMs, fileMtime, fileHash);
                             m_db->recordPluginBlocked(job.pluginPath, job.format, errMsg, fileMtime);
                         }
@@ -540,7 +691,7 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
                         m_observer->onWorkerStderrDump(workerId, pluginFullPath, stderrLines);
                         m_observer->onWorkerStdoutDump(workerId, pluginFullPath, stdoutLines);
                     }
-                    if (m_db) {
+                    if (m_db && !job.probeLatency) {
                         m_db->recordPluginFailure(job.pluginPath, errMsg, elapsedMs, fileMtime, fileHash);
                         m_db->recordPluginBlocked(job.pluginPath, job.format, errMsg, fileMtime);
                     }
@@ -597,13 +748,14 @@ void ProcessPool::processJob(const ScanJob& job, size_t workerId) {
             deregisterChildProcess(workerId);
             logCleanup("wait() returned");
         } catch (const std::exception& ex) {
-            if (job.verbose) {
+            {
                 std::cerr << "[Worker #" << workerId << " DBG] cleanup exception: " << ex.what() << "\n";
             }
         }
 
         // Always close the pipe and join the drainer, even if the above failed
         safeJoinDrainer();
+        if (!rosettaFile.empty()) { fs::remove(rosettaFile); }
 
         } catch (...) {
             // Join drainer before re-throwing so ~thread doesn't call std::terminate

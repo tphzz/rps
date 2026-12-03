@@ -14,9 +14,11 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <vector>
 #include <rps/core/clap/include/clap/clap.h>
 #include <rps/core/clap/include/clap/ext/params.h>
 #include <rps/core/clap/include/clap/ext/audio-ports.h>
+#include <rps/core/clap/include/clap/ext/latency.h>
 
 extern bool g_verbose;
 
@@ -106,6 +108,60 @@ void checkBinaryArchitecture(const boost::filesystem::path& binaryPath) {
 }
 #endif
 
+// Resolves a .clap path to the actual loadable binary.
+// If given a bundle directory (.clap/), navigates into Contents/{arch}/ to find the binary.
+// If given a plain file, returns it unchanged.
+boost::filesystem::path resolveBinaryPath(const boost::filesystem::path& clapPath) {
+    namespace fs = boost::filesystem;
+
+    if (fs::is_regular_file(clapPath)) {
+        return clapPath; // Already a loadable file
+    }
+
+    if (!fs::is_directory(clapPath)) {
+        throw std::runtime_error("CLAP path is neither a file nor a directory: " + clapPath.string());
+    }
+
+    fs::path contentsPath = clapPath / "Contents";
+    if (!fs::exists(contentsPath) || !fs::is_directory(contentsPath)) {
+        throw std::runtime_error("CLAP bundle missing 'Contents' directory: " + clapPath.string());
+    }
+
+    // Architecture subdirectory candidates in priority order
+#if defined(_WIN32)
+    const std::vector<std::string> archDirs = {"x86_64-win", "x86-win"};
+#elif defined(__APPLE__)
+    const std::vector<std::string> archDirs = {"MacOS"};
+#else
+    const std::vector<std::string> archDirs = {"x86_64-linux", "aarch64-linux", "i686-linux"};
+#endif
+
+    for (const auto& arch : archDirs) {
+        fs::path archPath = contentsPath / arch;
+        if (!fs::exists(archPath) || !fs::is_directory(archPath)) continue;
+
+        // Look for the actual CLAP binary
+#if defined(_WIN32)
+        const std::vector<std::string> validExts = {".clap", ".dll"};
+#elif defined(__APPLE__)
+        const std::vector<std::string> validExts = {""};  // macOS Mach-O has no extension
+#else
+        const std::vector<std::string> validExts = {".clap", ".so"};
+#endif
+        for (const auto& entry : fs::directory_iterator(archPath)) {
+            if (!fs::is_regular_file(entry.path())) continue;
+            auto ext = entry.path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            for (const auto& valid : validExts) {
+                if (ext == valid) return entry.path();
+            }
+        }
+    }
+
+    throw std::runtime_error("SKIP: CLAP bundle contains no loadable binary for this platform: " + clapPath.string());
+}
+
 // ---------------------------------------------------------------------------
 // Minimal CLAP host — just enough to instantiate plugins for metadata extraction
 // ---------------------------------------------------------------------------
@@ -152,16 +208,41 @@ bool ClapScanner::canHandle(const boost::filesystem::path& pluginPath) const {
 }
 
 rps::ipc::ScanResult ClapScanner::scan(const boost::filesystem::path& pluginPath, ProgressCallback progressCb) {
+    return scanInternal(pluginPath, progressCb, false, 48000, "");
+}
+
+int32_t ClapScanner::probeLatency(const boost::filesystem::path& pluginPath,
+                                  uint32_t sampleRate,
+                                  const ProgressCallback& progressCb,
+                                  const std::string& pluginUid,
+                                  std::string* outPluginName) {
+    auto res = scanInternal(pluginPath, progressCb, true, sampleRate > 0 ? sampleRate : 48000, pluginUid);
+    if (outPluginName && !res.name.empty()) {
+        *outPluginName = res.name;
+    }
+    return res.latencySamples;
+}
+
+rps::ipc::ScanResult ClapScanner::scanInternal(const boost::filesystem::path& pluginPath,
+                                               const ProgressCallback& progressCb,
+                                               bool probeLatencyOnly,
+                                               uint32_t sampleRate,
+                                               const std::string& targetUid) {
     auto logStage = [&](const std::string& stage) {
         if (g_verbose) {
-            std::cerr << "[clap] " << pluginPath.filename().string() << ": " << stage << std::endl;
+            std::cerr << "[clap] " << pluginPath.filename().string() << ": " << stage << '\n';
         }
     };
 
     // Architecture check — detect x86/x64/ARM64 mismatch before loading
-    progressCb(5, "Checking binary architecture...");
+    progressCb(5, "Resolving CLAP binary...");
+    logStage("Resolving binary path...");
+    boost::filesystem::path binaryPath = resolveBinaryPath(pluginPath);
+    logStage("Resolved to: " + binaryPath.string());
+
+    progressCb(8, "Checking binary architecture...");
     logStage("Checking binary architecture...");
-    checkBinaryArchitecture(pluginPath);
+    checkBinaryArchitecture(binaryPath);
     logStage("Architecture OK.");
 
     progressCb(10, "Loading CLAP binary...");
@@ -169,10 +250,10 @@ rps::ipc::ScanResult ClapScanner::scan(const boost::filesystem::path& pluginPath
 
     LibHandle lib;
 #ifdef _WIN32
-    lib.h = LoadLibraryW(pluginPath.c_str());
+    lib.h = LoadLibraryW(binaryPath.c_str());
     if (!lib.h) {
         DWORD err = GetLastError();
-        throw std::runtime_error("Failed to load CLAP DLL: " + pluginPath.string()
+        throw std::runtime_error("Failed to load CLAP DLL: " + binaryPath.string()
                                  + " (Win32 error: " + std::to_string(err) + ")");
     }
     logStage("LoadLibrary succeeded.");
@@ -183,9 +264,15 @@ rps::ipc::ScanResult ClapScanner::scan(const boost::filesystem::path& pluginPath
     }
     const clap_plugin_entry* entry = reinterpret_cast<const clap_plugin_entry*>(procAddress);
 #else
-    lib.h = dlopen(pluginPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+    lib.h = dlopen(binaryPath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!lib.h) {
-        throw std::runtime_error(std::string("Failed to load CLAP library: ") + dlerror());
+        const char* errPtr = dlerror();
+        std::string errStr = errPtr ? errPtr : "Unknown error";
+        if (errStr.find("missing compatible architecture") != std::string::npos ||
+            errStr.find("wrong architecture") != std::string::npos) {
+            throw std::runtime_error("SKIP: Architecture mismatch: " + errStr);
+        }
+        throw std::runtime_error("Failed to load CLAP library: " + errStr);
     }
     logStage("dlopen succeeded.");
 
@@ -233,14 +320,35 @@ rps::ipc::ScanResult ClapScanner::scan(const boost::filesystem::path& pluginPath
         throw std::runtime_error("SKIP: CLAP factory contains no plugins.");
     }
 
-    // Scan the first plugin (multi-plugin bundles will have additional entries)
-    if (numPlugins > 1) {
-        logStage("Multi-plugin bundle detected. Scanning first plugin only (TODO: scan all).");
-    }
+    auto joinFeatures = [](const char* const* features) -> std::string {
+        if (!features) return "";
+        std::string categories;
+        for (int f = 0; features[f] != nullptr; ++f) {
+            if (f > 0) categories += ", ";
+            categories += features[f];
+        }
+        return categories;
+    };
 
-    const clap_plugin_descriptor* desc = factory->get_plugin_descriptor(factory, 0);
-    if (!desc) {
-        throw std::runtime_error("CLAP factory returned null descriptor for index 0.");
+    // Select target plugin descriptor (matching targetUid when probing, else index 0)
+    const clap_plugin_descriptor* desc = nullptr;
+    if (!targetUid.empty()) {
+        for (uint32_t idx = 0; idx < numPlugins; ++idx) {
+            const clap_plugin_descriptor* candidate = factory->get_plugin_descriptor(factory, idx);
+            if (candidate && candidate->id && targetUid == candidate->id) {
+                desc = candidate;
+                break;
+            }
+        }
+        if (!desc) {
+            lib.release();
+            throw std::runtime_error("SKIP: CLAP factory does not contain plugin UID: " + targetUid);
+        }
+    } else {
+        desc = factory->get_plugin_descriptor(factory, 0);
+        if (!desc) {
+            throw std::runtime_error("CLAP factory returned null descriptor for index 0.");
+        }
     }
 
     progressCb(40, "Extracting descriptor metadata...");
@@ -257,16 +365,28 @@ rps::ipc::ScanResult ClapScanner::scan(const boost::filesystem::path& pluginPath
     result.url = desc->url ? desc->url : "";
     result.format = "clap";
     result.scanMethod = "clap-factory";
+    result.category = joinFeatures(desc->features);
+    if (!result.category.empty()) {
+        logStage("Features: " + result.category);
+    }
 
-    // Parse features into a single comma-separated category string
-    if (desc->features) {
-        std::string categories;
-        for (int i = 0; desc->features[i] != nullptr; ++i) {
-            if (i > 0) categories += ", ";
-            categories += desc->features[i];
+    // For normal scans, capture ALL descriptors in multi-plugin CLAP bundles into extraData -> clap_plugins
+    if (!probeLatencyOnly) {
+        uint32_t captured = 0;
+        for (uint32_t idx = 0; idx < numPlugins; ++idx) {
+            const clap_plugin_descriptor* d = factory->get_plugin_descriptor(factory, idx);
+            if (!d) continue;
+            const std::string prefix = "clap_p" + std::to_string(captured) + "_";
+            result.extraData[prefix + "name"] = d->name ? d->name : "Unknown CLAP";
+            result.extraData[prefix + "uid"] = d->id ? d->id : "";
+            result.extraData[prefix + "vendor"] = d->vendor ? d->vendor : "Unknown Vendor";
+            result.extraData[prefix + "version"] = d->version ? d->version : "1.0.0";
+            result.extraData[prefix + "description"] = d->description ? d->description : "";
+            result.extraData[prefix + "url"] = d->url ? d->url : "";
+            result.extraData[prefix + "category"] = joinFeatures(d->features);
+            ++captured;
         }
-        result.category = categories;
-        logStage("Features: " + categories);
+        result.extraData["clap_plugin_count"] = std::to_string(captured);
     }
 
     // Instantiate plugin with minimal host to extract params and audio ports
@@ -310,10 +430,87 @@ rps::ipc::ScanResult ClapScanner::scan(const boost::filesystem::path& pluginPath
                 }
                 result.numInputs = totalInputChannels;
                 result.numOutputs = totalOutputChannels;
+                if (!probeLatencyOnly) {
+                    result.extraData["clap_p0_num_inputs"] = std::to_string(totalInputChannels);
+                    result.extraData["clap_p0_num_outputs"] = std::to_string(totalOutputChannels);
+                }
                 logStage("Audio I/O: " + std::to_string(totalInputChannels) + " in, "
                          + std::to_string(totalOutputChannels) + " out.");
             } else {
                 logStage("Plugin does not implement clap.audio-ports extension.");
+            }
+
+            if (probeLatencyOnly) {
+                progressCb(75, "Activating CLAP plugin for latency probe...");
+                constexpr uint32_t kProbeBlockSize = 512;
+                if (!plugin->activate(plugin, static_cast<double>(sampleRate), 32, kProbeBlockSize)) {
+                    lib.release();
+                    throw std::runtime_error("SKIP: CLAP plugin->activate() failed during latency probe");
+                }
+
+                // Run one silent process block if start_processing succeeds so lazy latency plugins update
+                if (plugin->start_processing(plugin)) {
+                    uint32_t numInPorts = audioPorts ? audioPorts->count(plugin, true) : 0;
+                    uint32_t numOutPorts = audioPorts ? audioPorts->count(plugin, false) : 0;
+
+                    std::vector<std::vector<std::vector<float>>> inBufs(numInPorts);
+                    std::vector<std::vector<float*>> inPtrs(numInPorts);
+                    std::vector<clap_audio_buffer_t> clapIn(numInPorts);
+                    for (uint32_t p = 0; p < numInPorts; ++p) {
+                        clap_audio_port_info_t pi{};
+                        uint32_t ch = (audioPorts && audioPorts->get(plugin, p, true, &pi) && pi.channel_count > 0)
+                            ? pi.channel_count : 2;
+                        inBufs[p].assign(ch, std::vector<float>(kProbeBlockSize, 0.0f));
+                        inPtrs[p].resize(ch);
+                        for (uint32_t c = 0; c < ch; ++c) inPtrs[p][c] = inBufs[p][c].data();
+                        clapIn[p] = {};
+                        clapIn[p].data32 = inPtrs[p].data();
+                        clapIn[p].channel_count = ch;
+                    }
+
+                    std::vector<std::vector<std::vector<float>>> outBufs(numOutPorts);
+                    std::vector<std::vector<float*>> outPtrs(numOutPorts);
+                    std::vector<clap_audio_buffer_t> clapOut(numOutPorts);
+                    for (uint32_t p = 0; p < numOutPorts; ++p) {
+                        clap_audio_port_info_t pi{};
+                        uint32_t ch = (audioPorts && audioPorts->get(plugin, p, false, &pi) && pi.channel_count > 0)
+                            ? pi.channel_count : 2;
+                        outBufs[p].assign(ch, std::vector<float>(kProbeBlockSize, 0.0f));
+                        outPtrs[p].resize(ch);
+                        for (uint32_t c = 0; c < ch; ++c) outPtrs[p][c] = outBufs[p][c].data();
+                        clapOut[p] = {};
+                        clapOut[p].data32 = outPtrs[p].data();
+                        clapOut[p].channel_count = ch;
+                    }
+
+                    clap_input_events_t inEvents{};
+                    inEvents.size = [](const clap_input_events_t*) -> uint32_t { return 0; };
+                    inEvents.get = [](const clap_input_events_t*, uint32_t) -> const clap_event_header_t* { return nullptr; };
+                    clap_output_events_t outEvents{};
+                    outEvents.try_push = [](const clap_output_events_t*, const clap_event_header_t*) -> bool { return true; };
+
+                    clap_process_t proc{};
+                    proc.steady_time = -1;
+                    proc.frames_count = kProbeBlockSize;
+                    proc.audio_inputs = numInPorts > 0 ? clapIn.data() : nullptr;
+                    proc.audio_outputs = numOutPorts > 0 ? clapOut.data() : nullptr;
+                    proc.audio_inputs_count = numInPorts;
+                    proc.audio_outputs_count = numOutPorts;
+                    proc.in_events = &inEvents;
+                    proc.out_events = &outEvents;
+
+                    plugin->process(plugin, &proc);
+                }
+
+                auto* latencyExt = static_cast<const clap_plugin_latency_t*>(
+                    plugin->get_extension(plugin, CLAP_EXT_LATENCY));
+                const uint32_t lat = latencyExt ? latencyExt->get(plugin) : 0;
+                result.latencySamples = static_cast<int32_t>(lat);
+                result.latencySampleRate = sampleRate;
+                logStage("Probed CLAP latency: " + std::to_string(lat) + " samples @ " + std::to_string(sampleRate) + "Hz");
+                lib.release();
+                progressCb(100, "Done.");
+                return result;
             }
 
             // --- Extract parameters ---
