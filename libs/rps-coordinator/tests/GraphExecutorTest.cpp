@@ -736,3 +736,183 @@ TEST(GraphExecutor_ZeroAlloc_SerialAndParallel) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Universal Node Bypass (Latency-Compensated, Click-Free, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+TEST(GraphExecutor_PluginNode_LatencyCompensatedBypass) {
+    constexpr uint32_t kBs = 64;
+    constexpr uint32_t kLat = 16;
+
+    Graph g(Graph::Config{48000, kBs});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    auto plug = createPluginNode("plug", {"lat16.vst3", "vst3"}, stereoLayout());
+    plug.latencySamples = kLat;
+    g.addNode(std::move(plug));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "plug", 0);
+    g.addEdge("plug", 0, "out", 0);
+
+    // Mock plugin: delays audio by kLat samples and scales by 0.25x, also tracks last input peak
+    std::vector<std::vector<float>> plugRing(2, std::vector<float>(kLat, 0.0f));
+    size_t plugWrite = 0;
+    float lastPluginInputPeak = 0.0f;
+
+    GraphExecutor exec;
+    exec.prepare(g, [&](const std::string&, const AudioBuffer& in, AudioBuffer& out) -> bool {
+        float peak = 0.0f;
+        for (uint32_t ch = 0; ch < in.numChannels(); ++ch) {
+            const float* src = in.channel(ch);
+            float* dst = out.channel(ch);
+            size_t wp = plugWrite;
+            for (uint32_t s = 0; s < in.blockSize(); ++s) {
+                peak = std::max(peak, std::abs(src[s]));
+                dst[s] = plugRing[ch][wp] * 0.25f;
+                plugRing[ch][wp] = src[s];
+                wp = (wp + 1) % kLat;
+            }
+        }
+        plugWrite = (plugWrite + in.blockSize()) % kLat;
+        lastPluginInputPeak = peak;
+        return true;
+    });
+
+    auto makeBuf = [](float val) {
+        AudioBuffer b(2, kBs);
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            for (uint32_t s = 0; s < kBs; ++s) b.channel(ch)[s] = val;
+        }
+        return b;
+    };
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", makeBuf(1.0f));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("out", AudioBuffer(2, kBs));
+
+    // Warm up 2 blocks -> active wet output steady at 0.25
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], 0.25f, 1e-4f);
+    ASSERT_TRUE(!exec.isNodeBypassed("plug"));
+
+    // Toggle bypass ON -> smooth 64-sample linear crossfade from 0.25 to 1.0 (no click!)
+    ASSERT_TRUE(exec.setNodeBypass("plug", true));
+    ASSERT_TRUE(exec.isNodeBypassed("plug"));
+    exec.processBlock(inputs, outputs);
+    float prev = 0.25f;
+    for (uint32_t s = 0; s < kBs; ++s) {
+        float cur = outputs.at("out").channel(0)[s];
+        ASSERT_TRUE(cur >= prev - 1e-4f);
+        ASSERT_TRUE((cur - prev) <= 0.025f);
+        prev = cur;
+    }
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], 1.0f, 1e-4f);
+
+    // Flush to zeros while bypassed, then send a single dry impulse at frame 4
+    inputs.at("in").clear();
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+    // Plugin must have been fed silence while fully bypassed
+    ASSERT_NEAR(lastPluginInputPeak, 0.0f, 1e-6f);
+
+    inputs.at("in").clear();
+    inputs.at("in").channel(0)[4] = 1.0f;
+    inputs.at("in").channel(1)[4] = 1.0f;
+    exec.processBlock(inputs, outputs);
+    // Dry impulse must arrive delayed by EXACTLY kLat (4 + 16 = 20) with unity amplitude!
+    ASSERT_NEAR(outputs.at("out").channel(0)[4], 0.0f, 1e-5f);
+    ASSERT_NEAR(outputs.at("out").channel(0)[4 + kLat], 1.0f, 1e-5f);
+    ASSERT_NEAR(outputs.at("out").channel(1)[4 + kLat], 1.0f, 1e-5f);
+
+    // Toggle bypass OFF -> restores wet 0.25 output cleanly
+    ASSERT_TRUE(exec.setNodeBypass("plug", false));
+    ASSERT_TRUE(!exec.isNodeBypassed("plug"));
+    inputs.at("in") = makeBuf(1.0f);
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], 0.25f, 1e-4f);
+}
+
+TEST(GraphExecutor_DelayNode_Bypass) {
+    constexpr uint32_t kBs = 64;
+    constexpr uint32_t kDelay = 16;
+
+    Graph g(Graph::Config{48000, kBs});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createDelayNode("dly", {stereoLayout(), kDelay}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "dly", 0);
+    g.addEdge("dly", 0, "out", 0);
+
+    GraphExecutor exec;
+    exec.prepare(g);
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", AudioBuffer(2, kBs));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("out", AudioBuffer(2, kBs));
+
+    // Active: impulse at frame 4 arrives at frame 4 + 16 = 20
+    inputs.at("in").clear();
+    inputs.at("in").channel(0)[4] = 1.0f;
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[4], 0.0f, 1e-5f);
+    ASSERT_NEAR(outputs.at("out").channel(0)[4 + kDelay], 1.0f, 1e-5f);
+
+    // Bypass ON: flush + complete 64-sample fade, then impulse arrives immediately at frame 4 (0 delay)
+    ASSERT_TRUE(exec.setNodeBypass("dly", true));
+    inputs.at("in").clear();
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+
+    inputs.at("in").clear();
+    inputs.at("in").channel(0)[4] = 1.0f;
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[4], 1.0f, 1e-5f);
+    ASSERT_NEAR(outputs.at("out").channel(0)[4 + kDelay], 0.0f, 1e-5f);
+}
+
+TEST(GraphExecutor_ZeroAlloc_BypassToggle) {
+    Graph g(Graph::Config{48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    auto plug = createPluginNode("plug", {"noop.vst3", "vst3"}, stereoLayout());
+    plug.latencySamples = 16;
+    g.addNode(std::move(plug));
+    g.addNode(createGainNode("gain", {stereoLayout(), 0.5f, false, false}));
+    g.addNode(createDelayNode("dly", {stereoLayout(), 8}));
+    g.addNode(createChannelRouterNode("router", {stereoLayout(), stereoLayout(), {1, 0}}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+
+    g.addEdge("in", 0, "plug", 0);
+    g.addEdge("plug", 0, "gain", 0);
+    g.addEdge("gain", 0, "dly", 0);
+    g.addEdge("dly", 0, "router", 0);
+    g.addEdge("router", 0, "out", 0);
+
+    GraphExecutor exec;
+    exec.prepare(g, [](const std::string&, const AudioBuffer& in, AudioBuffer& out) -> bool {
+        out.copyFrom(in);
+        return true;
+    });
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", makeTestBuffer(0.75f));
+    auto outputs = makeOutputMap(2);
+
+    // Warm up once, then toggle bypass across all 4 node types with zero heap allocations
+    exec.processBlock(inputs, outputs);
+    {
+        rps::test::ScopedNoAlloc noAlloc;
+        for (int b = 0; b < 16; ++b) {
+            bool byp = (b % 2) == 0;
+            exec.setNodeBypass("plug", byp);
+            exec.setNodeBypass("gain", byp);
+            exec.setNodeBypass("dly", byp);
+            exec.setNodeBypass("router", byp);
+            exec.processBlock(inputs, outputs);
+        }
+        ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
+    }
+}

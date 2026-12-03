@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -87,6 +88,15 @@ public:
     /// Must be called before prepare().
     void setThreadCount(uint32_t count) { m_requestedThreadCount = count; }
 
+    /// Toggle live bypass for @p nodeId lock-free (safe to call from control thread
+    /// while processBlock() runs on the RT thread). Applies a smooth 64-sample linear
+    /// wet↔dry crossfade, with latency-aligned dry delay for PluginNodes.
+    /// Returns false if @p nodeId is not prepared or does not support bypass.
+    bool setNodeBypass(const std::string& nodeId, bool bypassed);
+
+    /// Query the current target bypass state of @p nodeId (lock-free).
+    bool isNodeBypassed(const std::string& nodeId) const;
+
 private:
     bool m_prepared = false;
     const Graph* m_graph = nullptr;
@@ -117,6 +127,20 @@ private:
         uint32_t writePos = 0;
     };
     std::unordered_map<std::string, DelayState> m_delayStates;
+
+    /// Pre-allocated per-node click-free bypass state (zero allocations in processBlock).
+    /// Stored via unique_ptr so per-node atomic flags keep stable addresses across preparation.
+    struct BypassState {
+        static constexpr uint32_t kFadeSamples = 64;
+        std::atomic<bool> targetBypassed{false};
+        float wetMix = 1.0f; ///< 1.0 = wet active, 0.0 = dry bypassed
+        uint32_t delaySamples = 0; ///< Plugin latency compensation delay (0 for non-plugins)
+        uint32_t writePos = 0;
+        std::vector<std::vector<float>> dryDelayRings; ///< [ch][delaySamples]
+        AudioBuffer dryScratch;
+        AudioBuffer silenceBuf;
+    };
+    std::unordered_map<std::string, std::unique_ptr<BypassState>> m_bypassStates;
 
     /// Parallel execution configuration
     bool m_parallelEnabled = true;     // User setting

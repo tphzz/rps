@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -120,6 +119,7 @@ class GraphWorkbenchTab(QWidget):
         self._node_always_on_top: dict[str, bool] = {}
         self._node_counter = 1
         self._poll_in_flight = False
+        self._pending_bypass_ops = 0
         self._preserve_positions_once: dict[str, tuple[float, float]] | None = None
 
         self._gui_signals = _NodeGuiSignals(self)
@@ -351,6 +351,7 @@ class GraphWorkbenchTab(QWidget):
         self.scene.connection_requested.connect(self._on_connection_requested)
         self.scene.delete_requested.connect(self._on_delete_requested)
         self.scene.node_gui_toggled.connect(self._on_toggle_node_gui)
+        self.scene.node_bypass_toggled.connect(self._set_node_bypass)
         splitter.addWidget(self.view)
 
         # Right Inspector
@@ -367,8 +368,9 @@ class GraphWorkbenchTab(QWidget):
         self.inspector.refresh_presets_clicked.connect(self._fetch_node_presets)
         self.inspector.load_preset_clicked.connect(self._load_node_preset)
         self.inspector.gain_changed.connect(self._set_node_gain)
-        self.inspector.remove_node_clicked.connect(lambda nid: self._on_delete_requested([nid], []))
-        self.inspector.disconnect_edge_clicked.connect(lambda eid: self._on_delete_requested([], [eid]))
+        self.inspector.node_bypass_toggled.connect(self._set_node_bypass)
+        self.inspector.remove_node_clicked.connect(lambda nid: self._on_delete_requested([nid], [], True))
+        self.inspector.disconnect_edge_clicked.connect(lambda eid: self._on_delete_requested([], [eid], False))
 
         splitter.addWidget(self.inspector)
         splitter.setSizes([240, 740, 340])
@@ -736,8 +738,21 @@ class GraphWorkbenchTab(QWidget):
             d.telemetry_generation,
             d.total_output_latency_samples,
             tuple((s.slice_index, s.state, s.pid, s.recent_stderr) for s in d.slices),
-            tuple((n.node_id, n.latency_samples, n.cumulative_latency_samples, n.slice_index) for n in d.nodes),
-            tuple((e.edge_id, e.pdc_delay_samples, e.bridge_latency_samples) for e in d.edges),
+            tuple(
+                (
+                    n.node_id,
+                    n.latency_samples,
+                    n.cumulative_latency_samples,
+                    n.slice_index,
+                    n.bypassed,
+                    n.gain_bypass,
+                )
+                for n in d.nodes
+            ),
+            tuple(
+                (e.edge_id, e.source_node_id, e.dest_node_id, e.pdc_delay_samples, e.bridge_latency_samples)
+                for e in d.edges
+            ),
         )
 
     def _poll_live_telemetry(self) -> None:
@@ -755,7 +770,7 @@ class GraphWorkbenchTab(QWidget):
 
         def _done(detail: GraphDetailModel) -> None:
             self._poll_in_flight = False
-            if detail.graph_id != self._current_graph_id:
+            if detail.graph_id != self._current_graph_id or self._pending_bypass_ops > 0:
                 return
             if self._telemetry_signature(detail) == self._telemetry_signature(self._current_detail):
                 return
@@ -997,30 +1012,28 @@ class GraphWorkbenchTab(QWidget):
         if not self._current_graph_id or not self._current_detail:
             self.backend.log_message.emit("warn", "Create or select a graph first.")
             return False
-        if self._current_detail.state != "active":
-            return True
-        ans = QMessageBox.question(
-            self,
-            "Graph Is Active",
-            "Topology edits require deactivating the graph first (GainNode sliders work live).\n"
-            "Deactivate the graph now so you can edit it?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            self._toggle_activate()
-        return False
+        return True
+
+    def _show_live_edit_error(self, msg: str) -> None:
+        is_active = bool(self._current_detail and self._current_detail.state == "active")
+        prefix = "Live edit rejected (audio uninterrupted): " if is_active else "Edit failed: "
+        self.val_banner.setText(prefix + msg)
+        self.val_banner.setVisible(True)
+        self.backend.log_message.emit("err", prefix + msg)
 
     def _on_dsp_double_click(self, item: QListWidgetItem) -> None:
         payload = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(payload, dict):
-            self._on_palette_dropped(payload, None)
+            self._on_palette_dropped(payload, None, "")
 
     def _on_plugin_double_click(self, item: QListWidgetItem) -> None:
         payload = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(payload, dict):
-            self._on_palette_dropped(payload, None)
+            self._on_palette_dropped(payload, None, "")
 
-    def _on_palette_dropped(self, payload: dict, scene_pos: QPointF | None) -> None:
+    def _on_palette_dropped(
+        self, payload: dict, scene_pos: QPointF | None, target_edge_id: str = ""
+    ) -> None:
         if not self._ensure_editable():
             return
         if payload.get("kind") == "plugin":
@@ -1036,7 +1049,7 @@ class GraphWorkbenchTab(QWidget):
                 num_inputs=2,
                 num_outputs=2,
             )
-            self._add_plugin_node(entry, scene_pos)
+            self._add_plugin_node(entry, scene_pos, target_edge_id=target_edge_id)
         elif payload.get("kind") == "dsp":
             ntype = payload["node_type"]
             dlg = AddDspNodeDialog(ntype, self._next_node_id(ntype), parent=self)
@@ -1052,15 +1065,30 @@ class GraphWorkbenchTab(QWidget):
 
             def _work():
                 assert self.backend.client is not None
+                if target_edge_id:
+                    resp = self.backend.client.insert_node_on_edge(
+                        gid, node_id, ntype, target_edge_id, **kwargs
+                    )
+                    if not resp.success:
+                        raise RuntimeError(resp.error or f"InsertNodeOnEdge failed for '{node_id}'")
+                    return resp
                 return self.backend.client.add_node(gid, node_id, ntype, **kwargs)
 
             def _done(_):
-                self.backend.log_message.emit("ok", f"Added {ntype} node '{node_id}'")
+                self.val_banner.setVisible(False)
+                if target_edge_id:
+                    self.backend.log_message.emit(
+                        "ok", f"Spliced {ntype} node '{node_id}' onto edge '{target_edge_id}'"
+                    )
+                else:
+                    self.backend.log_message.emit("ok", f"Added {ntype} node '{node_id}'")
                 self.refresh_current_graph()
 
-            self.backend.run_async(_work, _done)
+            self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
 
-    def _add_plugin_node(self, plugin: PluginEntry, scene_pos: QPointF | None) -> None:
+    def _add_plugin_node(
+        self, plugin: PluginEntry, scene_pos: QPointF | None, target_edge_id: str = ""
+    ) -> None:
         if not self._ensure_editable():
             return
         gid = self._current_graph_id
@@ -1073,6 +1101,20 @@ class GraphWorkbenchTab(QWidget):
 
         def _work():
             assert self.backend.client is not None
+            if target_edge_id:
+                resp = self.backend.client.insert_node_on_edge(
+                    gid,
+                    node_id,
+                    "plugin",
+                    target_edge_id,
+                    plugin_path=plugin.path,
+                    plugin_format=plugin.format,
+                    plugin_uid=plugin.uid,
+                    plugin_io_layout=stereo,
+                )
+                if not resp.success:
+                    raise RuntimeError(resp.error or f"InsertNodeOnEdge failed for '{node_id}'")
+                return resp
             return self.backend.client.add_node(
                 gid,
                 node_id,
@@ -1084,10 +1126,16 @@ class GraphWorkbenchTab(QWidget):
             )
 
         def _done(_):
-            self.backend.log_message.emit("ok", f"Added plugin node '{node_id}' ({plugin.name})")
+            self.val_banner.setVisible(False)
+            if target_edge_id:
+                self.backend.log_message.emit(
+                    "ok", f"Spliced plugin '{node_id}' ({plugin.name}) onto edge '{target_edge_id}'"
+                )
+            else:
+                self.backend.log_message.emit("ok", f"Added plugin node '{node_id}' ({plugin.name})")
             self.refresh_current_graph()
 
-        self.backend.run_async(_work, _done)
+        self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
 
     def _on_connection_requested(self, src: str, src_p: int, dst: str, dst_p: int) -> None:
         if not self._ensure_editable():
@@ -1097,15 +1145,20 @@ class GraphWorkbenchTab(QWidget):
 
         def _work():
             assert self.backend.client is not None
-            return self.backend.client.connect_nodes(gid, src, src_p, dst, dst_p)
+            return self.backend.client.connect_nodes(
+                gid, src, src_p, dst, dst_p, replace_existing=True
+            )
 
         def _done(resp):
+            self.val_banner.setVisible(False)
             self.backend.log_message.emit("ok", f"Connected {src}:{src_p} → {dst}:{dst_p} ({resp.edge_id})")
             self.refresh_current_graph()
 
-        self.backend.run_async(_work, _done)
+        self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
 
-    def _on_delete_requested(self, node_ids: list[str], edge_ids: list[str]) -> None:
+    def _on_delete_requested(
+        self, node_ids: list[str], edge_ids: list[str], heal_bypass: bool = True
+    ) -> None:
         if not self._ensure_editable():
             return
         gid = self._current_graph_id
@@ -1117,15 +1170,22 @@ class GraphWorkbenchTab(QWidget):
             for eid in edge_ids:
                 c.disconnect_nodes(gid, eid)
             for nid in node_ids:
-                c.remove_node(gid, nid)
+                c.remove_node(gid, nid, heal_bypass=heal_bypass)
 
         def _done(_):
+            self.val_banner.setVisible(False)
+            for nid in node_ids:
+                self._open_gui_nodes.discard(nid)
+                self._open_gui_titles.pop(nid, None)
+                self._node_always_on_top.pop(nid, None)
+            self.scene.set_open_gui_nodes(self._open_gui_nodes)
+            heal_note = " (healed wires)" if heal_bypass and node_ids else ""
             self.backend.log_message.emit(
-                "info", f"Removed {len(node_ids)} node(s) and {len(edge_ids)} edge(s)"
+                "info", f"Removed {len(node_ids)} node(s) and {len(edge_ids)} edge(s){heal_note}"
             )
             self.refresh_current_graph()
 
-        self.backend.run_async(_work, _done)
+        self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
 
     # --- Live per-node controls (GUI, State, Params, Presets, Gain) ---
 
@@ -1432,6 +1492,7 @@ class GraphWorkbenchTab(QWidget):
                         nm.gain_value = gain
                         nm.gain_mute = mute
                         nm.gain_bypass = bypass
+                        nm.bypassed = bypass
                         item = self.scene.node_items.get(node_id)
                         if item:
                             item.update_model(nm, self._current_detail.sample_rate)
@@ -1439,6 +1500,50 @@ class GraphWorkbenchTab(QWidget):
                 self.backend.log_message.emit("err", f"SetNodeGain failed: {resp.error}")
 
         self.backend.run_async(_work, _done)
+
+    def _set_node_bypass(self, node_id: str, bypassed: bool) -> None:
+        if not self.backend.client or not self._current_graph_id or not self._current_detail:
+            return
+        gid = self._current_graph_id
+        nm = self._current_detail.node_map().get(node_id)
+        if nm is None or not nm.supports_bypass:
+            return
+        prev_bypassed = nm.bypassed
+
+        def _apply_local(state: bool) -> None:
+            if self._current_detail and self._current_detail.graph_id == gid:
+                cur_nm = self._current_detail.node_map().get(node_id)
+                if cur_nm is not None:
+                    cur_nm.bypassed = state
+                    if cur_nm.node_type == "gain":
+                        cur_nm.gain_bypass = state
+            self.scene.set_node_bypass_visual(node_id, state)
+            self.inspector.set_node_bypass_ui(node_id, state)
+
+        # Optimistic instant canvas + inspector update
+        _apply_local(bypassed)
+        self._pending_bypass_ops += 1
+
+        def _work():
+            assert self.backend.client is not None
+            return self.backend.client.set_node_bypass(gid, node_id, bypassed)
+
+        def _done(resp) -> None:
+            self._pending_bypass_ops = max(0, self._pending_bypass_ops - 1)
+            if resp.success:
+                self.val_banner.setVisible(False)
+                state_word = "Bypassed" if bypassed else "Enabled"
+                self.backend.log_message.emit("info", f"{state_word} node '{node_id}'")
+            else:
+                _apply_local(prev_bypassed)
+                self._show_live_edit_error(resp.error or f"SetNodeBypass failed for '{node_id}'")
+
+        def _err(msg: str) -> None:
+            self._pending_bypass_ops = max(0, self._pending_bypass_ops - 1)
+            _apply_local(prev_bypassed)
+            self._show_live_edit_error(msg)
+
+        self.backend.run_async(_work, _done, on_error=_err)
 
     # --- Developer PDC Impulse Alignment Measurement ---
 

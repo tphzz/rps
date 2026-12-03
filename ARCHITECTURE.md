@@ -87,9 +87,8 @@ While scanning and the audio engine serve different use cases, they share the sa
 ```mermaid
 graph TB
     subgraph Clients ["External Clients"]
-        PY["Python TUI"]
+        PY["Python TUI / GUI"]
         CPP["C++ Client"]
-        JAVA["Java Client"]
         ANY["Any gRPC Client"]
     end
 
@@ -120,7 +119,7 @@ graph TB
 
     DB[(SQLite DB)]
 
-    PY & CPP & JAVA & ANY -->|gRPC| GRPC
+    PY & CPP & ANY -->|gRPC| GRPC
     GRPC --> ENGINE
     GRPC --> GSM
     GRPC --> COORD
@@ -165,9 +164,8 @@ rps/
 │   ├── scanner.proto          # Scanner IPC messages
 │   └── host.proto             # Plugin host IPC messages
 ├── examples/
-│   ├── python/                # Python TUI client (rich, click, InquirerPy)
-│   ├── cpp/                   # C++ gRPC client with ANSI TUI
-│   └── java/                  # Java gRPC client
+│   ├── python/                # Python TUI & PySide6 GUI clients
+│   └── cpp/                   # C++ gRPC client with ANSI TUI
 └── plans/                     # Architecture and implementation plans
 ```
 
@@ -373,7 +371,7 @@ Multi-plugin bundles (such as Waves WaveShell VST3 shells or multi-plugin CLAP b
 - Parameter display.
 - State save/restore controls.
 
-The sidebar uses the **"Stationary Content" pattern** — the plugin editor remains stationary while the sidebar expands/collapses, avoiding the Windows Airspace Problem with child HWND positioning. `SdlWindow` also exposes `raise()` (foreground activation when opening/showing a window) and thread-safe `setAlwaysOnTop(bool)` (dispatched onto the SDL main thread via `SDL_SetWindowAlwaysOnTop` for cross-platform DAW-style floating).
+The sidebar uses the **"Stationary Content" pattern** — the plugin editor remains stationary while the sidebar expands/collapses, avoiding the Windows Airspace Problem with child HWND positioning. The fixed-height `28 px` top toolbar uses a pure C++23 4-tier responsive layout (`ToolbarLayout.hpp`: `Full` → `Compact` → `IconOnly` → `Overflow`) with procedural `ImDrawList` vector symbols (Presets panel, Delta `Δ`, IEC power Bypass `⏻`, 3-bar Output Levels, and Overflow `⋯`) so narrow plugins retain exact native dimensions without button overlap, while hover tooltips and the extreme-narrow overflow popup float above native child windows via `ImGuiViewportFlags_NoAutoMerge | ImGuiViewportFlags_TopMost`. `SdlWindow` also exposes `raise()` (foreground activation when opening/showing a window) and thread-safe `setAlwaysOnTop(bool)` (dispatched onto the SDL main thread via `SDL_SetWindowAlwaysOnTop` for cross-platform DAW-style floating).
 
 ### 7.3 Audio Processing Path
 
@@ -614,14 +612,22 @@ Plugins such as linear-phase EQs and look-ahead limiters introduce processing la
 
 Each `ProcessSlice` attaches a bidirectional `StdioPipeConnection` control channel (`--control-pipe`, using `node_id` and `request_id` routing in `host.proto`) alongside the shared-memory audio data plane:
 - **Thread separation**: `GraphWorkerMain` runs the real-time audio loop on a dedicated P-core thread while keeping the main thread (pinned to E-cores) available for control commands and native SDL3/plugin GUI event loops.
-- **Per-node RPCs**: `OpenGraphNodeGui`, `CloseGraphNodeGui`, `SetGraphNodeGuiAlwaysOnTop`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets` route transparently to the slice owning `node_id` across both single-slice and multi-slice graphs.
-- **Session persistence**: `SaveGraph` / `LoadGraph` serialize a portable JSON envelope containing graph metadata, strategy, full topology (preserving edge IDs), node/PDC configs, and base64-encoded opaque plugin state blobs queried live from active worker slices.
+- **Per-node RPCs**: `OpenGraphNodeGui`, `CloseGraphNodeGui`, `SetGraphNodeGuiAlwaysOnTop`, `SetNodeBypass`, `GetGraphNodeState`, `SetGraphNodeState`, `LoadGraphNodePreset`, `GetGraphNodeParameters`, and `GetGraphNodePresets` route transparently to the slice owning `node_id` across both single-slice and multi-slice graphs.
+- **Latency-Compensated Live Node Bypass**: `GraphNode::bypassed` (persisted in graph JSON and synced with `GainNodeConfig::bypass`) is supported on 1-in/1-out equal-channel processing nodes (`Plugin`, `Gain`, user `Delay`, and `ChannelRouter`, excluding synthetic `__pdc_*` nodes). `GraphExecutor::prepare()` pre-allocates per-node `BypassState` structures (atomic `targetBypassed`, pre-allocated `latencySamples`-sized circular dry delay rings for `PluginNode`s, dry scratch, and silence flush buffers). Toggling bypass via `SetNodeBypass` (`SetNodeBypassCommand` → `GraphExecutor::setNodeBypass`) flips the atomic flag directly on the owning slice with **zero graph swap, zero heap allocation, and a 64-sample linear wet↔dry crossfade**: bypassed `PluginNode`s keep their dry delay ring warm every block so A/B toggling stays sample-accurately phase-locked with parallel PDC branches while flushing plugin tails with silence, and bypass state stays synchronized two-way between the Workbench UI, `SliceNodeMetric.bypassed`, and open native SDL3 plugin toolbars (`SdlWindow::setBypassState` / `ToolbarCallbacks::onBypassChanged`).
+- **Session persistence**: `SaveGraph` / `LoadGraph` serialize a portable JSON envelope containing graph metadata, strategy, full topology (preserving edge IDs), node/bypass/PDC configs, and base64-encoded opaque plugin state blobs queried live from active worker slices.
 
-### 12.3 Live Dynamic Mutation
+### 12.3 Live Graph Topology Editing (Single-Slice & Multi-Slice)
 
-`Coordinator::swapActiveGraph` (exposed via `SwapGraphLive` and `SetNodeGain` gRPC RPCs) mutates active single-slice graphs without tearing down audio:
-1. New plugins and the updated `GraphExecutor` + PDC plan are prepared completely off the audio thread.
-2. The RT audio thread checks a single atomic flag at block boundaries, swaps in the new plan with a 64-sample linear crossfade, and hands the retired plan and removed plugins back to the control thread for off-RT cleanup.
+Active graphs can be edited live across **all** slicing strategies (`Performance`, `Default`, and `CrashIsolation`) without deactivating audio, losing untouched plugin states, or closing unrelated open plugin GUIs:
+
+- **Validation Modes (`Graph::validate(ValidationMode)`)**: `ValidationMode::Strict` (default for offline validation) requires every non-source input port to be wired; `ValidationMode::Live` permits dormant/unwired nodes while still rejecting cycles, invalid ports, duplicate destination ports, and channel mismatches; `ValidationMode::LiveSlice` permits dormant isolated plugin worker slices with zero I/O endpoints until wired.
+- **Granular & Compound Mutations**: `AddNode`, `RemoveNode` (with optional `heal_bypass` to bridge pass-through wires atomically), `ConnectNodes` (with optional `replace_existing` for one-step wire re-patching), `DisconnectNodes`, `InsertNodeOnEdge` (atomic inline wire splice `A → node → B`), `SetNodeGain`, and `SwapGraphLive` all work seamlessly on both inactive and active graphs, serialized per-graph via a dedicated `mutationMutex`.
+- **Multi-Slice Live Orchestration (`GraphSlicer` + `Coordinator::swapActiveGraph`)**:
+  1. `GraphSlicer` assigns deterministic stable slice ownership keys (`"main"`, `"plugin:<id>"` / `"io"`, `"hint:<h>"`), co-locates disconnected `OutputNode`s with `InputNode` so silent output blocks keep clocking cleanly, reuses unchanged logical `ShmBridge` segments across live edits, and allocates monotonic generation-safe names for new bridges within macOS's 31-character `PSEMNAMLEN` limit.
+  2. Newly added slices are pre-launched off-RT (as dormant plugin-preloading workers if taking over external I/O) and new bridge rings are pre-allocated before touching running workers — rolling back cleanly on any validation, slicing, or plugin load error.
+  3. **SPSC External I/O Handoff**: Whenever `InputNode` or `OutputNode` ownership shifts between slices (including mutual `Input ↔ Output` swaps), the departing owner detaches or terminates off `ioShmName` strictly before the new owner attaches.
+  4. Remaining modified slices receive `SwapGraphCommand` concurrently; the RT audio thread checks `hasPendingPlan` in both read and write wait loops to prevent cross-slice bridge deadlocks, swaps atomically at a block boundary with a 64-sample linear crossfade, and closes unreferenced retired bridge rings once `swapGeneration` catches up.
+- **Main-Thread Safe GUI Swaps**: While a native plugin GUI event loop blocks a worker's main thread, `GraphWorkerMain` marshals surviving-node swaps onto the main thread via `SdlWindow::postMainThreadTask()` (COM STA / Cocoa / X11 safe). If a live edit removes or replaces the node whose GUI is currently open, the worker calls `requestClose()`, awaits `destroyGui()` on the main thread, and executes the deferred swap afterward with zero use-after-free.
 
 ---
 

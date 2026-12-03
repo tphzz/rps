@@ -11,12 +11,21 @@ from PySide6.QtWidgets import QGraphicsView, QMenu
 from rps_client_gui.graph.canvas_scene import GraphScene
 
 MIME_RPS_NODE = "application/x-rps-node"
+INLINE_INSERT_DSP_TYPES = frozenset({"gain", "delay", "channel_router", "downmix"})
+
+
+def payload_supports_inline_insert(payload: dict) -> bool:
+    """Return True when a palette payload represents a 1-in/1-out pass-through node."""
+    kind = payload.get("kind")
+    if kind == "plugin":
+        return True
+    return kind == "dsp" and payload.get("node_type") in INLINE_INSERT_DSP_TYPES
 
 
 class GraphView(QGraphicsView):
     """Interactive zoomable/pannable viewport for GraphScene."""
 
-    palette_item_dropped = Signal(dict, QPointF)  # (payload dict, scene_pos)
+    palette_item_dropped = Signal(dict, QPointF, str)  # (payload dict, scene_pos, target_edge_id)
 
     def __init__(self, scene: GraphScene, parent=None):
         super().__init__(scene, parent)
@@ -25,6 +34,7 @@ class GraphView(QGraphicsView):
         self._space_held = False
         self._pan_start = QPoint()
         self._zoom = 1.0
+        self._drag_inline_ok = False
 
         self.setRenderHints(
             QPainter.RenderHint.Antialiasing
@@ -98,11 +108,16 @@ class GraphView(QGraphicsView):
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            self._scene.delete_selected_items()
+            heal_bypass = not bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self._scene.delete_selected_items(heal_bypass=heal_bypass)
             event.accept()
             return
         if event.key() == Qt.Key.Key_F and not event.modifiers():
             self.fit_graph()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_B and not event.modifiers() and not event.isAutoRepeat():
+            self._scene.toggle_bypass_selected_items()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -150,22 +165,45 @@ class GraphView(QGraphicsView):
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasFormat(MIME_RPS_NODE):
+            try:
+                raw = bytes(event.mimeData().data(MIME_RPS_NODE)).decode("utf-8")
+                payload = json.loads(raw)
+                self._drag_inline_ok = isinstance(payload, dict) and payload_supports_inline_insert(payload)
+            except Exception:  # noqa: BLE001
+                self._drag_inline_ok = False
             event.acceptProposedAction()
         else:
             super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:
         if event.mimeData().hasFormat(MIME_RPS_NODE):
+            if self._drag_inline_ok:
+                scene_pos = self.mapToScene(event.position().toPoint())
+                self._scene.set_drop_highlight_edge(self._scene.edge_near(scene_pos))
+            else:
+                self._scene.set_drop_highlight_edge(None)
             event.acceptProposedAction()
         else:
             super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:
+        self._drag_inline_ok = False
+        self._scene.set_drop_highlight_edge(None)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:
         if event.mimeData().hasFormat(MIME_RPS_NODE):
             raw = bytes(event.mimeData().data(MIME_RPS_NODE)).decode("utf-8")
             payload = json.loads(raw)
             scene_pos = self.mapToScene(event.position().toPoint())
-            self.palette_item_dropped.emit(payload, scene_pos)
+            target_edge = (
+                self._scene.edge_near(scene_pos)
+                if isinstance(payload, dict) and payload_supports_inline_insert(payload)
+                else None
+            )
+            self._drag_inline_ok = False
+            self._scene.set_drop_highlight_edge(None)
+            self.palette_item_dropped.emit(payload, scene_pos, target_edge or "")
             event.acceptProposedAction()
             return
         super().dropEvent(event)
@@ -176,8 +214,14 @@ class GraphView(QGraphicsView):
         act_fit = menu.addAction("Fit View (F)")
         act_reset = menu.addAction("Reset Zoom (100%)")
         menu.addSeparator()
-        act_del = menu.addAction("Delete Selected (Del)")
-        act_del.setEnabled(bool(self._scene.selectedItems()))
+        has_sel = bool(self._scene.selectedItems())
+        has_bypassable = self._scene.has_selected_bypassable_node()
+        act_bypass = menu.addAction("Toggle Bypass (B)")
+        act_bypass.setEnabled(has_bypassable)
+        act_del_heal = menu.addAction("Delete Selected (Heal Wire — Del)")
+        act_del_heal.setEnabled(has_sel)
+        act_del_raw = menu.addAction("Delete Without Healing (Shift+Del)")
+        act_del_raw.setEnabled(has_sel)
         chosen = menu.exec(self.mapToGlobal(pos))
         if chosen == act_layout:
             self._scene.auto_layout()
@@ -186,5 +230,9 @@ class GraphView(QGraphicsView):
             self.fit_graph()
         elif chosen == act_reset:
             self.reset_zoom()
-        elif chosen == act_del:
-            self._scene.delete_selected_items()
+        elif chosen == act_bypass:
+            self._scene.toggle_bypass_selected_items()
+        elif chosen == act_del_heal:
+            self._scene.delete_selected_items(heal_bypass=True)
+        elif chosen == act_del_raw:
+            self._scene.delete_selected_items(heal_bypass=False)

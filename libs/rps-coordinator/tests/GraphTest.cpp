@@ -144,6 +144,50 @@ TEST(Graph_Validate_ChannelMismatch) {
     ASSERT_FALSE(result.valid);
 }
 
+TEST(Graph_Validate_LiveAllowsDormantNodes) {
+    // Disconnected/dormant node is invalid in Strict, valid in Live
+    Graph g;
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createGainNode("dormant", {stereoLayout(), 1.0f, false, false}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "out", 0);
+
+    ASSERT_FALSE(g.validate(ValidationMode::Strict).valid);
+    ASSERT_TRUE(g.validate(ValidationMode::Live).valid);
+    ASSERT_TRUE(g.validate(ValidationMode::LiveSlice).valid);
+
+    // Even with OutputNode disconnected, Live allows it (produces silence)
+    g.removeEdge(g.edges().front().id);
+    ASSERT_TRUE(g.validate(ValidationMode::Live).valid);
+
+    // Cycles are still rejected in Live & LiveSlice
+    g.addNode(createGainNode("g2", {stereoLayout(), 1.0f, false, false}));
+    g.addEdge("dormant", 0, "g2", 0);
+    g.addEdge("g2", 0, "dormant", 0);
+    ASSERT_FALSE(g.validate(ValidationMode::Live).valid);
+    ASSERT_FALSE(g.validate(ValidationMode::LiveSlice).valid);
+}
+
+TEST(Graph_Validate_LiveRejectsDuplicateDestPortAndLiveSliceAllowsNoIO) {
+    // Duplicate destination port rejected in Live
+    Graph g;
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createGainNode("g1", {stereoLayout(), 1.0f, false, false}));
+    g.addNode(createGainNode("g2", {stereoLayout(), 1.0f, false, false}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "g1", 0);
+    g.addEdge("in", 0, "g2", 0);
+    g.addEdge("g1", 0, "out", 0);
+    g.addEdge("g2", 0, "out", 0); // duplicate dest port (out:0)
+    ASSERT_FALSE(g.validate(ValidationMode::Live).valid);
+
+    // Dormant isolated slice with no Input/Output nodes is invalid in Live, valid in LiveSlice
+    Graph slice;
+    slice.addNode(createGainNode("solo", {stereoLayout(), 1.0f, false, false}));
+    ASSERT_FALSE(slice.validate(ValidationMode::Live).valid);
+    ASSERT_TRUE(slice.validate(ValidationMode::LiveSlice).valid);
+}
+
 TEST(Graph_FanOut) {
     // input -> gain_a and input -> gain_b (fan-out from input)
     Graph g(Graph::Config{48000, 128});

@@ -87,6 +87,7 @@ struct GraphTelemetry {
     std::unordered_map<std::string, uint32_t> nodeOwnLatency;
     std::unordered_map<std::string, uint32_t> nodeCumulativeLatency;
     std::unordered_map<std::string, int32_t>  nodeSliceIndex;
+    std::unordered_map<std::string, bool>     nodeBypassed;
     std::unordered_map<std::string, EdgeTelemetry> edgeTelemetry;
 
     std::vector<SliceTelemetry>   slices;
@@ -129,21 +130,41 @@ public:
 
     // -- Node management --
 
-    /// Add a node to a graph. Returns the node ID.
+    /// Add a node to a graph (inactive or live active). Returns the node ID.
     std::string addNode(const std::string& graphId, GraphNode node);
 
-    /// Remove a node and its connected edges.
-    void removeNode(const std::string& graphId, const std::string& nodeId);
+    /// Remove a node and its connected edges (inactive or live active).
+    /// @param healBypass If true and the node has 1 incoming edge and >=1 compatible outgoing
+    ///                   edges, atomically bridges incoming → outgoing as the node is removed.
+    void removeNode(const std::string& graphId, const std::string& nodeId, bool healBypass = false);
 
     // -- Edge management --
 
-    /// Connect two nodes. Returns the edge ID.
+    /// Connect two nodes (inactive or live active). Returns the edge ID.
+    /// @param replaceExisting If true, atomically removes any existing edge feeding
+    ///                        (destNodeId, destPort) before adding the new connection.
     std::string connectNodes(const std::string& graphId,
                              const std::string& sourceNodeId, uint32_t sourcePort,
-                             const std::string& destNodeId, uint32_t destPort);
+                             const std::string& destNodeId, uint32_t destPort,
+                             bool replaceExisting = false);
 
-    /// Remove an edge.
+    /// Remove an edge (inactive or live active).
     void disconnectNodes(const std::string& graphId, const std::string& edgeId);
+
+    /// Result of atomically splicing a node onto an existing edge (A → B becomes A → node → B).
+    struct InsertOnEdgeResult {
+        std::string nodeId;
+        std::string inEdgeId;
+        std::string outEdgeId;
+    };
+
+    /// Atomically insert @p node inline onto @p edgeId (splitting A → B into A → node → B).
+    /// Works on both inactive graphs and active graphs (single atomic live crossfade swap).
+    InsertOnEdgeResult insertNodeOnEdge(const std::string& graphId,
+                                        GraphNode node,
+                                        const std::string& edgeId,
+                                        uint32_t nodeInputPort = 0,
+                                        uint32_t nodeOutputPort = 0);
 
     // -- Lifecycle --
 
@@ -234,14 +255,22 @@ public:
     /// Unsubscribe from streaming HostEvents for @p nodeId.
     void unsubscribeNodeEvents(const std::string& graphId, const std::string& nodeId);
 
-    // -- Live dynamic mutation (Slice 5) --
+    // -- Live dynamic mutation (Slice 5 & Live Editing) --
 
-    /// Replace an active single-slice graph's topology atomically off the audio thread.
-    /// Validates @p updatedGraph, prepares the new execution plan in the worker process
-    /// (with linear crossfade at the next block boundary), and commits it if successful.
-    /// Throws std::runtime_error on validation failure or worker rejection (leaving the
-    /// currently running graph intact).
+    /// Replace an active graph's topology atomically off the audio thread across ALL slicing
+    /// strategies (Performance, Default, and CrashIsolation).
+    /// Preserves untouched worker processes and untouched SHM bridges, spawns newly added slices
+    /// off-RT, enforces SPSC-safe external I/O handoff ordering, dispatches concurrent swaps to
+    /// modified slices (with linear crossfade), and retires removed slices/bridges afterward.
+    /// Throws std::runtime_error on validation, slicing, or worker failure (leaving the currently
+    /// running graph intact).
     void swapActiveGraph(const std::string& graphId, Graph updatedGraph);
+
+    /// Toggle live bypass for a single bypassable node (Plugin, Gain, user Delay, same-channel
+    /// ChannelRouter) on an inactive or active graph across all slicing strategies.
+    /// On active graphs, routes a lock-free SetNodeBypassCommand directly to the owning slice
+    /// without rebuilding or swapping the graph.
+    void setNodeBypass(const std::string& graphId, const std::string& nodeId, bool bypassed);
 
 private:
     struct ManagedGraph {
@@ -249,15 +278,24 @@ private:
         std::string                 name;              ///< User-assigned name
         GraphState                  state = GraphState::Inactive;
         SlicingStrategy             strategy = SlicingStrategy::Performance;
-        std::unique_ptr<GraphExecutor> executor;  // In-process executor (pure-DSP / callback tests)
+        PluginProcessCallback       pluginCallback;    ///< Retained for live in-process swaps
+        std::shared_ptr<std::mutex> mutationMutex;     ///< Serializes live topology mutations per graph
+        std::unique_ptr<GraphExecutor> executor;       // In-process executor (pure-DSP / callback tests)
         SliceResult                 sliceResult;
-        std::string                 audioShmName; // External SHM audio ring name (out-of-process)
+        std::string                 shmPrefix;         // Compact SHM prefix for this activation
+        uint32_t                    nextBridgeIndex = 0; // Monotonic bridge index across live swaps
+        uint32_t                    nextSliceSeq = 0;  // Monotonic slice label suffix
+        std::string                 audioShmName;      // External SHM audio ring name (out-of-process)
         std::unique_ptr<rps::audio::SharedAudioRing> audioRing;  // External I/O ring
         std::vector<std::shared_ptr<ProcessSlice>> slices;       // Child rps-pluginhost processes
+        std::unordered_map<std::string, std::shared_ptr<ProcessSlice>> slicesByKey;
+        std::unordered_map<std::string, std::string> sliceJsonByKey;
         std::unordered_map<std::string, size_t> nodeToSlice;     // nodeId -> index into slices
-        std::vector<std::unique_ptr<rps::audio::SharedAudioRing>> bridges;  // Inter-slice bridges
+        std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>> bridgeRingsByName;
     };
 
+    std::shared_ptr<std::mutex> getMutationMutex(const std::string& graphId) const;
+    void swapActiveGraphWithMutationLock(const std::string& graphId, Graph updatedGraph);
     void teardownManagedGraph(ManagedGraph& mg);
     ManagedGraph& findGraph(const std::string& graphId);
     const ManagedGraph& findGraph(const std::string& graphId) const;

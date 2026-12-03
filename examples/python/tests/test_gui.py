@@ -290,6 +290,62 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         self.assertNotIn("__pdc_0", scene.node_items)
         self.assertIn("e4", scene.edge_items)
 
+    def test_live_canvas_drop_on_wire_heal_delete_and_dormant_indicator(self) -> None:
+        scene = GraphScene()
+        graph = _sample_diamond_graph()
+        # Add an unwired/dormant gain node on the active graph
+        graph.nodes.append(
+            NodeModel(
+                node_id="dormant_fx",
+                node_type="gain",
+                input_channels=2,
+                output_channels=2,
+                input_port_count=1,
+                output_port_count=1,
+                gain_value=1.0,
+                slice_index=0,
+            )
+        )
+        scene.load_graph(graph, reset_positions=True)
+
+        # Dormant node flagged UNWIRED, wired nodes not dormant
+        self.assertTrue(scene.node_items["dormant_fx"]._dormant)
+        self.assertFalse(scene.node_items["dry_gain"]._dormant)
+        self.assertFalse(scene.node_items["in"]._dormant)
+
+        # edge_near hits e4 midpoint and normalizes expanded PDC split edges back to e4
+        mid = scene.edge_items["e4"].path().pointAtPercent(0.5)
+        self.assertEqual(scene.edge_near(mid, radius=20.0), "e4")
+        scene.set_drop_highlight_edge("e4")
+        self.assertTrue(scene.edge_items["e4"]._drop_highlighted)
+        self.assertFalse(scene.edge_items["e1"]._drop_highlighted)
+        scene.set_drop_highlight_edge(None)
+        self.assertFalse(scene.edge_items["e4"]._drop_highlighted)
+
+        scene.set_show_expanded_pdc(True)
+        pre_mid = scene.edge_items["e4__pre"].path().pointAtPercent(0.5)
+        self.assertEqual(scene.edge_near(pre_mid, radius=20.0), "e4")
+        scene.set_drop_highlight_edge("e4")
+        self.assertTrue(scene.edge_items["e4__pre"]._drop_highlighted)
+        self.assertTrue(scene.edge_items["e4__post"]._drop_highlighted)
+
+        # delete_selected_items routes heal_bypass flag cleanly
+        emitted: list[tuple[list[str], list[str], bool]] = []
+        scene.delete_requested.connect(lambda n, e, h: emitted.append((n, e, h)))
+        scene.node_items["dry_gain"].setSelected(True)
+        scene.delete_selected_items(heal_bypass=True)
+        scene.delete_selected_items(heal_bypass=False)
+        self.assertEqual(emitted, [(["dry_gain"], [], True), (["dry_gain"], [], False)])
+
+        # Workbench allows editing while graph is active (no deactivate gate)
+        win = MainWindow(ConnectionConfig(), auto_connect=False)
+        try:
+            win.graph_tab._current_graph_id = graph.graph_id
+            win.graph_tab._current_detail = graph
+            self.assertTrue(win.graph_tab._ensure_editable())
+        finally:
+            win.close()
+
     def test_main_window_and_inspector_pages(self) -> None:
         win = MainWindow(ConnectionConfig(), auto_connect=False)
         graph = _sample_diamond_graph()
@@ -943,6 +999,177 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         finally:
             win.close()
 
+    def test_node_bypass_button_hit_test_double_click_guard_and_shortcut(self) -> None:
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent, QPainter, QPixmap
+        from PySide6.QtWidgets import QGraphicsSceneMouseEvent, QStyleOptionGraphicsItem
+
+        from rps_client_gui.graph.canvas_view import GraphView
+        from rps_client_gui.widgets.inspector_dock import InspectorWidget
+
+        graph = GraphDetailModel(
+            graph_id="g_byp",
+            name="Bypass UI Test",
+            state="active",
+            strategy="performance",
+            sample_rate=48000,
+            block_size=128,
+            nodes=[
+                NodeModel(node_id="in", node_type="input", output_channels=2, output_port_count=1, slice_index=0),
+                NodeModel(
+                    node_id="wet_plugin",
+                    node_type="plugin",
+                    plugin_path="/p/ReelADT.vst3",
+                    plugin_format="vst3",
+                    plugin_name="Abbey Road Reel ADT",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=1,
+                    output_port_count=1,
+                    latency_samples=2037,
+                    cumulative_latency_samples=2037,
+                    slice_index=0,
+                ),
+                NodeModel(
+                    node_id="g1",
+                    node_type="gain",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=1,
+                    output_port_count=1,
+                    gain_value=0.5,
+                    slice_index=0,
+                ),
+                NodeModel(
+                    node_id="dly1",
+                    node_type="delay",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=1,
+                    output_port_count=1,
+                    delay_samples=16,
+                    latency_samples=16,
+                    slice_index=0,
+                ),
+                NodeModel(
+                    node_id="mix",
+                    node_type="mixer",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=2,
+                    output_port_count=1,
+                    slice_index=0,
+                ),
+                NodeModel(node_id="out", node_type="output", input_channels=2, input_port_count=1, slice_index=0),
+            ],
+            edges=[
+                EdgeModel(edge_id="e0", source_node_id="in", source_port=0, dest_node_id="wet_plugin", dest_port=0),
+                EdgeModel(edge_id="e1", source_node_id="wet_plugin", source_port=0, dest_node_id="mix", dest_port=0),
+                EdgeModel(
+                    edge_id="e2",
+                    source_node_id="in",
+                    source_port=0,
+                    dest_node_id="mix",
+                    dest_port=1,
+                    pdc_delay_samples=2037,
+                    pdc_node_id="__pdc_0",
+                ),
+                EdgeModel(edge_id="e3", source_node_id="mix", source_port=0, dest_node_id="out", dest_port=0),
+            ],
+            pdc_nodes=[
+                PdcNodeModel(
+                    pdc_node_id="__pdc_0",
+                    delay_samples=2037,
+                    source_node_id="in",
+                    source_port=0,
+                    dest_node_id="mix",
+                    dest_port=1,
+                    slice_index=0,
+                )
+            ],
+        )
+
+        scene = GraphScene()
+        scene.set_show_expanded_pdc(True)
+        scene.load_graph(graph, reset_positions=True)
+
+        # Verify bypass button availability by node type
+        for supported_id in ("wet_plugin", "g1", "dly1"):
+            item = scene.node_items[supported_id]
+            self.assertTrue(item.model.supports_bypass)
+            self.assertFalse(item._bypass_btn_rect.isEmpty(), f"{supported_id} must expose _bypass_btn_rect")
+        for unsupported_id in ("in", "mix", "out", "__pdc_0"):
+            item = scene.node_items[unsupported_id]
+            self.assertFalse(item.model.supports_bypass)
+            self.assertTrue(item._bypass_btn_rect.isEmpty(), f"{unsupported_id} must NOT expose _bypass_btn_rect")
+
+        bypass_events: list[tuple[str, bool]] = []
+        gui_events: list[str] = []
+        scene.node_bypass_toggled.connect(lambda nid, byp: bypass_events.append((nid, byp)))
+        scene.node_gui_toggled.connect(gui_events.append)
+
+        plug_item = scene.node_items["wet_plugin"]
+        byp_center = plug_item._bypass_btn_rect.center()
+
+        # Left-click inside _bypass_btn_rect emits node_bypass_toggled, NOT node_gui_toggled
+        press_ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMousePress)
+        press_ev.setButton(Qt.MouseButton.LeftButton)
+        press_ev.setPos(byp_center)
+        plug_item.mousePressEvent(press_ev)
+        self.assertEqual(bypass_events, [("wet_plugin", True)])
+        self.assertEqual(gui_events, [])
+
+        # Double-click inside _bypass_btn_rect must NEVER open native plugin GUI
+        scene.set_node_bypass_visual("wet_plugin", True)
+        dbl_ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseDoubleClick)
+        dbl_ev.setButton(Qt.MouseButton.LeftButton)
+        dbl_ev.setPos(byp_center)
+        plug_item.mouseDoubleClickEvent(dbl_ev)
+        self.assertEqual(gui_events, [])
+        self.assertEqual(bypass_events[-1], ("wet_plugin", False))
+
+        # Visual bypassed styling + offscreen paint smoke test
+        scene.set_node_bypass_visual("wet_plugin", True)
+        self.assertTrue(plug_item.model.bypassed)
+        self.assertIn("[BYPASSED]", plug_item._subtitle_text())
+        pix = QPixmap(300, 160)
+        painter = QPainter(pix)
+        try:
+            plug_item.paint(painter, QStyleOptionGraphicsItem(), None)
+        finally:
+            painter.end()
+
+        # 'B' key shortcut on GraphView toggles bypass only on selected bypassable nodes
+        view = GraphView(scene)
+        try:
+            scene.clearSelection()
+            scene.node_items["in"].setSelected(True)
+            scene.node_items["g1"].setSelected(True)
+            scene.node_items["dly1"].setSelected(True)
+            bypass_events.clear()
+            key_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_B, Qt.KeyboardModifier.NoModifier)
+            view.keyPressEvent(key_ev)
+            self.assertEqual(sorted(bypass_events), [("dly1", True), ("g1", True)])
+        finally:
+            view.close()
+
+        # Inspector bypass button syncs with node state & emits node_bypass_toggled
+        insp = InspectorWidget()
+        try:
+            insp_events: list[tuple[str, bool]] = []
+            insp.node_bypass_toggled.connect(lambda nid, byp: insp_events.append((nid, byp)))
+            insp.set_graph(graph)
+            insp.inspect_node(graph.node_map()["wet_plugin"])
+            self.assertFalse(insp.p_bypass_btn.isChecked())
+            insp.set_node_bypass_ui("wet_plugin", True)
+            self.assertTrue(insp.p_bypass_btn.isChecked())
+            self.assertEqual(insp.p_bypass_btn.text(), "Bypassed")
+            self.assertEqual(insp_events, [])  # Programmatic sync must not re-emit
+            insp.p_bypass_btn.click()
+            self.assertEqual(insp_events, [("wet_plugin", False)])
+        finally:
+            insp.close()
+
 
 class TestLiveGrpcTelemetryE2E(unittest.TestCase):
     @classmethod
@@ -1121,6 +1348,185 @@ class TestLiveGrpcTelemetryE2E(unittest.TestCase):
             aot_missing_plug = client.set_plugin_gui_always_on_top("/nonexistent.vst3", True)
             self.assertFalse(aot_missing_plug.success)
 
+            client.destroy_graph(gid)
+
+    def test_live_server_active_graph_topology_editing(self) -> None:
+        server_bin = find_server_bin()
+        if not server_bin:
+            self.skipTest("rps-server binary not found")
+
+        port = 50278
+        bs, ch = 64, 2
+        with (
+            ServerManager(server_bin=server_bin, port=port, db=None) as mgr,
+            RpsClient(mgr.uds_address) as client,
+        ):
+            cg = client.create_graph(sample_rate=48000, block_size=bs, name="Live Edit E2E")
+            gid = cg.graph_id
+            stereo = rps_pb2.ChannelLayoutMsg(format="stereo", channel_count=ch)
+
+            client.add_node(gid, "in", "input", io_layout=stereo)
+            client.add_node(gid, "out", "output", io_layout=stereo)
+            e_direct = client.connect_nodes(gid, "in", 0, "out", 0).edge_id
+
+            act = client.activate_graph(gid, strategy="default")
+            self.assertTrue(act.success, act.error)
+
+            def _measure_steady_amplitude() -> float:
+                ones = array.array("f", [1.0] * (bs * ch)).tobytes()
+
+                def _gen():
+                    for _ in range(4):
+                        yield ones
+
+                last_chunk = array.array("f")
+                for blk in client.stream_graph_audio(gid, _gen(), audio_device=""):
+                    chunk = array.array("f")
+                    chunk.frombytes(blk.audio_data)
+                    last_chunk = chunk
+                self.assertGreater(len(last_chunk), 0)
+                return float(last_chunk[-ch])
+
+            # 1. Baseline pass-through: 1.0
+            self.assertAlmostEqual(_measure_steady_amplitude(), 1.0, places=3)
+
+            # 2. Live inline splice gain_a (0.5, slice_hint="sA") onto in -> out
+            ins_a = client.insert_node_on_edge(
+                gid, "gain_a", "gain", e_direct,
+                gain_layout=stereo, gain_value=0.5, slice_hint="sA",
+            )
+            self.assertTrue(ins_a.success, ins_a.error)
+            self.assertAlmostEqual(_measure_steady_amplitude(), 0.5, places=3)
+
+            # Capture slice sA PID
+            d1 = GraphDetailModel.from_proto(client.get_graph_detail(gid))
+            self.assertEqual(d1.state, "active")
+            self.assertEqual(len(d1.slices), 1)
+            pid_a = d1.slices[0].pid
+            self.assertGreater(pid_a, 0)
+
+            # 3. Live inline splice gain_b (0.5, slice_hint="sB") -> expands to 2 slices!
+            ins_b = client.insert_node_on_edge(
+                gid, "gain_b", "gain", ins_a.out_edge_id,
+                gain_layout=stereo, gain_value=0.5, slice_hint="sB",
+            )
+            self.assertTrue(ins_b.success, ins_b.error)
+            d2 = GraphDetailModel.from_proto(client.get_graph_detail(gid))
+            self.assertEqual(d2.state, "active")
+            self.assertEqual(len(d2.slices), 2)
+            s_idx_a = d2.node_map()["gain_a"].slice_index
+            self.assertEqual(d2.slices[s_idx_a].pid, pid_a)  # Untouched sliceA kept exact PID!
+            self.assertAlmostEqual(_measure_steady_amplitude(), 0.25, places=3)
+
+            # 4. Live add dormant gain_c (0.5, slice_hint="sB"), then re-patch via replace_existing
+            client.add_node(gid, "gain_c", "gain", gain_layout=stereo, gain_value=0.5, slice_hint="sB")
+            self.assertAlmostEqual(_measure_steady_amplitude(), 0.25, places=3)
+            client.connect_nodes(gid, "gain_b", 0, "gain_c", 0)
+            client.connect_nodes(gid, "gain_c", 0, "out", 0, replace_existing=True)
+            self.assertAlmostEqual(_measure_steady_amplitude(), 0.125, places=3)
+
+            # 5. Cycle attempt is rejected cleanly without disturbing audio
+            import grpc
+
+            with self.assertRaises(grpc.RpcError):
+                client.connect_nodes(gid, "gain_c", 0, "gain_a", 0, replace_existing=True)
+            self.assertAlmostEqual(_measure_steady_amplitude(), 0.125, places=3)
+
+            # 6. Live heal-remove gain_b -> gain_a -> gain_c -> out (amplitude returns to 0.25)
+            client.remove_node(gid, "gain_b", heal_bypass=True)
+            self.assertAlmostEqual(_measure_steady_amplitude(), 0.25, places=3)
+
+            client.destroy_graph(gid)
+
+    def test_live_server_node_bypass_and_persistence(self) -> None:
+        server_bin = find_server_bin()
+        if not server_bin:
+            self.skipTest("rps-server binary not found")
+
+        port = 50280
+        bs, ch = 64, 2
+        with (
+            ServerManager(server_bin=server_bin, port=port, db=None) as mgr,
+            RpsClient(mgr.uds_address) as client,
+        ):
+            cg = client.create_graph(sample_rate=48000, block_size=bs, name="Live Bypass E2E")
+            gid = cg.graph_id
+            stereo = rps_pb2.ChannelLayoutMsg(format="stereo", channel_count=ch)
+
+            client.add_node(gid, "in", "input", io_layout=stereo)
+            client.add_node(gid, "gain", "gain", gain_layout=stereo, gain_value=0.5)
+            client.add_node(gid, "dly", "delay", delay_layout=stereo, delay_samples=16)
+            client.add_node(gid, "out", "output", io_layout=stereo)
+            client.connect_nodes(gid, "in", 0, "gain", 0)
+            client.connect_nodes(gid, "gain", 0, "dly", 0)
+            client.connect_nodes(gid, "dly", 0, "out", 0)
+
+            act = client.activate_graph(gid, strategy="performance")
+            self.assertTrue(act.success, act.error)
+
+            initial_detail = GraphDetailModel.from_proto(client.get_graph_detail(gid))
+            initial_pid = initial_detail.slices[0].pid
+            self.assertGreater(initial_pid, 0)
+
+            def _measure_impulse(target_gid: str) -> array.array:
+                zero = array.array("f", [0.0] * (bs * ch)).tobytes()
+                imp = array.array("f", [0.0] * (bs * ch))
+                imp[4 * ch] = 1.0
+                imp[4 * ch + 1] = 1.0
+                imp_bytes = imp.tobytes()
+
+                def _gen():
+                    yield zero
+                    yield zero
+                    yield imp_bytes
+
+                last = array.array("f")
+                for blk in client.stream_graph_audio(target_gid, _gen(), audio_device=""):
+                    chunk = array.array("f")
+                    chunk.frombytes(blk.audio_data)
+                    last = chunk
+                return last
+
+            # Active: impulse arrives delayed by 16 samples (frame 20) scaled by 0.5
+            out_active = _measure_impulse(gid)
+            self.assertAlmostEqual(out_active[4 * ch], 0.0, places=3)
+            self.assertAlmostEqual(out_active[20 * ch], 0.5, places=3)
+
+            # Live bypass GainNode -> amplitude jumps to 1.0, delay still 16, same PID
+            resp_g = client.set_node_bypass(gid, "gain", True)
+            self.assertTrue(resp_g.success, resp_g.error)
+            out_byp_gain = _measure_impulse(gid)
+            self.assertAlmostEqual(out_byp_gain[20 * ch], 1.0, places=3)
+            d_after_g = GraphDetailModel.from_proto(client.get_graph_detail(gid))
+            self.assertEqual(d_after_g.slices[0].pid, initial_pid)
+            self.assertTrue(d_after_g.node_map()["gain"].bypassed)
+            self.assertTrue(d_after_g.node_map()["gain"].gain_bypass)
+            self.assertFalse(d_after_g.node_map()["dly"].bypassed)
+
+            # Live bypass DelayNode -> impulse arrives immediately at frame 4 with amplitude 1.0!
+            resp_d = client.set_node_bypass(gid, "dly", True)
+            self.assertTrue(resp_d.success, resp_d.error)
+            out_byp_both = _measure_impulse(gid)
+            self.assertAlmostEqual(out_byp_both[4 * ch], 1.0, places=3)
+            self.assertAlmostEqual(out_byp_both[20 * ch], 0.0, places=3)
+
+            # Rejecting bypass on unsupported Input node fails gracefully
+            resp_bad = client.set_node_bypass(gid, "in", True)
+            self.assertFalse(resp_bad.success)
+
+            # Persistence: SaveGraph -> LoadGraph preserves bypassed=True on both nodes
+            saved = client.save_graph(gid)
+            self.assertTrue(saved.success, saved.error)
+            loaded = client.load_graph(graph_json=saved.graph_json, activate=True, strategy="performance")
+            self.assertTrue(loaded.success, loaded.error)
+            d_loaded = GraphDetailModel.from_proto(client.get_graph_detail(loaded.graph_id))
+            self.assertTrue(d_loaded.node_map()["gain"].bypassed)
+            self.assertTrue(d_loaded.node_map()["dly"].bypassed)
+            out_restored = _measure_impulse(loaded.graph_id)
+            self.assertAlmostEqual(out_restored[4 * ch], 1.0, places=3)
+            self.assertAlmostEqual(out_restored[20 * ch], 0.0, places=3)
+
+            client.destroy_graph(loaded.graph_id)
             client.destroy_graph(gid)
 
 

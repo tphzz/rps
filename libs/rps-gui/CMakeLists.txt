@@ -26,3 +26,19 @@ target_link_libraries(rps-gui
         rps_warnings
         $<$<PLATFORM_ID:Linux>:X11::X11>
 )
+
+if(RPS_BUILD_COORDINATOR_TESTS)
+    add_executable(rps-gui-tests
+        tests/ToolbarLayoutTest.cpp
+    )
+    target_include_directories(rps-gui-tests
+        PRIVATE
+            include
+    )
+    target_link_libraries(rps-gui-tests
+        PRIVATE
+            rps_warnings
+    )
+    add_test(NAME rps-gui-tests COMMAND rps-gui-tests)
+    set_tests_properties(rps-gui-tests PROPERTIES TIMEOUT 60)
+endif()

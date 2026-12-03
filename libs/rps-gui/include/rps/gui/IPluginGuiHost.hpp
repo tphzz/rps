@@ -99,6 +99,10 @@ public:
     /// Safe to call from any thread; applied on the GUI main thread.
     virtual void setAlwaysOnTop(bool /*onTop*/) {}
 
+    /// Post a task to run on the GUI main thread while runEventLoop() is active.
+    /// Returns false if unsupported or if the GUI event loop is closing/closed.
+    virtual bool postMainThreadTask(std::function<void()> /*task*/) { return false; }
+
     /// Tear down the GUI window and plugin GUI extensions, but keep the plugin loaded.
     /// Called when returning from GUI mode to headless mode.
     virtual void destroyGui() {}
@@ -135,6 +139,9 @@ public:
     /// Set toolbar button callbacks (bypass, delta, etc.).
     /// Default no-op. Override in hosts that use SdlWindow's toolbar.
     virtual void setToolbarCallbacks(const ToolbarCallbacks& /*cb*/) {}
+
+    /// Synchronize toolbar bypass toggle visual state from any thread.
+    virtual void setBypassState(bool /*bypassed*/) {}
 
     // -----------------------------------------------------------------------
     // Audio processing interface (Phase 1)

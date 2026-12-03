@@ -240,3 +240,67 @@ TEST(GraphSlicer_CyclicSliceHints_Detected) {
     ASSERT_EQ(result.slices.size(), static_cast<size_t>(2));
     ASSERT_TRUE(result.hasSliceCycle());
 }
+
+TEST(GraphSlicer_StableSliceKeysAndBridgeReuse) {
+    // in -> plugA -> plugB -> out (CrashIsolation)
+    auto g = makeTwoPluginChain();
+    uint32_t nextIdx = 0;
+    auto r1 = sliceGraph(g, SlicingStrategy::CrashIsolation, "g0_abcde", {}, &nextIdx);
+    ASSERT_EQ(r1.slices.size(), static_cast<size_t>(2));
+    ASSERT_EQ(r1.sliceKeys.size(), static_cast<size_t>(2));
+    ASSERT_EQ(r1.sliceKeys[0], std::string("plugin:plugA"));
+    ASSERT_EQ(r1.sliceKeys[1], std::string("plugin:plugB"));
+    ASSERT_EQ(r1.bridges.size(), static_cast<size_t>(1));
+    ASSERT_EQ(r1.bridges[0].shmName, std::string("g0_abcde_b0"));
+    ASSERT_EQ(nextIdx, 1u);
+
+    // Add plugC after plugB: in -> plugA -> plugB -> plugC -> out
+    // Bridge plugA->plugB MUST reuse "g0_abcde_b0", while plugB->plugC gets "g0_abcde_b1"
+    std::unordered_map<std::string, std::string> reuse;
+    for (const auto& b : r1.bridges) {
+        reuse[b.logicalKey()] = b.shmName;
+    }
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    g.addNode(createPluginNode("plugC", {"/path/c.vst3", "vst3"}, stereo));
+    // Rewire plugB -> plugC -> out
+    for (const auto& e : g.edges()) {
+        if (e.sourceNodeId == "plugB" && e.destNodeId == "out") {
+            g.removeEdge(e.id);
+            break;
+        }
+    }
+    g.addEdge("plugB", 0, "plugC", 0);
+    g.addEdge("plugC", 0, "out", 0);
+
+    auto r2 = sliceGraph(g, SlicingStrategy::CrashIsolation, "g0_abcde", reuse, &nextIdx);
+    ASSERT_EQ(r2.slices.size(), static_cast<size_t>(3));
+    ASSERT_EQ(r2.sliceKeys[0], std::string("plugin:plugA"));
+    ASSERT_EQ(r2.sliceKeys[1], std::string("plugin:plugB"));
+    ASSERT_EQ(r2.sliceKeys[2], std::string("plugin:plugC"));
+    ASSERT_EQ(r2.bridges.size(), static_cast<size_t>(2));
+    ASSERT_EQ(r2.bridges[0].shmName, std::string("g0_abcde_b0")); // Reused!
+    ASSERT_EQ(r2.bridges[1].shmName, std::string("g0_abcde_b1")); // Monotonic new!
+    ASSERT_EQ(nextIdx, 2u);
+}
+
+TEST(GraphSlicer_DisconnectedOutputColocatesWithInput) {
+    // Dormant plugA (slice 0) + wired in -> plugB (slice 1), disconnected out
+    Graph g({48000, 128});
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    g.addNode(createInputNode("in", {stereo, ""}));
+    g.addNode(createPluginNode("plugA", {"/path/a.vst3", "vst3"}, stereo));
+    g.addNode(createPluginNode("plugB", {"/path/b.vst3", "vst3"}, stereo));
+    g.addNode(createOutputNode("out", {stereo, ""}));
+    g.addEdge("in", 0, "plugB", 0);
+
+    auto res = sliceGraph(g, SlicingStrategy::CrashIsolation);
+    ASSERT_EQ(res.slices.size(), static_cast<size_t>(2));
+    // Whichever slice owns "in" must also own disconnected "out"
+    size_t inSlice = 99, outSlice = 99;
+    for (size_t i = 0; i < res.slices.size(); ++i) {
+        if (res.slices[i].findNode("in")) inSlice = i;
+        if (res.slices[i].findNode("out")) outSlice = i;
+    }
+    ASSERT_TRUE(inSlice < 2);
+    ASSERT_EQ(inSlice, outSlice);
+}

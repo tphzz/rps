@@ -46,6 +46,29 @@ std::optional<NodeType> nodeTypeFromString(std::string_view name) {
     return std::nullopt;
 }
 
+bool nodeSupportsBypass(const GraphNode& node) {
+    if (node.id.starts_with("__pdc_")) {
+        return false;
+    }
+    if (node.inputPorts.size() != 1 || node.outputPorts.size() != 1) {
+        return false;
+    }
+    const uint32_t inCh = node.inputPorts[0].layout.effectiveChannelCount();
+    const uint32_t outCh = node.outputPorts[0].layout.effectiveChannelCount();
+    if (inCh == 0 || inCh != outCh) {
+        return false;
+    }
+    switch (node.type) {
+        case NodeType::Plugin:
+        case NodeType::Gain:
+        case NodeType::Delay:
+        case NodeType::ChannelRouter:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Factory functions
 // ---------------------------------------------------------------------------
@@ -161,6 +184,7 @@ GraphNode createGainNode(const std::string& id, const GainNodeConfig& config) {
     node.id = id;
     node.type = NodeType::Gain;
     node.gainConfig = config;
+    node.bypassed = config.bypass;
     node.inputPorts.push_back(makePort(0, PortDirection::Input, config.layout));
     node.outputPorts.push_back(makePort(0, PortDirection::Output, config.layout));
     return node;

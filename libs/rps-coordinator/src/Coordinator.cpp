@@ -1,4 +1,5 @@
 #include <rps/coordinator/Coordinator.hpp>
+#include <rps/coordinator/ChannelFormat.hpp>
 #include <rps/coordinator/GraphSerializer.hpp>
 #include <rps/coordinator/LatencyCalculator.hpp>
 #include <rps/coordinator/PdcInserter.hpp>
@@ -20,27 +21,29 @@
 
 #include <algorithm>
 #include <format>
+#include <future>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace rps::coordinator {
 
 namespace {
 
 /// Build a compact, collision-resistant SHM prefix so POSIX semaphore names
-/// ("/rps-audio-<prefix>_io-output", "/rps-audio-<prefix>_b0-output") stay
-/// within macOS's 31-character PSEMNAMLEN limit.
+/// ("/rps-audio-<prefix>_io-output", "/rps-audio-<prefix>_b999-output") stay
+/// within macOS's 31-character PSEMNAMLEN limit across live-swap bridge generations.
 std::string makeCompactShmPrefix(const std::string& graphId) {
     auto u = boost::uuids::random_generator()();
-    uint32_t rand24 = (static_cast<uint32_t>(u.data[0]) << 16)
-                    | (static_cast<uint32_t>(u.data[1]) << 8)
-                    | static_cast<uint32_t>(u.data[2]);
+    uint32_t rand20 = ((static_cast<uint32_t>(u.data[0]) << 12)
+                     | (static_cast<uint32_t>(u.data[1]) << 4)
+                     | (static_cast<uint32_t>(u.data[2]) >> 4)) & 0xFFFFFu;
     std::string shortId = graphId;
     if (shortId.starts_with("graph_")) {
         shortId = "g" + shortId.substr(6);
     } else if (shortId.size() > 4) {
         shortId.resize(4);
     }
-    return std::format("{}_{:06x}", shortId, rand24);
+    return std::format("{}_{:05x}", shortId, rand20);
 }
 
 /// Stamp the external I/O SHM name onto Input/Output nodes that have no explicit shmName.
@@ -61,11 +64,237 @@ void stampExternalIoShm(Graph& slice, const std::string& ioShmName) {
     }
 }
 
+/// Identify which slice keys own the external inputRing and outputRing for @p ioShmName.
+std::pair<std::string, std::string> findExternalIoOwners(
+    const SliceResult& sr, const std::string& ioShmName) {
+    std::string inputOwner;
+    std::string outputOwner;
+    for (size_t i = 0; i < sr.slices.size() && i < sr.sliceKeys.size(); ++i) {
+        const auto& slice = sr.slices[i];
+        const auto& key = sr.sliceKeys[i];
+        for (const auto& [_, node] : slice.nodes()) {
+            if (node.type == NodeType::Input && node.inputConfig &&
+                (node.inputConfig->shmName.empty() || node.inputConfig->shmName == ioShmName)) {
+                if (inputOwner.empty()) inputOwner = key;
+            } else if (node.type == NodeType::Output && node.outputConfig &&
+                       (node.outputConfig->shmName.empty() || node.outputConfig->shmName == ioShmName)) {
+                if (outputOwner.empty()) outputOwner = key;
+            }
+        }
+    }
+    return {std::move(inputOwner), std::move(outputOwner)};
+}
+
+/// Build a dormant seed subgraph containing only non-endpoint nodes (e.g. PluginNodes)
+/// so a newly spawned worker can load plugins off-RT without touching external I/O rings yet.
+std::optional<Graph> makeDormantSeedGraph(const Graph& slice) {
+    Graph seed(slice.config());
+    for (const auto& [_, node] : slice.nodes()) {
+        if (node.type == NodeType::Input || node.type == NodeType::Output ||
+            node.type == NodeType::SidechainInput ||
+            node.type == NodeType::Send || node.type == NodeType::Receive) {
+            continue;
+        }
+        seed.addNode(node);
+    }
+    if (seed.nodeCount() == 0) {
+        return std::nullopt;
+    }
+    return seed;
+}
+
+/// Build a temporary copy of @p slice with external OutputNodes stripped (used only for
+/// mutual Input<->Output SPSC handoffs between two surviving slices).
+std::optional<Graph> makeOutputStrippedGraph(const Graph& slice, const std::string& ioShmName) {
+    Graph copy = slice;
+    std::vector<std::string> toRemove;
+    for (const auto& [id, node] : copy.nodes()) {
+        if (node.type == NodeType::Output && node.outputConfig &&
+            (node.outputConfig->shmName.empty() || node.outputConfig->shmName == ioShmName)) {
+            toRemove.push_back(id);
+        }
+    }
+    for (const auto& id : toRemove) {
+        copy.removeNode(id);
+    }
+    if (copy.nodeCount() == 0) {
+        return std::nullopt;
+    }
+    return copy;
+}
+
+std::string sendSwapToSlice(const std::shared_ptr<ProcessSlice>& slice,
+                            const std::string& sliceJson) {
+    if (!slice) {
+        return "target slice process is null";
+    }
+    rps::host::HostCommand cmd;
+    cmd.mutable_swap_graph()->set_graph_json(sliceJson);
+    auto reply = slice->sendRequest(std::move(cmd), 15000);
+    if (!reply || !reply->has_swap_graph_result() || !reply->swap_graph_result().success()) {
+        return (reply && reply->has_swap_graph_result())
+            ? reply->swap_graph_result().error()
+            : "worker did not respond to swap request";
+    }
+    return {};
+}
+
+void applyRemoveNode(Graph& g, const std::string& nodeId, bool healBypass) {
+    if (!g.findNode(nodeId)) {
+        throw std::invalid_argument(std::format("Node '{}' not found in graph", nodeId));
+    }
+
+    if (healBypass) {
+        auto inEdges = g.edgesTo(nodeId);
+        auto outEdges = g.edgesFrom(nodeId);
+        if (inEdges.size() == 1 && !outEdges.empty()) {
+            Edge inCopy = *inEdges[0];
+            std::vector<Edge> outCopies;
+            outCopies.reserve(outEdges.size());
+            for (const auto* oe : outEdges) {
+                outCopies.push_back(*oe);
+            }
+
+            std::optional<ChannelLayout> srcLayout;
+            if (const auto* srcNode = g.findNode(inCopy.sourceNodeId);
+                srcNode && inCopy.sourcePort < srcNode->outputPorts.size()) {
+                srcLayout = srcNode->outputPorts[inCopy.sourcePort].layout;
+            }
+
+            g.removeNode(nodeId);
+
+            for (const auto& oe : outCopies) {
+                if (inCopy.sourceNodeId == oe.destNodeId) continue; // Avoid self-loop
+                const auto* dstNode = g.findNode(oe.destNodeId);
+                if (!dstNode || oe.destPort >= dstNode->inputPorts.size()) continue;
+                if (srcLayout && !areLayoutsCompatible(*srcLayout, dstNode->inputPorts[oe.destPort].layout)) {
+                    continue;
+                }
+                // Skip if dest port already has another incoming edge
+                bool destOccupied = false;
+                for (const auto* existing : g.edgesTo(oe.destNodeId)) {
+                    if (existing->destPort == oe.destPort) {
+                        destOccupied = true;
+                        break;
+                    }
+                }
+                if (!destOccupied) {
+                    g.addEdge(inCopy.sourceNodeId, inCopy.sourcePort, oe.destNodeId, oe.destPort);
+                }
+            }
+            return;
+        }
+    }
+
+    g.removeNode(nodeId);
+}
+
+std::string applyConnectNodes(Graph& g,
+                              const std::string& sourceNodeId, uint32_t sourcePort,
+                              const std::string& destNodeId, uint32_t destPort,
+                              bool replaceExisting) {
+    const auto* src = g.findNode(sourceNodeId);
+    if (!src) {
+        throw std::invalid_argument(std::format("Source node '{}' not found", sourceNodeId));
+    }
+    const auto* dst = g.findNode(destNodeId);
+    if (!dst) {
+        throw std::invalid_argument(std::format("Destination node '{}' not found", destNodeId));
+    }
+    if (sourcePort >= src->outputPorts.size()) {
+        throw std::invalid_argument(
+            std::format("Source node '{}' has no output port {}", sourceNodeId, sourcePort));
+    }
+    if (destPort >= dst->inputPorts.size()) {
+        throw std::invalid_argument(
+            std::format("Destination node '{}' has no input port {}", destNodeId, destPort));
+    }
+
+    if (replaceExisting) {
+        const auto& srcLayout = src->outputPorts[sourcePort].layout;
+        const auto& dstLayout = dst->inputPorts[destPort].layout;
+        if (!areLayoutsCompatible(srcLayout, dstLayout)) {
+            throw std::invalid_argument(std::format(
+                "Channel mismatch: {}→{} ({}ch → {}ch)",
+                sourceNodeId, destNodeId,
+                srcLayout.effectiveChannelCount(), dstLayout.effectiveChannelCount()));
+        }
+        std::vector<std::string> toRemove;
+        for (const auto* e : g.edgesTo(destNodeId)) {
+            if (e->destPort == destPort) {
+                toRemove.push_back(e->id);
+            }
+        }
+        for (const auto& eid : toRemove) {
+            g.removeEdge(eid);
+        }
+    }
+
+    return g.addEdge(sourceNodeId, sourcePort, destNodeId, destPort);
+}
+
+Coordinator::InsertOnEdgeResult applyInsertNodeOnEdge(
+    Graph& g,
+    GraphNode node,
+    const std::string& edgeId,
+    uint32_t nodeInputPort,
+    uint32_t nodeOutputPort) {
+
+    auto edgeIt = std::ranges::find_if(g.edges(), [&](const Edge& e) { return e.id == edgeId; });
+    if (edgeIt == g.edges().end()) {
+        throw std::invalid_argument(std::format("Edge '{}' not found in graph", edgeId));
+    }
+    Edge targetEdge = *edgeIt; // Copy before mutating g.edges()
+
+    if (nodeInputPort >= node.inputPorts.size()) {
+        throw std::invalid_argument(
+            std::format("Inserted node '{}' has no input port {}", node.id, nodeInputPort));
+    }
+    if (nodeOutputPort >= node.outputPorts.size()) {
+        throw std::invalid_argument(
+            std::format("Inserted node '{}' has no output port {}", node.id, nodeOutputPort));
+    }
+
+    const auto* src = g.findNode(targetEdge.sourceNodeId);
+    const auto* dst = g.findNode(targetEdge.destNodeId);
+    if (!src || !dst) {
+        throw std::invalid_argument(std::format("Endpoints of edge '{}' not found", edgeId));
+    }
+
+    const auto& srcLayout = src->outputPorts[targetEdge.sourcePort].layout;
+    const auto& nodeInLayout = node.inputPorts[nodeInputPort].layout;
+    if (!areLayoutsCompatible(srcLayout, nodeInLayout)) {
+        throw std::invalid_argument(std::format(
+            "Channel mismatch into '{}': {}ch → {}ch",
+            node.id, srcLayout.effectiveChannelCount(), nodeInLayout.effectiveChannelCount()));
+    }
+    const auto& nodeOutLayout = node.outputPorts[nodeOutputPort].layout;
+    const auto& dstLayout = dst->inputPorts[targetEdge.destPort].layout;
+    if (!areLayoutsCompatible(nodeOutLayout, dstLayout)) {
+        throw std::invalid_argument(std::format(
+            "Channel mismatch out of '{}': {}ch → {}ch",
+            node.id, nodeOutLayout.effectiveChannelCount(), dstLayout.effectiveChannelCount()));
+    }
+
+    std::string nodeId = node.id;
+    g.addNode(std::move(node));
+    g.removeEdge(targetEdge.id);
+    std::string inEdgeId = g.addEdge(targetEdge.sourceNodeId, targetEdge.sourcePort, nodeId, nodeInputPort);
+    std::string outEdgeId = g.addEdge(nodeId, nodeOutputPort, targetEdge.destNodeId, targetEdge.destPort);
+    return {std::move(nodeId), std::move(inEdgeId), std::move(outEdgeId)};
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+std::shared_ptr<std::mutex> Coordinator::getMutationMutex(const std::string& graphId) const {
+    std::lock_guard lock(m_mutex);
+    const auto& mg = findGraph(graphId);
+    return mg.mutationMutex;
+}
 
 Coordinator::ManagedGraph& Coordinator::findGraph(const std::string& graphId) {
     auto it = m_graphs.find(graphId);
@@ -85,10 +314,13 @@ const Coordinator::ManagedGraph& Coordinator::findGraph(const std::string& graph
 
 void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
     mg.executor.reset();
+    mg.pluginCallback = nullptr;
     for (auto& slice : mg.slices) {
         if (slice) slice->terminate();
     }
     mg.slices.clear();
+    mg.slicesByKey.clear();
+    mg.sliceJsonByKey.clear();
     mg.nodeToSlice.clear();
 
     mg.audioRing.reset();
@@ -97,14 +329,22 @@ void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
         mg.audioShmName.clear();
     }
 
-    auto bridges = std::move(mg.sliceResult.bridges);
-    mg.bridges.clear();
-    for (const auto& bridge : bridges) {
-        if (!bridge.shmName.empty()) {
-            rps::audio::SharedAudioRing::remove(bridge.shmName);
-        }
+    std::unordered_set<std::string> bridgeNames;
+    for (const auto& [name, _] : mg.bridgeRingsByName) {
+        if (!name.empty()) bridgeNames.insert(name);
     }
+    for (const auto& bridge : mg.sliceResult.bridges) {
+        if (!bridge.shmName.empty()) bridgeNames.insert(bridge.shmName);
+    }
+    mg.bridgeRingsByName.clear();
+    for (const auto& shmName : bridgeNames) {
+        rps::audio::SharedAudioRing::remove(shmName);
+    }
+
     mg.sliceResult = {};
+    mg.shmPrefix.clear();
+    mg.nextBridgeIndex = 0;
+    mg.nextSliceSeq = 0;
     mg.state = GraphState::Inactive;
 }
 
@@ -128,6 +368,7 @@ std::string Coordinator::createGraph(const Graph::Config& config) {
 
     ManagedGraph mg;
     mg.graph = Graph(config);
+    mg.mutationMutex = std::make_shared<std::mutex>();
     m_graphs.emplace(id, std::move(mg));
 
     spdlog::info("Coordinator: created graph '{}'", id);
@@ -135,6 +376,8 @@ std::string Coordinator::createGraph(const Graph::Config& config) {
 }
 
 void Coordinator::destroyGraph(const std::string& graphId) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
     std::lock_guard lock(m_mutex);
     auto it = m_graphs.find(graphId);
     if (it == m_graphs.end()) {
@@ -157,59 +400,129 @@ void Coordinator::setGraphName(const std::string& graphId, const std::string& na
 }
 
 // ---------------------------------------------------------------------------
-// Node management
+// Node management (inactive or live active)
 // ---------------------------------------------------------------------------
 
 std::string Coordinator::addNode(const std::string& graphId, GraphNode node) {
-    std::lock_guard lock(m_mutex);
-    auto& mg = findGraph(graphId);
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
 
-    if (mg.state == GraphState::Active) {
-        throw std::runtime_error("Cannot add nodes to an active graph");
+    Graph candidate;
+    bool isActive = false;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        if (mg.state == GraphState::Inactive) {
+            std::string nodeId = node.id;
+            mg.graph.addNode(std::move(node));
+            return nodeId;
+        }
+        isActive = true;
+        candidate = mg.graph;
     }
 
+    (void)isActive;
     std::string nodeId = node.id;
-    mg.graph.addNode(std::move(node));
+    candidate.addNode(std::move(node));
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
     return nodeId;
 }
 
-void Coordinator::removeNode(const std::string& graphId, const std::string& nodeId) {
-    std::lock_guard lock(m_mutex);
-    auto& mg = findGraph(graphId);
+void Coordinator::removeNode(const std::string& graphId, const std::string& nodeId, bool healBypass) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
 
-    if (mg.state == GraphState::Active) {
-        throw std::runtime_error("Cannot remove nodes from an active graph");
+    Graph candidate;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        if (mg.state == GraphState::Inactive) {
+            Graph copy = mg.graph;
+            applyRemoveNode(copy, nodeId, healBypass);
+            mg.graph = std::move(copy);
+            return;
+        }
+        candidate = mg.graph;
     }
 
-    mg.graph.removeNode(nodeId);
+    applyRemoveNode(candidate, nodeId, healBypass);
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
 }
 
 // ---------------------------------------------------------------------------
-// Edge management
+// Edge management (inactive or live active)
 // ---------------------------------------------------------------------------
 
 std::string Coordinator::connectNodes(const std::string& graphId,
                                        const std::string& sourceNodeId, uint32_t sourcePort,
-                                       const std::string& destNodeId, uint32_t destPort) {
-    std::lock_guard lock(m_mutex);
-    auto& mg = findGraph(graphId);
+                                       const std::string& destNodeId, uint32_t destPort,
+                                       bool replaceExisting) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
 
-    if (mg.state == GraphState::Active) {
-        throw std::runtime_error("Cannot connect nodes in an active graph");
+    Graph candidate;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        if (mg.state == GraphState::Inactive) {
+            Graph copy = mg.graph;
+            auto edgeId = applyConnectNodes(copy, sourceNodeId, sourcePort, destNodeId, destPort, replaceExisting);
+            mg.graph = std::move(copy);
+            return edgeId;
+        }
+        candidate = mg.graph;
     }
 
-    return mg.graph.addEdge(sourceNodeId, sourcePort, destNodeId, destPort);
+    auto edgeId = applyConnectNodes(candidate, sourceNodeId, sourcePort, destNodeId, destPort, replaceExisting);
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
+    return edgeId;
 }
 
 void Coordinator::disconnectNodes(const std::string& graphId, const std::string& edgeId) {
-    std::lock_guard lock(m_mutex);
-    auto& mg = findGraph(graphId);
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
 
-    if (mg.state == GraphState::Active) {
-        throw std::runtime_error("Cannot disconnect nodes in an active graph");
+    Graph candidate;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        if (mg.state == GraphState::Inactive) {
+            mg.graph.removeEdge(edgeId);
+            return;
+        }
+        candidate = mg.graph;
     }
 
-    mg.graph.removeEdge(edgeId);
+    candidate.removeEdge(edgeId);
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
+}
+
+Coordinator::InsertOnEdgeResult Coordinator::insertNodeOnEdge(
+    const std::string& graphId,
+    GraphNode node,
+    const std::string& edgeId,
+    uint32_t nodeInputPort,
+    uint32_t nodeOutputPort) {
+
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
+
+    Graph candidate;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        if (mg.state == GraphState::Inactive) {
+            Graph copy = mg.graph;
+            auto res = applyInsertNodeOnEdge(copy, std::move(node), edgeId, nodeInputPort, nodeOutputPort);
+            mg.graph = std::move(copy);
+            return res;
+        }
+        candidate = mg.graph;
+    }
+
+    auto res = applyInsertNodeOnEdge(candidate, std::move(node), edgeId, nodeInputPort, nodeOutputPort);
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
+    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +538,8 @@ ValidationResult Coordinator::validateGraph(const std::string& graphId) {
 void Coordinator::activateGraph(const std::string& graphId,
                                  SlicingStrategy strategy,
                                  PluginProcessCallback pluginCallback) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
     std::lock_guard lock(m_mutex);
     auto& mg = findGraph(graphId);
 
@@ -232,8 +547,8 @@ void Coordinator::activateGraph(const std::string& graphId,
         throw std::runtime_error("Graph is already active");
     }
 
-    // Validate first
-    auto validation = mg.graph.validate();
+    // Validate with Live mode (permits dormant/unwired nodes ready for live patching)
+    auto validation = mg.graph.validate(ValidationMode::Live);
     if (!validation.valid) {
         std::string errors;
         for (const auto& e : validation.errors) {
@@ -243,14 +558,16 @@ void Coordinator::activateGraph(const std::string& graphId,
     }
 
     mg.strategy = strategy;
+    mg.shmPrefix = makeCompactShmPrefix(graphId);
+    mg.nextBridgeIndex = 0;
+    mg.nextSliceSeq = 0;
 
-    // Generate compact unique SHM prefix for this activation
-    const auto shmPrefix = makeCompactShmPrefix(graphId);
-
-    // Slice the graph with prefix-scoped bridge names
-    mg.sliceResult = sliceGraph(mg.graph, strategy, shmPrefix);
+    // Slice the graph with prefix-scoped bridge names and monotonic bridge indices
+    mg.sliceResult = sliceGraph(mg.graph, strategy, mg.shmPrefix, {}, &mg.nextBridgeIndex);
     if (mg.sliceResult.hasSliceCycle()) {
         mg.sliceResult = {};
+        mg.shmPrefix.clear();
+        mg.nextBridgeIndex = 0;
         throw std::runtime_error(
             "Graph slicing produced a cycle between slices; check sliceHint assignments");
     }
@@ -273,68 +590,35 @@ void Coordinator::activateGraph(const std::string& graphId,
 
     const auto& config = mg.graph.config();
 
-    if (mg.sliceResult.isSingleSlice()) {
-        if (!m_hostBinaryPath.empty() && !pluginCallback) {
-            // Crash-isolated out-of-process single-slice mode: spawn rps-pluginhost
-            const auto ioShmName = std::format("{}_io", shmPrefix);
-
-            spdlog::info("Coordinator: activating graph '{}' out-of-process (single slice, shm='{}', {}ch)",
-                         graphId, ioShmName, ringChannels);
-
-            try {
-                mg.audioRing = rps::audio::SharedAudioRing::create(
-                    ioShmName, config.sampleRate, config.blockSize, ringChannels);
-                mg.audioShmName = ioShmName;
-            } catch (const std::exception& e) {
-                teardownManagedGraph(mg);
-                throw std::runtime_error(std::format(
-                    "Failed to create shared memory audio ring '{}' for graph '{}': {}",
-                    ioShmName, graphId, e.what()));
-            }
-
-            stampExternalIoShm(mg.sliceResult.slices[0], ioShmName);
-            auto graphJson = GraphSerializer::toJson(mg.sliceResult.slices[0]);
-            auto ps = std::make_shared<ProcessSlice>();
-            ps->setSliceId(std::format("{}_0", graphId));
-            if (!ps->launch(m_hostBinaryPath, graphJson, {ioShmName}, /*enableControlPlane=*/true)) {
-                auto diag = ps->recentStderrSummary();
-                teardownManagedGraph(mg);
-                if (!diag.empty()) {
-                    throw std::runtime_error(std::format(
-                        "Failed to launch rps-pluginhost for graph '{}': {}", graphId, diag));
-                }
-                throw std::runtime_error(std::format(
-                    "Failed to launch rps-pluginhost for graph '{}'", graphId));
-            }
-            for (const auto& [nid, _] : mg.sliceResult.slices[0].nodes()) {
-                mg.nodeToSlice[nid] = 0;
-            }
-            mg.slices.push_back(std::move(ps));
-        } else if (hasPlugins && !pluginCallback) {
+    if (mg.sliceResult.isSingleSlice() && (m_hostBinaryPath.empty() || pluginCallback)) {
+        if (hasPlugins && !pluginCallback) {
             mg.sliceResult = {};
+            mg.shmPrefix.clear();
+            mg.nextBridgeIndex = 0;
             throw std::runtime_error(
                 "Cannot activate graph containing plugins: host binary path not set. "
                 "Call setHostBinaryPath() first.");
-        } else {
-            // In-process mode (pure-DSP graphs or explicit plugin callback in tests)
-            spdlog::info("Coordinator: activating graph '{}' in single-slice in-process mode", graphId);
-            mg.executor = std::make_unique<GraphExecutor>();
-            mg.executor->prepare(mg.graph, std::move(pluginCallback));
         }
+        // In-process mode (pure-DSP graphs or explicit plugin callback in tests)
+        spdlog::info("Coordinator: activating graph '{}' in single-slice in-process mode", graphId);
+        mg.pluginCallback = std::move(pluginCallback);
+        mg.executor = std::make_unique<GraphExecutor>();
+        mg.executor->prepare(mg.graph, mg.pluginCallback);
     } else {
-        // Multi-slice mode: spawn rps-pluginhost processes with SHM bridges + external I/O ring
-        spdlog::info("Coordinator: graph '{}' sliced into {} subgraphs with {} bridges",
-                     graphId, mg.sliceResult.slices.size(), mg.sliceResult.bridges.size());
-
+        // Out-of-process mode (unified path for single-slice and multi-slice)
         if (m_hostBinaryPath.empty()) {
             mg.sliceResult = {};
+            mg.shmPrefix.clear();
+            mg.nextBridgeIndex = 0;
             throw std::runtime_error(
                 "Cannot activate multi-slice graph: host binary path not set. "
                 "Call setHostBinaryPath() first.");
         }
 
-        // Create external audio I/O ring (InputNode slice reads inputRing; OutputNode slice writes outputRing)
-        const auto ioShmName = std::format("{}_io", shmPrefix);
+        const auto ioShmName = std::format("{}_io", mg.shmPrefix);
+        spdlog::info("Coordinator: activating graph '{}' out-of-process ({} slice(s), {} bridge(s), io='{}', {}ch)",
+                     graphId, mg.sliceResult.slices.size(), mg.sliceResult.bridges.size(), ioShmName, ringChannels);
+
         try {
             mg.audioRing = rps::audio::SharedAudioRing::create(
                 ioShmName, config.sampleRate, config.blockSize, ringChannels);
@@ -353,24 +637,16 @@ void Coordinator::activateGraph(const std::string& graphId,
 
         // Create SharedAudioRing bridges for inter-slice communication
         for (const auto& bridge : mg.sliceResult.bridges) {
-            uint32_t channelCount = 2; // default to stereo
-            const auto& sourceSlice = mg.sliceResult.slices[bridge.sourceSlice];
-            const auto* sendNode = sourceSlice.findNode(bridge.sendNodeId);
-            if (sendNode && sendNode->sendConfig) {
-                channelCount = sendNode->sendConfig->layout.effectiveChannelCount();
-                if (channelCount == 0) channelCount = 2;
-            }
-
+            uint32_t channelCount = bridge.channelCount > 0 ? bridge.channelCount : 2;
             try {
                 auto ring = rps::audio::SharedAudioRing::create(
                     bridge.shmName, config.sampleRate, config.blockSize, channelCount);
-                mg.bridges.push_back(std::move(ring));
+                mg.bridgeRingsByName.emplace(bridge.shmName, std::move(ring));
                 spdlog::info("  Bridge: slice {} -> slice {} via '{}' ({}ch)",
                              bridge.sourceSlice, bridge.destSlice,
                              bridge.shmName, channelCount);
             } catch (const std::exception& e) {
-                spdlog::error("  Failed to create bridge '{}': {}",
-                              bridge.shmName, e.what());
+                spdlog::error("  Failed to create bridge '{}': {}", bridge.shmName, e.what());
                 teardownManagedGraph(mg);
                 throw std::runtime_error(std::format(
                     "Failed to create shared memory bridge '{}': {}",
@@ -381,17 +657,16 @@ void Coordinator::activateGraph(const std::string& graphId,
         // Spawn a ProcessSlice for each subgraph
         for (size_t i = 0; i < mg.sliceResult.slices.size(); ++i) {
             const auto& slice = mg.sliceResult.slices[i];
-            spdlog::info("  Slice {}: {} nodes, {} edges",
-                         i, slice.nodeCount(), slice.edges().size());
-
-            // Serialize the subgraph to JSON (every Input/Output/Send/Receive node carries its shmName)
+            const std::string sliceKey = (i < mg.sliceResult.sliceKeys.size())
+                ? mg.sliceResult.sliceKeys[i]
+                : std::format("slice:{}", i);
             auto sliceJson = GraphSerializer::toJson(slice);
 
             auto ps = std::make_shared<ProcessSlice>();
-            ps->setSliceId(std::format("{}_{}", graphId, i));
+            ps->setSliceId(std::format("{}_{}", graphId, mg.nextSliceSeq++));
             if (!ps->launch(m_hostBinaryPath, sliceJson, {}, /*enableControlPlane=*/true)) {
                 auto diag = ps->recentStderrSummary();
-                spdlog::error("  Failed to launch slice {}: {}", i, diag);
+                spdlog::error("  Failed to launch slice {} ('{}'): {}", i, sliceKey, diag);
                 teardownManagedGraph(mg);
                 if (!diag.empty()) {
                     throw std::runtime_error(std::format(
@@ -404,10 +679,12 @@ void Coordinator::activateGraph(const std::string& graphId,
             for (const auto& [nid, _] : slice.nodes()) {
                 mg.nodeToSlice[nid] = i;
             }
+            mg.slicesByKey[sliceKey] = ps;
+            mg.sliceJsonByKey[sliceKey] = std::move(sliceJson);
             mg.slices.push_back(std::move(ps));
         }
 
-        spdlog::info("Coordinator: {} slices spawned for graph '{}' (io='{}')",
+        spdlog::info("Coordinator: {} slice(s) spawned for graph '{}' (io='{}')",
                      mg.slices.size(), graphId, ioShmName);
     }
 
@@ -416,6 +693,8 @@ void Coordinator::activateGraph(const std::string& graphId,
 }
 
 void Coordinator::deactivateGraph(const std::string& graphId) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
     std::lock_guard lock(m_mutex);
     auto& mg = findGraph(graphId);
 
@@ -502,12 +781,12 @@ GraphTelemetry Coordinator::getGraphTelemetry(
                 publishedOutputLat = lat;
             }
         }
-        for (const auto& ring : mg.bridges) {
+        for (const auto& [name, ring] : mg.bridgeRingsByName) {
             if (!ring) continue;
             uint32_t lat = 0;
             uint32_t gen = 0;
             (void)ring->readPublishedLatency(lat, gen);
-            bridgeRingInfo[ring->name()] = {lat, ring->header().numChannels};
+            bridgeRingInfo[name] = {lat, ring->header().numChannels};
         }
     }
 
@@ -527,7 +806,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
         return {};
     };
 
-    // Seed baseline own latencies from graph definitions (e.g. DelayNode::delaySamples)
+    // Seed baseline own latencies and bypass states from graph definitions
     for (const auto& [nid, node] : graphCopy.nodes()) {
         uint32_t own = node.latencySamples;
         if (node.type == NodeType::Delay && node.delayConfig) {
@@ -535,6 +814,8 @@ GraphTelemetry Coordinator::getGraphTelemetry(
         }
         telemetry.nodeOwnLatency[nid] = own;
         telemetry.nodeSliceIndex[nid] = -1;
+        telemetry.nodeBypassed[nid] = node.bypassed ||
+            (node.type == NodeType::Gain && node.gainConfig && node.gainConfig->bypass);
     }
 
     // Helper: inspect SliceResult bridges to build BridgeTelemetry & logical-endpoint maps
@@ -651,6 +932,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
                 if (!graphCopy.findNode(nm.node_id())) continue;
                 telemetry.nodeOwnLatency[nm.node_id()] = nm.own_latency_samples();
                 telemetry.nodeCumulativeLatency[nm.node_id()] = nm.cumulative_latency_samples();
+                telemetry.nodeBypassed[nm.node_id()] = nm.bypassed();
                 if (const auto* gNode = graphCopy.findNode(nm.node_id());
                     gNode && gNode->type == NodeType::Output) {
                     maxOutputCum = std::max(maxOutputCum, nm.cumulative_latency_samples());
@@ -703,7 +985,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
             : strategy;
     const std::string sliceStateLabel = (state == GraphState::Active) ? "in_process" : "preview";
 
-    const auto val = graphCopy.validate();
+    const auto val = graphCopy.validate(ValidationMode::Live);
     if (val.valid) {
         // Preview slicing
         SliceResult previewSr = sliceGraph(graphCopy, effStrategy, graphId + "_preview");
@@ -831,6 +1113,7 @@ std::string Coordinator::deserializeGraph(const std::string& jsonData) {
 
     ManagedGraph mg;
     mg.graph = std::move(graph);
+    mg.mutationMutex = std::make_shared<std::mutex>();
     m_graphs.emplace(id, std::move(mg));
 
     spdlog::info("Coordinator: deserialized graph '{}' from JSON", id);
@@ -977,19 +1260,34 @@ void Coordinator::unsubscribeNodeEvents(const std::string& graphId,
 }
 
 // ---------------------------------------------------------------------------
-// Live dynamic mutation (Slice 5)
+// Live dynamic mutation (single-slice & multi-slice)
 // ---------------------------------------------------------------------------
 
 void Coordinator::swapActiveGraph(const std::string& graphId, Graph updatedGraph) {
-    auto val = updatedGraph.validate();
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
+    swapActiveGraphWithMutationLock(graphId, std::move(updatedGraph));
+}
+
+void Coordinator::swapActiveGraphWithMutationLock(const std::string& graphId, Graph updatedGraph) {
+    auto val = updatedGraph.validate(ValidationMode::Live);
     if (!val.valid) {
         std::string errors;
         for (const auto& e : val.errors) errors += e.message + "; ";
         throw std::runtime_error(std::format("Live graph swap validation failed: {}", errors));
     }
 
-    std::shared_ptr<ProcessSlice> targetSlice;
+    SlicingStrategy strategy = SlicingStrategy::Performance;
+    std::string shmPrefix;
     std::string ioShmName;
+    std::string hostBin;
+    uint32_t nextBridgeIndex = 0;
+    uint32_t nextSliceSeq = 0;
+    SliceResult oldSliceResult;
+    std::unordered_map<std::string, std::shared_ptr<ProcessSlice>> oldSlicesByKey;
+    std::unordered_map<std::string, std::string> oldSliceJsonByKey;
+    std::unordered_map<std::string, std::string> existingBridgesByLogicalKey;
+    std::unordered_set<std::string> oldBridgeShms;
 
     {
         std::lock_guard lock(m_mutex);
@@ -998,45 +1296,472 @@ void Coordinator::swapActiveGraph(const std::string& graphId, Graph updatedGraph
             throw std::runtime_error("Cannot live-swap an inactive graph");
         }
         if (mg.executor) {
+            // In-process mode (pure-DSP / callback tests): prepare new executor before committing
+            SliceResult newSr = sliceGraph(updatedGraph, mg.strategy, mg.shmPrefix);
+            if (newSr.hasSliceCycle()) {
+                throw std::runtime_error(
+                    "Live graph swap produced a cycle between slices; check sliceHint assignments");
+            }
+            if (!newSr.isSingleSlice()) {
+                throw std::runtime_error(
+                    "Cannot split an in-process graph into multiple slices without a host binary path");
+            }
+            Graph prevGraph = std::move(mg.graph);
             mg.graph = std::move(updatedGraph);
-            auto newExec = std::make_unique<GraphExecutor>();
-            newExec->prepare(mg.graph);
-            mg.executor = std::move(newExec);
+            try {
+                auto newExec = std::make_unique<GraphExecutor>();
+                newExec->prepare(mg.graph, mg.pluginCallback);
+                mg.sliceResult = std::move(newSr);
+                mg.executor = std::move(newExec);
+            } catch (...) {
+                mg.graph = std::move(prevGraph);
+                throw;
+            }
             return;
         }
-        if (mg.slices.size() != 1) {
-            throw std::runtime_error(
-                "Live graph swap is currently supported on single-slice active graphs; "
-                "deactivate and reactivate for multi-slice topology changes");
-        }
-        targetSlice = mg.slices[0];
+
+        strategy = mg.strategy;
+        shmPrefix = mg.shmPrefix;
         ioShmName = mg.audioShmName;
+        hostBin = m_hostBinaryPath;
+        nextBridgeIndex = mg.nextBridgeIndex;
+        nextSliceSeq = mg.nextSliceSeq;
+        oldSliceResult = mg.sliceResult;
+        oldSlicesByKey = mg.slicesByKey;
+        oldSliceJsonByKey = mg.sliceJsonByKey;
+        for (const auto& br : mg.sliceResult.bridges) {
+            if (!br.shmName.empty()) {
+                existingBridgesByLogicalKey[br.logicalKey()] = br.shmName;
+                oldBridgeShms.insert(br.shmName);
+            }
+        }
     }
 
-    Graph wireGraph = updatedGraph;
-    stampExternalIoShm(wireGraph, ioShmName);
+    // Slice updated graph while reusing unchanged logical bridge SHMs and allocating
+    // monotonic names for any newly created bridges.
+    uint32_t allocatedBridgeIndex = nextBridgeIndex;
+    SliceResult newSr = sliceGraph(
+        updatedGraph, strategy, shmPrefix, existingBridgesByLogicalKey, &allocatedBridgeIndex);
+    if (newSr.hasSliceCycle()) {
+        throw std::runtime_error(
+            "Live graph swap produced a cycle between slices; check sliceHint assignments");
+    }
 
+    // Stamp external I/O SHM onto all new slices and serialize each slice deterministically
+    std::unordered_map<std::string, std::string> newSliceJsonByKey;
+    std::unordered_map<std::string, size_t> newKeyToIndex;
+    newSliceJsonByKey.reserve(newSr.slices.size());
+    newKeyToIndex.reserve(newSr.slices.size());
+    for (size_t i = 0; i < newSr.slices.size(); ++i) {
+        stampExternalIoShm(newSr.slices[i], ioShmName);
+        const std::string key = (i < newSr.sliceKeys.size())
+            ? newSr.sliceKeys[i]
+            : std::format("slice:{}", i);
+        if (i >= newSr.sliceKeys.size()) {
+            newSr.sliceKeys.push_back(key);
+        }
+        newSliceJsonByKey[key] = GraphSerializer::toJson(newSr.slices[i]);
+        newKeyToIndex[key] = i;
+    }
+
+    const auto [oldInputOwnerKey, oldOutputOwnerKey] = findExternalIoOwners(oldSliceResult, ioShmName);
+    const auto [newInputOwnerKey, newOutputOwnerKey] = findExternalIoOwners(newSr, ioShmName);
+    const bool inputMoved = !oldInputOwnerKey.empty() && !newInputOwnerKey.empty() &&
+                            oldInputOwnerKey != newInputOwnerKey;
+    const bool outputMoved = !oldOutputOwnerKey.empty() && !newOutputOwnerKey.empty() &&
+                             oldOutputOwnerKey != newOutputOwnerKey;
+
+    std::unordered_set<std::string> newBridgeShms;
+    std::vector<const ShmBridge*> addedBridges;
+    for (const auto& br : newSr.bridges) {
+        newBridgeShms.insert(br.shmName);
+        if (!oldBridgeShms.contains(br.shmName)) {
+            addedBridges.push_back(&br);
+        }
+    }
+
+    std::vector<std::string> removedSliceKeys;
+    for (const auto& [oldKey, _] : oldSlicesByKey) {
+        if (!newKeyToIndex.contains(oldKey)) {
+            removedSliceKeys.push_back(oldKey);
+        }
+    }
+    std::unordered_set<std::string> removedSliceKeySet(removedSliceKeys.begin(), removedSliceKeys.end());
+
+    // Step 1: Pre-allocate newly added bridge SharedAudioRings & launch newly added slices off-RT.
+    // Rollback helper cleans up ONLY newly allocated resources on any failure before commit.
+    std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>> createdBridgeRings;
+    std::unordered_map<std::string, std::shared_ptr<ProcessSlice>> launchedSlices;
+    std::unordered_set<std::string> dormantLaunchedKeys;
+    std::vector<size_t> deferredIoOnlyAddedIndices;
+
+    auto rollbackNewResources = [&]() {
+        for (auto& [_, ps] : launchedSlices) {
+            if (ps) ps->terminate();
+        }
+        launchedSlices.clear();
+        std::vector<std::string> namesToRemove;
+        namesToRemove.reserve(createdBridgeRings.size());
+        for (const auto& [name, _] : createdBridgeRings) {
+            namesToRemove.push_back(name);
+        }
+        createdBridgeRings.clear();
+        for (const auto& name : namesToRemove) {
+            rps::audio::SharedAudioRing::remove(name);
+        }
+    };
+
+    const auto& config = updatedGraph.config();
+    try {
+        for (const ShmBridge* br : addedBridges) {
+            const uint32_t ch = br->channelCount > 0 ? br->channelCount : 2;
+            auto ring = rps::audio::SharedAudioRing::create(
+                br->shmName, config.sampleRate, config.blockSize, ch);
+            createdBridgeRings.emplace(br->shmName, std::move(ring));
+            spdlog::info("Coordinator: created live bridge '{}' ({}ch)", br->shmName, ch);
+        }
+
+        for (size_t i = 0; i < newSr.slices.size(); ++i) {
+            const auto& key = newSr.sliceKeys[i];
+            if (oldSlicesByKey.contains(key)) {
+                continue; // Existing process preserved!
+            }
+
+            // If this new slice takes over external inputRing or outputRing from a still-running
+            // old owner slice, launch it dormant first (pre-loading its plugins off-RT!) so SPSC
+            // is never violated before the old owner detaches in Step 2.
+            const bool takesOverIo = (inputMoved && key == newInputOwnerKey) ||
+                                     (outputMoved && key == newOutputOwnerKey);
+            std::string launchJson;
+            bool isDormantLaunch = false;
+            if (takesOverIo) {
+                auto seedOpt = makeDormantSeedGraph(newSr.slices[i]);
+                if (seedOpt.has_value()) {
+                    launchJson = GraphSerializer::toJson(*seedOpt);
+                    isDormantLaunch = true;
+                } else {
+                    // Pure I/O-only slice (e.g. 0-plugin "io" slice after removing last plugin):
+                    // launch right after Step 2 detaches/terminates the old I/O owner.
+                    deferredIoOnlyAddedIndices.push_back(i);
+                    continue;
+                }
+            } else {
+                launchJson = newSliceJsonByKey.at(key);
+            }
+
+            auto ps = std::make_shared<ProcessSlice>();
+            ps->setSliceId(std::format("{}_{}", graphId, nextSliceSeq++));
+            if (!ps->launch(hostBin, launchJson, {}, /*enableControlPlane=*/true)) {
+                auto diag = ps->recentStderrSummary();
+                throw std::runtime_error(std::format(
+                    "Failed to launch live slice '{}'{}{}",
+                    key, diag.empty() ? "" : ": ", diag));
+            }
+            launchedSlices.emplace(key, std::move(ps));
+            if (isDormantLaunch) {
+                dormantLaunchedKeys.insert(key);
+            }
+            spdlog::info("Coordinator: launched new live slice '{}' (dormant={})", key, isDormantLaunch);
+        }
+    } catch (...) {
+        rollbackNewResources();
+        throw;
+    }
+
+    // Build combined lookup map of all target slices that are currently launched
+    auto findTargetSlice = [&](const std::string& key) -> std::shared_ptr<ProcessSlice> {
+        if (auto it = oldSlicesByKey.find(key); it != oldSlicesByKey.end()) return it->second;
+        if (auto it = launchedSlices.find(key); it != launchedSlices.end()) return it->second;
+        return nullptr;
+    };
+
+    // Determine which slices require a SwapGraphCommand
+    std::unordered_set<std::string> slicesNeedingSwap;
+    for (const auto& key : newSr.sliceKeys) {
+        if (dormantLaunchedKeys.contains(key)) {
+            slicesNeedingSwap.insert(key);
+        } else if (oldSlicesByKey.contains(key)) {
+            auto oit = oldSliceJsonByKey.find(key);
+            if (oit == oldSliceJsonByKey.end() || oit->second != newSliceJsonByKey.at(key)) {
+                slicesNeedingSwap.insert(key);
+            }
+        }
+    }
+
+    std::unordered_set<std::string> alreadySwappedKeys;
+    std::unordered_set<std::string> alreadyTerminatedKeys;
+
+    // Step 2: SPSC-safe external I/O handoff ordering.
+    // Whenever InputNode or OutputNode ownership moves to a different slice, detach or terminate
+    // the old owner BEFORE attaching the new owner to ioShmName.
+    try {
+        const bool mutualIoSwap = inputMoved && outputMoved &&
+                                  oldInputOwnerKey == newOutputOwnerKey &&
+                                  oldOutputOwnerKey == newInputOwnerKey &&
+                                  !removedSliceKeySet.contains(oldInputOwnerKey) &&
+                                  !removedSliceKeySet.contains(oldOutputOwnerKey);
+
+        if (mutualIoSwap) {
+            // Two surviving slices are trading Input and Output roles:
+            // 1. Detach oldInputOwner from inputRing without attaching outputRing yet
+            const size_t idxA = newKeyToIndex.at(oldInputOwnerKey);
+            if (auto stripped = makeOutputStrippedGraph(newSr.slices[idxA], ioShmName); stripped.has_value()) {
+                auto err = sendSwapToSlice(oldSlicesByKey.at(oldInputOwnerKey), GraphSerializer::toJson(*stripped));
+                if (!err.empty()) {
+                    throw std::runtime_error(std::format("Slice '{}' I/O detach failed: {}", oldInputOwnerKey, err));
+                }
+            }
+            // 2. Swap oldOutputOwner to its final graph (detaches outputRing, attaches inputRing)
+            {
+                auto err = sendSwapToSlice(oldSlicesByKey.at(oldOutputOwnerKey), newSliceJsonByKey.at(oldOutputOwnerKey));
+                if (!err.empty()) {
+                    throw std::runtime_error(std::format("Slice '{}' live swap failed: {}", oldOutputOwnerKey, err));
+                }
+                alreadySwappedKeys.insert(oldOutputOwnerKey);
+            }
+            // 3. Swap oldInputOwner to its final graph (attaches outputRing)
+            {
+                auto err = sendSwapToSlice(oldSlicesByKey.at(oldInputOwnerKey), newSliceJsonByKey.at(oldInputOwnerKey));
+                if (!err.empty()) {
+                    throw std::runtime_error(std::format("Slice '{}' live swap failed: {}", oldInputOwnerKey, err));
+                }
+                alreadySwappedKeys.insert(oldInputOwnerKey);
+            }
+        } else {
+            auto releaseOldIoOwner = [&](const std::string& oldOwnerKey) {
+                if (oldOwnerKey.empty()) return;
+                if (alreadyTerminatedKeys.contains(oldOwnerKey) || alreadySwappedKeys.contains(oldOwnerKey)) {
+                    return;
+                }
+                if (removedSliceKeySet.contains(oldOwnerKey)) {
+                    if (auto it = oldSlicesByKey.find(oldOwnerKey); it != oldSlicesByKey.end() && it->second) {
+                        spdlog::info("Coordinator: terminating departing I/O owner slice '{}' before handoff",
+                                     oldOwnerKey);
+                        it->second->terminate();
+                    }
+                    alreadyTerminatedKeys.insert(oldOwnerKey);
+                } else if (slicesNeedingSwap.contains(oldOwnerKey)) {
+                    auto err = sendSwapToSlice(oldSlicesByKey.at(oldOwnerKey), newSliceJsonByKey.at(oldOwnerKey));
+                    if (!err.empty()) {
+                        throw std::runtime_error(std::format(
+                            "Slice '{}' I/O handoff swap failed: {}", oldOwnerKey, err));
+                    }
+                    alreadySwappedKeys.insert(oldOwnerKey);
+                }
+            };
+
+            if (inputMoved) releaseOldIoOwner(oldInputOwnerKey);
+            if (outputMoved) releaseOldIoOwner(oldOutputOwnerKey);
+        }
+
+        // Launch any deferred pure-I/O added slices now that old I/O owners have detached/terminated
+        for (size_t i : deferredIoOnlyAddedIndices) {
+            const auto& key = newSr.sliceKeys[i];
+            auto ps = std::make_shared<ProcessSlice>();
+            ps->setSliceId(std::format("{}_{}", graphId, nextSliceSeq++));
+            if (!ps->launch(hostBin, newSliceJsonByKey.at(key), {}, /*enableControlPlane=*/true)) {
+                auto diag = ps->recentStderrSummary();
+                throw std::runtime_error(std::format(
+                    "Failed to launch live I/O slice '{}'{}{}",
+                    key, diag.empty() ? "" : ": ", diag));
+            }
+            launchedSlices.emplace(key, std::move(ps));
+            spdlog::info("Coordinator: launched deferred I/O slice '{}'", key);
+        }
+
+        // Step 3: Dispatch SwapGraphCommand concurrently to all remaining modified slices
+        // so upstream and downstream workers switch off retired bridges together without waiting.
+        std::vector<std::pair<std::string, std::future<std::string>>> swapFutures;
+        for (const auto& key : newSr.sliceKeys) {
+            if (!slicesNeedingSwap.contains(key) || alreadySwappedKeys.contains(key)) {
+                continue;
+            }
+            auto slicePtr = findTargetSlice(key);
+            const std::string& sliceJson = newSliceJsonByKey.at(key);
+            swapFutures.emplace_back(
+                key,
+                std::async(std::launch::async, [slicePtr, sliceJson]() {
+                    return sendSwapToSlice(slicePtr, sliceJson);
+                }));
+        }
+
+        std::string firstSwapError;
+        for (auto& [key, fut] : swapFutures) {
+            auto err = fut.get();
+            if (!err.empty() && firstSwapError.empty()) {
+                firstSwapError = std::format("Slice '{}' live swap failed: {}", key, err);
+            }
+        }
+        if (!firstSwapError.empty()) {
+            throw std::runtime_error(firstSwapError);
+        }
+    } catch (...) {
+        // Only roll back newly added slices & bridges if no surviving/removed slices were committed;
+        // if an early swap already happened on an I/O owner, still clean up unattached new resources.
+        rollbackNewResources();
+        throw;
+    }
+
+    // Step 4: Commit updated Coordinator state atomically under m_mutex
+    std::vector<std::shared_ptr<ProcessSlice>> slicesToTerminate;
+    std::vector<std::unique_ptr<rps::audio::SharedAudioRing>> ringsToDrop;
+    std::vector<std::string> bridgeNamesToUnlink;
+
+    {
+        std::lock_guard lock(m_mutex);
+        auto it = m_graphs.find(graphId);
+        if (it == m_graphs.end() || it->second.state != GraphState::Active) {
+            rollbackNewResources();
+            return;
+        }
+        auto& mg = it->second;
+
+        // Collect retired ProcessSlices
+        for (const auto& oldKey : removedSliceKeys) {
+            if (!alreadyTerminatedKeys.contains(oldKey)) {
+                if (auto sit = mg.slicesByKey.find(oldKey); sit != mg.slicesByKey.end() && sit->second) {
+                    slicesToTerminate.push_back(sit->second);
+                }
+            }
+        }
+
+        // Rebuild ordered slices, slicesByKey, sliceJsonByKey, nodeToSlice
+        std::vector<std::shared_ptr<ProcessSlice>> nextSlices;
+        std::unordered_map<std::string, std::shared_ptr<ProcessSlice>> nextSlicesByKey;
+        std::unordered_map<std::string, size_t> nextNodeToSlice;
+        nextSlices.reserve(newSr.slices.size());
+        nextSlicesByKey.reserve(newSr.slices.size());
+
+        for (size_t i = 0; i < newSr.slices.size(); ++i) {
+            const auto& key = newSr.sliceKeys[i];
+            auto ps = findTargetSlice(key);
+            nextSlices.push_back(ps);
+            nextSlicesByKey.emplace(key, ps);
+            for (const auto& [nid, _] : newSr.slices[i].nodes()) {
+                nextNodeToSlice[nid] = i;
+            }
+        }
+
+        // Move newly created bridge rings into mg.bridgeRingsByName and extract retired ones
+        for (auto& [name, ring] : createdBridgeRings) {
+            mg.bridgeRingsByName.emplace(name, std::move(ring));
+        }
+        for (auto bit = mg.bridgeRingsByName.begin(); bit != mg.bridgeRingsByName.end(); ) {
+            if (!newBridgeShms.contains(bit->first)) {
+                bridgeNamesToUnlink.push_back(bit->first);
+                ringsToDrop.push_back(std::move(bit->second));
+                bit = mg.bridgeRingsByName.erase(bit);
+            } else {
+                ++bit;
+            }
+        }
+
+        mg.graph = std::move(updatedGraph);
+        mg.sliceResult = std::move(newSr);
+        mg.nextBridgeIndex = allocatedBridgeIndex;
+        mg.nextSliceSeq = nextSliceSeq;
+        mg.slices = std::move(nextSlices);
+        mg.slicesByKey = std::move(nextSlicesByKey);
+        mg.sliceJsonByKey = std::move(newSliceJsonByKey);
+        mg.nodeToSlice = std::move(nextNodeToSlice);
+    }
+
+    // Step 5: Gracefully terminate retired workers & unlink retired bridge SHMs off-lock
+    for (auto& ps : slicesToTerminate) {
+        if (ps) ps->terminate();
+    }
+    ringsToDrop.clear();
+    for (const auto& shmName : bridgeNamesToUnlink) {
+        rps::audio::SharedAudioRing::remove(shmName);
+    }
+
+    spdlog::info("Coordinator: live-swapped active graph '{}' ({} slice(s), {} swapped, {} added, {} retired)",
+                 graphId, newKeyToIndex.size(), slicesNeedingSwap.size(),
+                 launchedSlices.size(), removedSliceKeys.size());
+}
+
+void Coordinator::setNodeBypass(const std::string& graphId,
+                                 const std::string& nodeId,
+                                 bool bypassed) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
+
+    std::shared_ptr<ProcessSlice> targetSlice;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        auto* node = mg.graph.findNodeMut(nodeId);
+        if (!node) {
+            throw std::invalid_argument(std::format("Node '{}' not found in graph '{}'", nodeId, graphId));
+        }
+        if (!nodeSupportsBypass(*node)) {
+            throw std::invalid_argument(std::format(
+                "Node '{}' ({}) does not support bypass", nodeId, nodeTypeToString(node->type)));
+        }
+
+        if (mg.state == GraphState::Inactive) {
+            node->bypassed = bypassed;
+            if (node->type == NodeType::Gain && node->gainConfig) {
+                node->gainConfig->bypass = bypassed;
+            }
+            return;
+        }
+
+        if (mg.executor) {
+            node->bypassed = bypassed;
+            if (node->type == NodeType::Gain && node->gainConfig) {
+                node->gainConfig->bypass = bypassed;
+            }
+            mg.executor->setNodeBypass(nodeId, bypassed);
+            return;
+        }
+
+        auto mapIt = mg.nodeToSlice.find(nodeId);
+        if (mapIt == mg.nodeToSlice.end() || mapIt->second >= mg.slices.size() || !mg.slices[mapIt->second]) {
+            throw std::runtime_error(std::format("Owning slice for node '{}' not found", nodeId));
+        }
+        targetSlice = mg.slices[mapIt->second];
+    }
+
+    // Out-of-process fast-path: lock-free RT atomic toggle on the owning worker slice
     rps::host::HostCommand cmd;
-    cmd.mutable_swap_graph()->set_graph_json(GraphSerializer::toJson(wireGraph));
-    auto reply = targetSlice->sendRequest(std::move(cmd), 15000);
-    if (!reply || !reply->has_swap_graph_result() || !reply->swap_graph_result().success()) {
-        std::string err = (reply && reply->has_swap_graph_result())
-            ? reply->swap_graph_result().error()
-            : "worker did not respond to swap request";
-        throw std::runtime_error(std::format("Live graph swap failed: {}", err));
+    cmd.set_node_id(nodeId);
+    cmd.mutable_set_node_bypass()->set_bypassed(bypassed);
+    auto reply = targetSlice->sendRequest(std::move(cmd), 5000);
+    if (!reply || !reply->has_set_node_bypass_result() || !reply->set_node_bypass_result().success()) {
+        std::string err = (reply && reply->has_set_node_bypass_result())
+            ? reply->set_node_bypass_result().error()
+            : "worker did not respond to bypass request";
+        throw std::runtime_error(std::format("SetNodeBypass failed: {}", err));
     }
 
-    // Commit updated graph & node-to-slice map under mutex
+    // Commit updated bypass state into mg.graph and cached slice snapshot under m_mutex
     std::lock_guard lock(m_mutex);
     auto it = m_graphs.find(graphId);
-    if (it != m_graphs.end() && it->second.state == GraphState::Active) {
-        it->second.graph = std::move(updatedGraph);
-        it->second.nodeToSlice.clear();
-        for (const auto& [nid, _] : it->second.graph.nodes()) {
-            it->second.nodeToSlice[nid] = 0;
+    if (it != m_graphs.end()) {
+        auto& mg = it->second;
+        if (auto* node = mg.graph.findNodeMut(nodeId)) {
+            node->bypassed = bypassed;
+            if (node->type == NodeType::Gain && node->gainConfig) {
+                node->gainConfig->bypass = bypassed;
+            }
+        }
+        if (auto sit = mg.nodeToSlice.find(nodeId);
+            sit != mg.nodeToSlice.end() && sit->second < mg.sliceResult.slices.size()) {
+            const size_t idx = sit->second;
+            if (auto* snode = mg.sliceResult.slices[idx].findNodeMut(nodeId)) {
+                snode->bypassed = bypassed;
+                if (snode->type == NodeType::Gain && snode->gainConfig) {
+                    snode->gainConfig->bypass = bypassed;
+                }
+            }
+            if (idx < mg.sliceResult.sliceKeys.size()) {
+                mg.sliceJsonByKey[mg.sliceResult.sliceKeys[idx]] =
+                    GraphSerializer::toJson(mg.sliceResult.slices[idx]);
+            }
         }
     }
-    spdlog::info("Coordinator: live-swapped active graph '{}'", graphId);
+    spdlog::info("Coordinator: set node '{}' bypass={} in graph '{}'", nodeId, bypassed, graphId);
 }
 
 } // namespace rps::coordinator

@@ -501,10 +501,23 @@ class NodeModel:
     gain_value: float = 1.0
     gain_mute: bool = False
     gain_bypass: bool = False
+    bypassed: bool = False
     delay_samples: int = 0
     mixer_input_gains: list[float] = field(default_factory=list)
     is_pdc_node: bool = False
     gui_open: bool = False
+
+    @property
+    def supports_bypass(self) -> bool:
+        return (
+            not self.is_pdc_node
+            and not self.node_id.startswith("__pdc_")
+            and self.node_type in ("plugin", "gain", "delay", "channel_router")
+            and self.input_port_count == 1
+            and self.output_port_count == 1
+            and self.input_channels > 0
+            and self.input_channels == self.output_channels
+        )
 
     @property
     def display_title(self) -> str:
@@ -519,6 +532,7 @@ class NodeModel:
 
     @classmethod
     def from_proto(cls, n) -> NodeModel:
+        bypassed = bool(getattr(n, "bypassed", False)) or bool(n.gain_bypass)
         return cls(
             node_id=n.node_id,
             node_type=n.type,
@@ -537,7 +551,8 @@ class NodeModel:
             shm_name=n.shm_name,
             gain_value=float(n.gain_value),
             gain_mute=bool(n.gain_mute),
-            gain_bypass=bool(n.gain_bypass),
+            gain_bypass=bypassed if n.type == "gain" else bool(n.gain_bypass),
+            bypassed=bypassed,
             delay_samples=int(n.delay_samples),
             mixer_input_gains=list(n.mixer_input_gains),
         )

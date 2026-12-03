@@ -46,6 +46,7 @@ class InspectorWidget(QWidget):
     refresh_presets_clicked = Signal(str)    # node_id
     load_preset_clicked = Signal(str, str)   # (node_id, preset_id)
     gain_changed = Signal(str, float, bool, bool)  # (node_id, linear_gain, mute, bypass)
+    node_bypass_toggled = Signal(str, bool)  # (node_id, bypassed)
     remove_node_clicked = Signal(str)        # node_id
     disconnect_edge_clicked = Signal(str)    # edge_id
 
@@ -56,6 +57,7 @@ class InspectorWidget(QWidget):
         self._selected_edge: EdgeModel | None = None
         self._selected_slice: SliceModel | None = None
         self._updating_gain_ui = False
+        self._updating_bypass_ui = False
         self._node_params_cache: dict[str, list[dict]] = {}
         self._node_params_by_id: dict[str, dict[str, dict]] = {}
         self._param_row_map: dict[str, int] = {}
@@ -171,6 +173,10 @@ class InspectorWidget(QWidget):
 
         # Action buttons
         btn_row1 = QHBoxLayout()
+        self.p_bypass_btn = QPushButton("Bypass (B)")
+        self.p_bypass_btn.setCheckable(True)
+        self.p_bypass_btn.setToolTip("Toggle latency-compensated live bypass (B)")
+        self.p_bypass_btn.toggled.connect(self._on_inspector_bypass_toggled)
         self.p_open_gui_btn = QPushButton("Open Native GUI")
         self.p_open_gui_btn.setProperty("accent", "primary")
         self.p_open_gui_btn.clicked.connect(
@@ -180,6 +186,7 @@ class InspectorWidget(QWidget):
         self.p_close_gui_btn.clicked.connect(
             lambda: self._selected_node and self.close_gui_clicked.emit(self._selected_node.node_id)
         )
+        btn_row1.addWidget(self.p_bypass_btn)
         btn_row1.addWidget(self.p_open_gui_btn)
         btn_row1.addWidget(self.p_close_gui_btn)
         layout.addLayout(btn_row1)
@@ -308,8 +315,8 @@ class InspectorWidget(QWidget):
 
         self.gn_mute_cb = QCheckBox("Mute")
         self.gn_mute_cb.toggled.connect(self._emit_gain_update)
-        self.gn_bypass_cb = QCheckBox("Bypass")
-        self.gn_bypass_cb.toggled.connect(self._emit_gain_update)
+        self.gn_bypass_cb = QCheckBox("Bypass (B)")
+        self.gn_bypass_cb.toggled.connect(self._on_inspector_bypass_toggled)
 
         form.addRow("Node ID:", self.gn_id_lbl)
         form.addRow("Cumulative Lat:", self.gn_lat_lbl)
@@ -358,6 +365,12 @@ class InspectorWidget(QWidget):
         form.addRow("Cumulative Lat:", self.gen_cum_lat_lbl)
         form.addRow("Config:", self.gen_extra_lbl)
         layout.addWidget(box)
+
+        self.gen_bypass_btn = QPushButton("Bypass (B)")
+        self.gen_bypass_btn.setCheckable(True)
+        self.gen_bypass_btn.setToolTip("Toggle live bypass (B)")
+        self.gen_bypass_btn.toggled.connect(self._on_inspector_bypass_toggled)
+        layout.addWidget(self.gen_bypass_btn)
 
         self.gen_remove_btn = QPushButton("Remove Node")
         self.gen_remove_btn.setProperty("accent", "danger")
@@ -612,6 +625,11 @@ class InspectorWidget(QWidget):
             self.p_path_lbl.setText(node.plugin_path)
             self.p_uid_lbl.setText(node.plugin_uid or "—")
             is_active = bool(self._graph and self._graph.state == "active")
+            self._updating_bypass_ui = True
+            self.p_bypass_btn.setVisible(node.supports_bypass)
+            self.p_bypass_btn.setChecked(node.bypassed)
+            self._apply_bypass_btn_style(self.p_bypass_btn, node.bypassed)
+            self._updating_bypass_ui = False
             self.p_open_gui_btn.setEnabled(is_active)
             self.p_close_gui_btn.setEnabled(is_active)
             self.p_save_state_btn.setEnabled(is_active)
@@ -623,6 +641,7 @@ class InspectorWidget(QWidget):
             self.stack.setCurrentWidget(self.page_plugin)
         elif node.node_type == "gain":
             self._updating_gain_ui = True
+            self._updating_bypass_ui = True
             self.gn_id_lbl.setText(node.node_id)
             self.gn_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
             lin = max(0.0, node.gain_value)
@@ -631,7 +650,8 @@ class InspectorWidget(QWidget):
             self.gn_slider.setValue(round(db * 10))
             self.gn_linear_spin.setValue(lin)
             self.gn_mute_cb.setChecked(node.gain_mute)
-            self.gn_bypass_cb.setChecked(node.gain_bypass)
+            self.gn_bypass_cb.setChecked(node.bypassed or node.gain_bypass)
+            self._updating_bypass_ui = False
             self._updating_gain_ui = False
             self.stack.setCurrentWidget(self.page_gain)
         else:
@@ -653,6 +673,11 @@ class InspectorWidget(QWidget):
             if node.shm_name:
                 extra_parts.append(f"shm = {node.shm_name}")
             self.gen_extra_lbl.setText("\n".join(extra_parts) if extra_parts else "—")
+            self._updating_bypass_ui = True
+            self.gen_bypass_btn.setVisible(node.supports_bypass)
+            self.gen_bypass_btn.setChecked(node.bypassed)
+            self._apply_bypass_btn_style(self.gen_bypass_btn, node.bypassed)
+            self._updating_bypass_ui = False
             self.gen_remove_btn.setEnabled(not node.is_pdc_node)
             self.stack.setCurrentWidget(self.page_generic)
 
@@ -805,6 +830,51 @@ class InspectorWidget(QWidget):
         self.gn_slider.setValue(round(db * 10))
         self._updating_gain_ui = False
         self._emit_gain_update()
+
+    @staticmethod
+    def _apply_bypass_btn_style(btn: QPushButton, bypassed: bool) -> None:
+        if bypassed:
+            btn.setText("Bypassed")
+            btn.setStyleSheet(
+                "QPushButton { background-color: #DC2626; color: #FFFFFF; "
+                "border: 1px solid #FCA5A5; font-weight: 600; }"
+                "QPushButton:hover { background-color: #EF4444; border: 1px solid #FDE68A; }"
+            )
+        else:
+            btn.setText("Bypass (B)")
+            btn.setStyleSheet("")
+
+    def set_node_bypass_ui(self, node_id: str, bypassed: bool) -> None:
+        """Sync Inspector bypass controls immediately when toggled from the canvas or toolbar."""
+        if self._selected_node is None or self._selected_node.node_id != node_id:
+            return
+        self._selected_node.bypassed = bypassed
+        if self._selected_node.node_type == "gain":
+            self._selected_node.gain_bypass = bypassed
+        self._updating_bypass_ui = True
+        self._updating_gain_ui = True
+        try:
+            if self._selected_node.node_type == "plugin":
+                self.p_bypass_btn.setChecked(bypassed)
+                self._apply_bypass_btn_style(self.p_bypass_btn, bypassed)
+            elif self._selected_node.node_type == "gain":
+                self.gn_bypass_cb.setChecked(bypassed)
+            else:
+                self.gen_bypass_btn.setChecked(bypassed)
+                self._apply_bypass_btn_style(self.gen_bypass_btn, bypassed)
+        finally:
+            self._updating_bypass_ui = False
+            self._updating_gain_ui = False
+
+    def _on_inspector_bypass_toggled(self, checked: bool) -> None:
+        if self._updating_bypass_ui or not self._selected_node or not self._selected_node.supports_bypass:
+            return
+        bypassed = bool(checked)
+        if self._selected_node.node_type == "plugin":
+            self._apply_bypass_btn_style(self.p_bypass_btn, bypassed)
+        elif self._selected_node.node_type != "gain":
+            self._apply_bypass_btn_style(self.gen_bypass_btn, bypassed)
+        self.node_bypass_toggled.emit(self._selected_node.node_id, bypassed)
 
     def _emit_gain_update(self) -> None:
         if self._updating_gain_ui or not self._selected_node or self._selected_node.node_type != "gain":

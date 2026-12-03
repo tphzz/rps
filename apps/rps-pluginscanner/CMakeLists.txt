@@ -52,10 +52,6 @@ add_custom_target(rps-pluginscanner-deps ALL
         "-DSRC=$<TARGET_FILE:rps-pluginscanner>"
         "-DDST=${CMAKE_SOURCE_DIR}/examples/python/$<TARGET_FILE_NAME:rps-pluginscanner>"
         -P "${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake"
-    COMMAND ${CMAKE_COMMAND}
-        "-DSRC=$<TARGET_FILE:rps-pluginscanner>"
-        "-DDST=${CMAKE_SOURCE_DIR}/examples/java/$<TARGET_FILE_NAME:rps-pluginscanner>"
-        -P "${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake"
     DEPENDS rps-pluginscanner
     COMMENT "Ensuring rps-pluginscanner is present in example directories"
     VERBATIM

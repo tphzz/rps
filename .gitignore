@@ -39,10 +39,6 @@ rps-server.log
 #_private/
 GEMINI.md
 
-# Java artifacts
-examples/java/src/main/proto/rps.proto
-examples/java/target/
-examples/java/rps-server-java.log
 examples/python/kiloHearts.log
 kiloHearts.log
 

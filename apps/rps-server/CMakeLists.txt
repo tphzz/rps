@@ -115,10 +115,6 @@ add_custom_command(TARGET rps-server POST_BUILD
         -DSRC=$<TARGET_FILE:rps-server>
         -DDST=${CMAKE_SOURCE_DIR}/examples/python/$<TARGET_FILE_NAME:rps-server>
         -P ${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake
-    COMMAND ${CMAKE_COMMAND}
-        -DSRC=$<TARGET_FILE:rps-server>
-        -DDST=${CMAKE_SOURCE_DIR}/examples/java/$<TARGET_FILE_NAME:rps-server>
-        -P ${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake
     COMMENT "Copying server to example directories"
     COMMAND_EXPAND_LISTS
 )
@@ -128,10 +124,6 @@ add_custom_target(copy-server-deps ALL
     COMMAND ${CMAKE_COMMAND}
         -DSRC=$<TARGET_FILE:rps-server>
         -DDST=${CMAKE_SOURCE_DIR}/examples/python/$<TARGET_FILE_NAME:rps-server>
-        -P ${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake
-    COMMAND ${CMAKE_COMMAND}
-        -DSRC=$<TARGET_FILE:rps-server>
-        -DDST=${CMAKE_SOURCE_DIR}/examples/java/$<TARGET_FILE_NAME:rps-server>
         -P ${CMAKE_SOURCE_DIR}/cmake/try_copy.cmake
     DEPENDS rps-server
     COMMENT "Ensuring server binaries are present in example directories"

@@ -983,6 +983,12 @@ coordinator::GraphNode protoNodeToGraphNode(const rps::v1::GraphNodeMsg& msg) {
         node.latencySamples = msg.latency_samples();
     }
     node.sliceHint = msg.slice_hint();
+    if (msg.bypassed()) {
+        node.bypassed = true;
+        if (node.type == coordinator::NodeType::Gain && node.gainConfig) {
+            node.gainConfig->bypass = true;
+        }
+    }
     return node;
 }
 
@@ -1040,12 +1046,14 @@ grpc::Status RpsServiceImpl::ConnectNodes(grpc::ServerContext* /*context*/,
         auto edgeId = m_coordinator.connectNodes(
             request->graph_id(),
             request->source_node_id(), request->source_port(),
-            request->dest_node_id(), request->dest_port());
+            request->dest_node_id(), request->dest_port(),
+            request->replace_existing());
         response->set_edge_id(edgeId);
-        spdlog::info("ConnectNodes: graph={} {}:{} -> {}:{}",
+        spdlog::info("ConnectNodes: graph={} {}:{} -> {}:{} (replace={})",
                      request->graph_id(),
                      request->source_node_id(), request->source_port(),
-                     request->dest_node_id(), request->dest_port());
+                     request->dest_node_id(), request->dest_port(),
+                     request->replace_existing());
         return grpc::Status::OK;
     } catch (const std::exception& e) {
         return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, e.what());
@@ -1345,6 +1353,14 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
                 nd->set_channel_format(std::string(coordinator::channelFormatToString(node.inputPorts[0].layout.format)));
             }
 
+            const bool isBypassed = telemetry.nodeBypassed.contains(nodeId)
+                ? telemetry.nodeBypassed.at(nodeId)
+                : (node.bypassed || (node.gainConfig && node.gainConfig->bypass));
+            nd->set_bypassed(isBypassed);
+            if (node.gainConfig) {
+                nd->set_gain_bypass(isBypassed);
+            }
+
             nd->set_input_channels(static_cast<uint32_t>(
                 !node.inputPorts.empty() ? node.inputPorts[0].layout.effectiveChannelCount() : 0));
             nd->set_output_channels(static_cast<uint32_t>(
@@ -1423,11 +1439,16 @@ grpc::Status RpsServiceImpl::RemoveNode(grpc::ServerContext* /*context*/,
                                          const rps::v1::RemoveNodeRequest* request,
                                          rps::v1::RemoveNodeResponse* /*response*/) {
     try {
-        m_coordinator.removeNode(request->graph_id(), request->node_id());
-        spdlog::info("RemoveNode: graph={} node={}", request->graph_id(), request->node_id());
+        m_coordinator.removeNode(request->graph_id(), request->node_id(), request->heal_bypass());
+        spdlog::info("RemoveNode: graph={} node={} heal={}",
+                     request->graph_id(), request->node_id(), request->heal_bypass());
         return grpc::Status::OK;
     } catch (const std::exception& e) {
-        return grpc::Status(grpc::StatusCode::NOT_FOUND, e.what());
+        const std::string msg = e.what();
+        const auto code = (msg.find("not found") != std::string::npos)
+            ? grpc::StatusCode::NOT_FOUND
+            : grpc::StatusCode::INVALID_ARGUMENT;
+        return grpc::Status(code, msg);
     }
 }
 
@@ -1439,7 +1460,11 @@ grpc::Status RpsServiceImpl::DisconnectNodes(grpc::ServerContext* /*context*/,
         spdlog::info("DisconnectNodes: graph={} edge={}", request->graph_id(), request->edge_id());
         return grpc::Status::OK;
     } catch (const std::exception& e) {
-        return grpc::Status(grpc::StatusCode::NOT_FOUND, e.what());
+        const std::string msg = e.what();
+        const auto code = (msg.find("not found") != std::string::npos)
+            ? grpc::StatusCode::NOT_FOUND
+            : grpc::StatusCode::INVALID_ARGUMENT;
+        return grpc::Status(code, msg);
     }
 }
 
@@ -1927,6 +1952,7 @@ grpc::Status RpsServiceImpl::SetNodeGain(grpc::ServerContext* /*context*/,
             node->gainConfig->gain = request->gain();
             node->gainConfig->mute = request->mute();
             node->gainConfig->bypass = request->bypass();
+            node->bypassed = request->bypass();
             m_coordinator.swapActiveGraph(graphId, std::move(updated));
         } else {
             auto* node = graph->findNodeMut(nodeId);
@@ -1938,8 +1964,49 @@ grpc::Status RpsServiceImpl::SetNodeGain(grpc::ServerContext* /*context*/,
             node->gainConfig->gain = request->gain();
             node->gainConfig->mute = request->mute();
             node->gainConfig->bypass = request->bypass();
+            node->bypassed = request->bypass();
         }
         response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::SetNodeBypass(grpc::ServerContext* /*context*/,
+                                             const rps::v1::SetNodeBypassRequest* request,
+                                             rps::v1::SetNodeBypassResponse* response) {
+    try {
+        m_coordinator.setNodeBypass(request->graph_id(), request->node_id(), request->bypassed());
+        response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::InsertNodeOnEdge(grpc::ServerContext* /*context*/,
+                                               const rps::v1::InsertNodeOnEdgeRequest* request,
+                                               rps::v1::InsertNodeOnEdgeResponse* response) {
+    try {
+        auto node = protoNodeToGraphNode(request->node());
+        auto res = m_coordinator.insertNodeOnEdge(
+            request->graph_id(),
+            std::move(node),
+            request->edge_id(),
+            request->node_input_port(),
+            request->node_output_port());
+        response->set_success(true);
+        response->set_node_id(res.nodeId);
+        response->set_in_edge_id(res.inEdgeId);
+        response->set_out_edge_id(res.outEdgeId);
+        spdlog::info("InsertNodeOnEdge: graph={} edge={} -> node={} (in={}, out={})",
+                     request->graph_id(), request->edge_id(),
+                     res.nodeId, res.inEdgeId, res.outEdgeId);
         return grpc::Status::OK;
     } catch (const std::exception& e) {
         response->set_success(false);

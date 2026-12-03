@@ -45,6 +45,7 @@ class GraphEdgeItem(QGraphicsPathItem):
         self.show_pdc_badge = show_pdc_badge
         self._temp_end: QPointF | None = None
         self._hovered = False
+        self._drop_highlighted = False
 
         self.setZValue(1)
         if edge_model is not None:
@@ -52,6 +53,24 @@ class GraphEdgeItem(QGraphicsPathItem):
             self.setAcceptHoverEvents(True)
             self._update_tooltip()
         self.update_path()
+
+    def set_drop_highlight(self, active: bool) -> None:
+        if self._drop_highlighted != active:
+            self._drop_highlighted = active
+            self.prepareGeometryChange()
+            self.update()
+
+    def distance_to_point(self, scene_pos: QPointF, samples: int = 24) -> float:
+        """Compute minimum Euclidean distance from scene_pos to the Bezier curve."""
+        path = self.path()
+        if path.isEmpty():
+            return float("inf")
+        best = float("inf")
+        for i in range(samples + 1):
+            pt = path.pointAtPercent(i / float(samples))
+            d = math.hypot(pt.x() - scene_pos.x(), pt.y() - scene_pos.y())
+            best = min(best, d)
+        return best
 
     def set_temp_end(self, scene_pos: QPointF) -> None:
         self._temp_end = scene_pos
@@ -146,6 +165,12 @@ class GraphEdgeItem(QGraphicsPathItem):
 
         if m is None:
             pen = QPen(QColor("#60A5FA"), 2.2, Qt.PenStyle.DashLine)
+        elif self._drop_highlighted:
+            halo = QPen(QColor(16, 185, 129, 100), 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(halo)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self.path())
+            pen = QPen(QColor("#34D399"), 3.4, Qt.PenStyle.SolidLine)
         elif self.isSelected():
             pen = QPen(QColor("#60A5FA"), 3.0, Qt.PenStyle.DashLine if is_cross else Qt.PenStyle.SolidLine)
         elif self._hovered:
@@ -171,6 +196,21 @@ class GraphEdgeItem(QGraphicsPathItem):
         painter.setBrush(QBrush(pen.color()))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawPolygon(QPolygonF([p1, a1, a2]))
+
+        # Draw midpoint drop-on-wire cue if actively highlighted
+        if self._drop_highlighted:
+            mid = self.path().pointAtPercent(0.5)
+            cue_font = QFont("Consolas", 7.8, QFont.Weight.Bold)
+            painter.setFont(cue_font)
+            cue_txt = "DROP TO INSERT"
+            pw = painter.fontMetrics().horizontalAdvance(cue_txt) + 14.0
+            rect = QRectF(mid.x() - pw * 0.5, mid.y() - 10.0, pw, 20.0)
+            painter.setBrush(QBrush(QColor("#064E3B")))
+            painter.setPen(QPen(QColor("#34D399"), 1.5))
+            painter.drawRoundedRect(rect, 4.0, 4.0)
+            painter.setPen(QColor("#D1FAE5"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, cue_txt)
+            return
 
         # Draw midpoint PDC & Bridge developer badges
         pdc_txt, br_txt = self._badge_texts()

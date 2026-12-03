@@ -87,6 +87,7 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
     m_inputBufferLookup.clear();
     m_nodeOutputBuffer.clear();
     m_delayStates.clear();
+    m_bypassStates.clear();
 
     m_order = graph.topologicalSort();
     if (m_order.empty() && graph.nodeCount() > 0) {
@@ -148,6 +149,33 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
             }
         }
         m_delayStates.emplace(id, std::move(state));
+    }
+
+    // 4. Pre-allocate per-node bypass states (crossfade + latency-compensated dry delay for plugins)
+    for (const auto& [id, node] : graph.nodes()) {
+        if (!nodeSupportsBypass(node)) continue;
+
+        auto st = std::make_unique<BypassState>();
+        const bool initBypassed = node.bypassed ||
+            (node.type == NodeType::Gain && node.gainConfig && node.gainConfig->bypass);
+        st->targetBypassed.store(initBypassed, std::memory_order_relaxed);
+        st->wetMix = initBypassed ? 0.0f : 1.0f;
+
+        uint32_t channels = node.outputPorts[0].layout.effectiveChannelCount();
+        if (channels == 0) channels = 2;
+
+        if (node.type == NodeType::Plugin) {
+            st->silenceBuf = AudioBuffer(channels, blockSize);
+            if (node.latencySamples > 0) {
+                st->delaySamples = node.latencySamples;
+                st->dryDelayRings.resize(channels);
+                for (auto& ring : st->dryDelayRings) {
+                    ring.assign(node.latencySamples, 0.0f);
+                }
+                st->dryScratch = AudioBuffer(channels, blockSize);
+            }
+        }
+        m_bypassStates.emplace(id, std::move(st));
     }
 
     // Decide: parallel or serial?
@@ -312,9 +340,95 @@ AudioBuffer* GraphExecutor::getInputBuffer(const std::string& nodeId, uint32_t p
     return portIt != nodeIt->second.end() ? portIt->second : nullptr;
 }
 
+bool GraphExecutor::setNodeBypass(const std::string& nodeId, bool bypassed) {
+    auto it = m_bypassStates.find(nodeId);
+    if (it == m_bypassStates.end() || !it->second) {
+        return false;
+    }
+    it->second->targetBypassed.store(bypassed, std::memory_order_release);
+    return true;
+}
+
+bool GraphExecutor::isNodeBypassed(const std::string& nodeId) const {
+    auto it = m_bypassStates.find(nodeId);
+    if (it == m_bypassStates.end() || !it->second) {
+        return false;
+    }
+    return it->second->targetBypassed.load(std::memory_order_acquire);
+}
+
 // ---------------------------------------------------------------------------
 // Node implementations — zero allocations in hot path
 // ---------------------------------------------------------------------------
+
+namespace {
+
+/// Push @p input through @p st's latency-compensating circular dry delay ring into @p st.dryScratch.
+void advancePluginDryDelay(const AudioBuffer& input,
+                           std::vector<std::vector<float>>& rings,
+                           uint32_t delaySamples,
+                           uint32_t& writePos,
+                           AudioBuffer& dryOut) {
+    const uint32_t bs = input.blockSize();
+    const uint32_t chCount = std::min({
+        input.numChannels(),
+        dryOut.numChannels(),
+        static_cast<uint32_t>(rings.size())
+    });
+    const uint32_t startPos = writePos;
+    uint32_t endPos = startPos;
+    for (uint32_t ch = 0; ch < chCount; ++ch) {
+        const float* inCh = input.channel(ch);
+        float* outCh = dryOut.channel(ch);
+        float* ring = rings[ch].data();
+        uint32_t pos = startPos;
+        for (uint32_t s = 0; s < bs; ++s) {
+            outCh[s] = ring[pos];
+            ring[pos] = inCh[s];
+            if (++pos == delaySamples) {
+                pos = 0;
+            }
+        }
+        endPos = pos;
+    }
+    writePos = endPos;
+}
+
+/// Apply click-free 64-sample linear wet↔dry crossfade in-place on @p wetOut.
+void applyBypassCrossfade(float& wetMix,
+                          uint32_t fadeSamples,
+                          AudioBuffer& wetOut,
+                          const AudioBuffer& drySrc,
+                          bool wantBypass) {
+    const float targetWet = wantBypass ? 0.0f : 1.0f;
+    if (wetMix == targetWet) {
+        if (wantBypass) {
+            wetOut.copyFrom(drySrc);
+        }
+        return;
+    }
+
+    const uint32_t bs = wetOut.blockSize();
+    const uint32_t chCount = std::min(wetOut.numChannels(), drySrc.numChannels());
+    const float step = (targetWet > wetMix)
+        ? (1.0f / static_cast<float>(fadeSamples))
+        : (-1.0f / static_cast<float>(fadeSamples));
+
+    float mix = wetMix;
+    for (uint32_t s = 0; s < bs; ++s) {
+        mix += step;
+        if ((step > 0.0f && mix >= 1.0f) || (step < 0.0f && mix <= 0.0f)) {
+            mix = targetWet;
+        }
+        const float dryGain = 1.0f - mix;
+        for (uint32_t ch = 0; ch < chCount; ++ch) {
+            wetOut.channel(ch)[s] = wetOut.channel(ch)[s] * mix + drySrc.channel(ch)[s] * dryGain;
+        }
+    }
+    wetMix = mix;
+}
+
+} // namespace
 
 void GraphExecutor::processInputNode(
     const GraphNode& node,
@@ -354,19 +468,31 @@ void GraphExecutor::processGainNode(const GraphNode& node) {
     if (outIt == m_nodeOutputBuffer.end()) return;
     auto* outBuf = outIt->second;
 
-    if (node.gainConfig && node.gainConfig->bypass) {
+    BypassState* bypassState = nullptr;
+    if (auto bit = m_bypassStates.find(node.id); bit != m_bypassStates.end()) {
+        bypassState = bit->second.get();
+    }
+
+    const bool wantBypass = bypassState
+        ? bypassState->targetBypassed.load(std::memory_order_acquire)
+        : (node.bypassed || (node.gainConfig && node.gainConfig->bypass));
+
+    if (wantBypass && (!bypassState || bypassState->wetMix <= 0.0f)) {
         outBuf->copyFrom(*input);
         return;
     }
 
     if (node.gainConfig && node.gainConfig->mute) {
         outBuf->clear();
-        return;
+    } else {
+        outBuf->copyFrom(*input);
+        float gain = node.gainConfig ? node.gainConfig->gain : 1.0f;
+        outBuf->applyGain(gain);
     }
 
-    outBuf->copyFrom(*input);
-    float gain = node.gainConfig ? node.gainConfig->gain : 1.0f;
-    outBuf->applyGain(gain);
+    if (bypassState) {
+        applyBypassCrossfade(bypassState->wetMix, BypassState::kFadeSamples, *outBuf, *input, wantBypass);
+    }
 }
 
 void GraphExecutor::processMixerNode(const GraphNode& node) {
@@ -396,13 +522,47 @@ void GraphExecutor::processPluginNode(const GraphNode& node) {
     if (outIt == m_nodeOutputBuffer.end()) return;
     auto* outBuf = outIt->second;
 
+    BypassState* bypassState = nullptr;
+    if (auto bit = m_bypassStates.find(node.id); bit != m_bypassStates.end()) {
+        bypassState = bit->second.get();
+    }
+
+    // Keep latency-compensating dry delay ring warm every block so toggling bypass ON
+    // at any sample produces immediately valid, phase-aligned dry audio with zero jump.
+    const AudioBuffer* drySrc = input;
+    if (bypassState && bypassState->delaySamples > 0) {
+        advancePluginDryDelay(*input,
+                              bypassState->dryDelayRings,
+                              bypassState->delaySamples,
+                              bypassState->writePos,
+                              bypassState->dryScratch);
+        drySrc = &bypassState->dryScratch;
+    }
+
+    const bool wantBypass = bypassState
+        ? bypassState->targetBypassed.load(std::memory_order_acquire)
+        : node.bypassed;
+
+    if (wantBypass && (!bypassState || bypassState->wetMix <= 0.0f)) {
+        // Fully bypassed steady state: feed pre-allocated silence to keep plugin alive & flush tails
+        if (m_pluginCallback && bypassState) {
+            (void)m_pluginCallback(node.id, bypassState->silenceBuf, *outBuf);
+        }
+        outBuf->copyFrom(*drySrc);
+        return;
+    }
+
     if (m_pluginCallback) {
         bool ok = m_pluginCallback(node.id, *input, *outBuf);
         if (!ok) {
-            outBuf->copyFrom(*input);
+            outBuf->copyFrom(*drySrc);
         }
     } else {
-        outBuf->copyFrom(*input);
+        outBuf->copyFrom(*drySrc);
+    }
+
+    if (bypassState) {
+        applyBypassCrossfade(bypassState->wetMix, BypassState::kFadeSamples, *outBuf, *drySrc, wantBypass);
     }
 }
 
@@ -413,6 +573,19 @@ void GraphExecutor::processChannelRouterNode(const GraphNode& node) {
     auto outIt = m_nodeOutputBuffer.find(node.id);
     if (outIt == m_nodeOutputBuffer.end()) return;
     auto* outBuf = outIt->second;
+
+    BypassState* bypassState = nullptr;
+    if (auto bit = m_bypassStates.find(node.id); bit != m_bypassStates.end()) {
+        bypassState = bit->second.get();
+    }
+    const bool wantBypass = bypassState
+        ? bypassState->targetBypassed.load(std::memory_order_acquire)
+        : node.bypassed;
+
+    if (wantBypass && (!bypassState || bypassState->wetMix <= 0.0f)) {
+        outBuf->copyFrom(*input);
+        return;
+    }
 
     outBuf->clear();
 
@@ -432,6 +605,10 @@ void GraphExecutor::processChannelRouterNode(const GraphNode& node) {
             float* dst = outBuf->channel(outCh);
             std::copy(src, src + blockSize, dst);
         }
+    }
+
+    if (bypassState) {
+        applyBypassCrossfade(bypassState->wetMix, BypassState::kFadeSamples, *outBuf, *input, wantBypass);
     }
 }
 
@@ -611,6 +788,11 @@ void GraphExecutor::processDelayNode(const GraphNode& node) {
     if (outIt == m_nodeOutputBuffer.end()) return;
     auto* outBuf = outIt->second;
 
+    BypassState* bypassState = nullptr;
+    if (auto bit = m_bypassStates.find(node.id); bit != m_bypassStates.end()) {
+        bypassState = bit->second.get();
+    }
+
     auto stateIt = m_delayStates.find(node.id);
     if (stateIt == m_delayStates.end() || stateIt->second.delaySamples == 0) {
         outBuf->copyFrom(*input);
@@ -643,6 +825,11 @@ void GraphExecutor::processDelayNode(const GraphNode& node) {
         endPos = pos;
     }
     state.writePos = endPos;
+
+    if (bypassState) {
+        const bool wantBypass = bypassState->targetBypassed.load(std::memory_order_acquire);
+        applyBypassCrossfade(bypassState->wetMix, BypassState::kFadeSamples, *outBuf, *input, wantBypass);
+    }
 }
 
 } // namespace rps::coordinator

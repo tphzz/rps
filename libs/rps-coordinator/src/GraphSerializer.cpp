@@ -57,6 +57,10 @@ json::object nodeToJson(const GraphNode& node) {
         obj["sliceHint"] = node.sliceHint;
     }
 
+    if (node.bypassed) {
+        obj["bypassed"] = true;
+    }
+
     json::object config;
     switch (node.type) {
         case NodeType::Input:
@@ -135,7 +139,7 @@ json::object nodeToJson(const GraphNode& node) {
                 config["layout"] = layoutToJson(node.gainConfig->layout);
                 config["gain"] = static_cast<double>(node.gainConfig->gain);
                 config["mute"] = node.gainConfig->mute;
-                config["bypass"] = node.gainConfig->bypass;
+                config["bypass"] = node.bypassed || node.gainConfig->bypass;
             }
             break;
         case NodeType::Delay:
@@ -163,15 +167,31 @@ GraphNode nodeFromJson(const json::object& obj) {
 
     const auto& config = obj.at("config").as_object();
 
+    auto applyCommonFields = [&](GraphNode& node) {
+        if (obj.contains("latencySamples")) {
+            node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
+        }
+        if (obj.contains("linkedNodeId")) {
+            node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
+        }
+        if (obj.contains("sliceHint")) {
+            node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+        }
+        if (obj.contains("bypassed")) {
+            node.bypassed = obj.at("bypassed").as_bool();
+            if (node.type == NodeType::Gain && node.gainConfig) {
+                node.gainConfig->bypass = node.bypassed;
+            }
+        }
+    };
+
     switch (*typeOpt) {
         case NodeType::Input: {
             InputNodeConfig c;
             if (config.contains("layout")) c.layout = layoutFromJson(config.at("layout").as_object());
             if (config.contains("shmName")) c.shmName = json::value_to<std::string>(config.at("shmName"));
             auto node = createInputNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Output: {
@@ -179,9 +199,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (config.contains("layout")) c.layout = layoutFromJson(config.at("layout").as_object());
             if (config.contains("shmName")) c.shmName = json::value_to<std::string>(config.at("shmName"));
             auto node = createOutputNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Plugin: {
@@ -192,9 +210,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             ChannelLayout ioLayout;
             if (config.contains("ioLayout")) ioLayout = layoutFromJson(config.at("ioLayout").as_object());
             auto node = createPluginNode(id, c, ioLayout);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Mixer: {
@@ -207,9 +223,7 @@ GraphNode nodeFromJson(const json::object& obj) {
                 }
             }
             auto node = createMixerNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::ChannelRouter: {
@@ -222,9 +236,7 @@ GraphNode nodeFromJson(const json::object& obj) {
                 }
             }
             auto node = createChannelRouterNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Downmix: {
@@ -232,9 +244,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (config.contains("inputLayout")) c.inputLayout = layoutFromJson(config.at("inputLayout").as_object());
             if (config.contains("outputLayout")) c.outputLayout = layoutFromJson(config.at("outputLayout").as_object());
             auto node = createDownmixNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Send: {
@@ -242,9 +252,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (config.contains("layout")) c.layout = layoutFromJson(config.at("layout").as_object());
             if (config.contains("shmName")) c.shmName = json::value_to<std::string>(config.at("shmName"));
             auto node = createSendNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Receive: {
@@ -252,9 +260,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (config.contains("layout")) c.layout = layoutFromJson(config.at("layout").as_object());
             if (config.contains("shmName")) c.shmName = json::value_to<std::string>(config.at("shmName"));
             auto node = createReceiveNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::SidechainInput: {
@@ -262,9 +268,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (config.contains("layout")) c.layout = layoutFromJson(config.at("layout").as_object());
             if (config.contains("shmName")) c.shmName = json::value_to<std::string>(config.at("shmName"));
             auto node = createSidechainInputNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Gain: {
@@ -274,9 +278,7 @@ GraphNode nodeFromJson(const json::object& obj) {
             if (config.contains("mute")) c.mute = config.at("mute").as_bool();
             if (config.contains("bypass")) c.bypass = config.at("bypass").as_bool();
             auto node = createGainNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
         case NodeType::Delay: {
@@ -286,9 +288,7 @@ GraphNode nodeFromJson(const json::object& obj) {
                 c.delaySamples = static_cast<uint32_t>(config.at("delaySamples").as_int64());
             }
             auto node = createDelayNode(id, c);
-            if (obj.contains("latencySamples")) node.latencySamples = static_cast<uint32_t>(obj.at("latencySamples").as_int64());
-            if (obj.contains("linkedNodeId")) node.linkedNodeId = json::value_to<std::string>(obj.at("linkedNodeId"));
-            if (obj.contains("sliceHint")) node.sliceHint = json::value_to<std::string>(obj.at("sliceHint"));
+            applyCommonFields(node);
             return node;
         }
     }

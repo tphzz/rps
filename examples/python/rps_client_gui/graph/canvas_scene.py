@@ -20,7 +20,8 @@ class GraphScene(QGraphicsScene):
     slice_selected = Signal(object)      # SliceModel | None
     connection_requested = Signal(str, int, str, int)  # src_node, src_port, dst_node, dst_port
     node_gui_toggled = Signal(str)       # node_id
-    delete_requested = Signal(list, list)  # (node_ids: list[str], edge_ids: list[str])
+    node_bypass_toggled = Signal(str, bool)  # (node_id, new_bypassed)
+    delete_requested = Signal(list, list, bool)  # (node_ids, edge_ids, heal_bypass)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -39,10 +40,11 @@ class GraphScene(QGraphicsScene):
         self.snap_to_grid = True
         self.grid_step = 20.0
 
-        # Interactive wire-drag state
+        # Interactive wire-drag & drop-on-wire state
         self._drag_source_socket: PortSocketItem | None = None
         self._drag_temp_edge: GraphEdgeItem | None = None
         self._drag_hover_target: PortSocketItem | None = None
+        self._drop_highlight_edge_id: str | None = None
 
         self.selectionChanged.connect(self._on_selection_changed)
 
@@ -92,6 +94,7 @@ class GraphScene(QGraphicsScene):
 
     def clear_graph(self) -> None:
         self._cancel_wire_drag()
+        self._drop_highlight_edge_id = None
         self._graph = None
         self._node_items.clear()
         self._edge_items.clear()
@@ -103,6 +106,7 @@ class GraphScene(QGraphicsScene):
     def load_graph(self, graph: GraphDetailModel, reset_positions: bool = False) -> None:
         """Render GraphDetailModel onto the scene, preserving user-dragged positions."""
         self._cancel_wire_drag()
+        self._drop_highlight_edge_id = None
         prev_graph_id = self._graph.graph_id if self._graph else None
         if reset_positions or prev_graph_id != graph.graph_id:
             self._saved_positions.clear()
@@ -189,12 +193,16 @@ class GraphScene(QGraphicsScene):
         type_map = {n.node_id: n.node_type for n in vis_nodes}
         auto_pos = compute_layered_layout(all_ids, edge_pairs, node_types=type_map)
 
+        connected_dest_nodes = {e.dest_node_id for e in graph.edges}
+        is_active = graph.state == "active"
+
         for n in vis_nodes:
             item = GraphNodeItem(
                 n,
                 sample_rate=graph.sample_rate,
                 on_moved=self._on_node_moved,
                 on_gui_toggle=lambda nid: self.node_gui_toggled.emit(nid),
+                on_bypass_toggle=lambda nid, byp: self.node_bypass_toggled.emit(nid, byp),
             )
             if n.node_id in self._saved_positions:
                 px, py = self._saved_positions[n.node_id]
@@ -202,6 +210,14 @@ class GraphScene(QGraphicsScene):
                 px, py = auto_pos.get(n.node_id, (0.0, 0.0))
                 self._saved_positions[n.node_id] = (px, py)
             item.setPos(px, py)
+            if (
+                is_active
+                and not n.is_pdc_node
+                and n.node_type not in ("input", "sidechain_input", "receive")
+                and n.input_port_count > 0
+                and n.node_id not in connected_dest_nodes
+            ):
+                item.set_dormant(True)
             if n.node_id in self._validation_errors:
                 item.set_validation_error(self._validation_errors[n.node_id])
             if n.node_id in sel_nodes:
@@ -286,22 +302,72 @@ class GraphScene(QGraphicsScene):
                 return
         self.node_selected.emit(None)
 
-    def delete_selected_items(self) -> None:
+    @staticmethod
+    def normalize_edge_id(edge_id: str) -> str:
+        """Map expanded PDC split edge IDs (__pre / __post) back to their logical edge ID."""
+        if edge_id.endswith("__pre"):
+            return edge_id[:-5]
+        if edge_id.endswith("__post"):
+            return edge_id[:-6]
+        return edge_id
+
+    def edge_near(self, scene_pos: QPointF, radius: float = 20.0) -> str | None:
+        """Find the nearest logical edge_id within @p radius scene pixels of @p scene_pos."""
+        best_dist = radius
+        best_edge_id: str | None = None
+        for eid, edge_item in self._edge_items.items():
+            if edge_item.model is None:
+                continue
+            d = edge_item.distance_to_point(scene_pos)
+            if d <= best_dist:
+                best_dist = d
+                best_edge_id = self.normalize_edge_id(eid)
+        return best_edge_id
+
+    def set_drop_highlight_edge(self, logical_edge_id: str | None) -> None:
+        """Highlight (or clear) candidate wire for drag-and-drop inline node insertion."""
+        if self._drop_highlight_edge_id == logical_edge_id:
+            return
+        self._drop_highlight_edge_id = logical_edge_id
+        for eid, edge_item in self._edge_items.items():
+            matched = logical_edge_id is not None and self.normalize_edge_id(eid) == logical_edge_id
+            edge_item.set_drop_highlight(matched)
+
+    def set_node_bypass_visual(self, node_id: str, bypassed: bool) -> None:
+        """Update a node card's bypass state immediately for responsive optimistic feedback."""
+        item = self._node_items.get(node_id)
+        if item is None or item.model.is_pdc_node:
+            return
+        item.model.bypassed = bypassed
+        if item.model.node_type == "gain":
+            item.model.gain_bypass = bypassed
+        item._update_tooltip()
+        item.update()
+
+    def has_selected_bypassable_node(self) -> bool:
+        return any(
+            isinstance(it, GraphNodeItem) and it.model.supports_bypass
+            for it in self.selectedItems()
+        )
+
+    def toggle_bypass_selected_items(self) -> None:
+        """Toggle bypass on all selected bypassable nodes."""
+        for it in self.selectedItems():
+            if isinstance(it, GraphNodeItem) and it.model.supports_bypass:
+                self.node_bypass_toggled.emit(it.model.node_id, not it.model.bypassed)
+
+    def delete_selected_items(self, heal_bypass: bool = True) -> None:
         node_ids: list[str] = []
         edge_ids: list[str] = []
         for it in self.selectedItems():
             if isinstance(it, GraphNodeItem) and not it.model.is_pdc_node:
                 node_ids.append(it.model.node_id)
             elif isinstance(it, GraphEdgeItem) and it.model is not None:
-                eid = it.model.edge_id
-                if eid.endswith("__pre"):
-                    eid = eid[:-5]
-                elif eid.endswith("__post"):
-                    eid = eid[:-6]
+                eid = self.normalize_edge_id(it.model.edge_id)
                 if eid not in edge_ids:
                     edge_ids.append(eid)
         if node_ids or edge_ids:
-            self.delete_requested.emit(node_ids, edge_ids)
+            self.delete_requested.emit(node_ids, edge_ids, heal_bypass)
 
     # --- Interactive wire dragging from PortSocketItem ---
 

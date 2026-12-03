@@ -127,9 +127,11 @@ service RpsService {
   rpc SaveGraph(SaveGraphRequest) returns (SaveGraphResponse);
   rpc LoadGraph(LoadGraphRequest) returns (LoadGraphResponse);
 
-  // Live dynamic mutation (Slice 5): atomic off-RT graph swap & live gain updates.
+  // Live dynamic mutation (Slice 5): atomic off-RT graph swap, inline edge splice, live gain & bypass.
   rpc SwapGraphLive(SwapGraphLiveRequest) returns (SwapGraphLiveResponse);
   rpc SetNodeGain(SetNodeGainRequest) returns (SetNodeGainResponse);
+  rpc SetNodeBypass(SetNodeBypassRequest) returns (SetNodeBypassResponse);
+  rpc InsertNodeOnEdge(InsertNodeOnEdgeRequest) returns (InsertNodeOnEdgeResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +566,7 @@ message GraphNodeMsg {
   string type = 2;                // "input", "output", "plugin", "gain", "mixer", etc.
   uint32 latency_samples = 3;
   string slice_hint = 4;          // For default slicing strategy
+  bool bypassed = 5;              // Initial bypass state (1-in/1-out processing nodes)
 
   // Plugin config (type="plugin")
   string plugin_path = 10;
@@ -631,6 +634,7 @@ message ConnectNodesRequest {
   uint32 source_port = 3;
   string dest_node_id = 4;
   uint32 dest_port = 5;
+  bool replace_existing = 6;      // If true, atomically replace any existing edge into (dest_node_id, dest_port)
 }
 
 message ConnectNodesResponse {
@@ -744,6 +748,7 @@ message GraphNodeDetail {
   uint32 delay_samples = 18;              // DelayNode configured samples
   repeated float mixer_input_gains = 19;  // MixerNode per-input gains
   string plugin_uid = 20;                 // Optional sub-plugin UID for plugin nodes
+  bool bypassed = 21;                     // Universal live bypass state (Plugin, Gain, Delay, ChannelRouter)
 }
 
 message GraphEdgeDetail {
@@ -812,6 +817,7 @@ message GetGraphDetailResponse {
 message RemoveNodeRequest {
   string graph_id = 1;
   string node_id = 2;
+  bool heal_bypass = 3;           // If true, bridge single incoming edge to compatible outgoing edges before removing
 }
 
 message RemoveNodeResponse {}
@@ -926,4 +932,31 @@ message SetNodeGainRequest {
 message SetNodeGainResponse {
   bool success = 1;
   string error = 2;
+}
+
+message SetNodeBypassRequest {
+  string graph_id = 1;
+  string node_id = 2;
+  bool bypassed = 3;
+}
+
+message SetNodeBypassResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message InsertNodeOnEdgeRequest {
+  string graph_id = 1;
+  GraphNodeMsg node = 2;
+  string edge_id = 3;             // Existing edge (A -> B) to splice the new node onto
+  uint32 node_input_port = 4;     // Input port index on the inserted node (default 0)
+  uint32 node_output_port = 5;    // Output port index on the inserted node (default 0)
+}
+
+message InsertNodeOnEdgeResponse {
+  bool success = 1;
+  string error = 2;
+  string node_id = 3;
+  string in_edge_id = 4;
+  string out_edge_id = 5;
 }

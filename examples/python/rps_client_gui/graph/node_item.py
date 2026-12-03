@@ -91,7 +91,7 @@ class PortSocketItem(QGraphicsEllipseItem):
 class GraphNodeItem(QGraphicsItem):
     """Visual card representing one RPS graph node (or expanded synthetic PDC node)."""
 
-    WIDTH = 228.0
+    WIDTH = 248.0
     HEADER_H = 28.0
     PORT_ROW_H = 22.0
     FOOTER_H = 28.0
@@ -103,13 +103,19 @@ class GraphNodeItem(QGraphicsItem):
         sample_rate: int,
         on_moved: Callable[[GraphNodeItem], None] | None = None,
         on_gui_toggle: Callable[[str], None] | None = None,
+        on_bypass_toggle: Callable[[str, bool], None] | None = None,
     ):
         super().__init__()
         self.model = model
         self.sample_rate = sample_rate
         self._on_moved = on_moved
         self._on_gui_toggle = on_gui_toggle
+        self._on_bypass_toggle = on_bypass_toggle
         self._validation_error = ""
+        self._dormant = False
+        self._bypass_hovered = False
+        self._gui_hovered = False
+        self._base_tooltip = ""
         self.input_ports: list[PortSocketItem] = []
         self.output_ports: list[PortSocketItem] = []
 
@@ -118,13 +124,31 @@ class GraphNodeItem(QGraphicsItem):
             | QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
         )
+        self.setAcceptHoverEvents(True)
         self.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
         self.setZValue(2)
 
         self._height = self._compute_height()
-        self._gui_btn_rect = QRectF(self.WIDTH - 46.0, 5.0, 38.0, 18.0)
+        self._gui_btn_rect = QRectF()
+        self._bypass_btn_rect = QRectF()
+        self._compute_button_rects()
         self._build_ports()
         self._update_tooltip()
+
+    def _compute_button_rects(self) -> None:
+        m = self.model
+        if m.node_type == "plugin":
+            self._gui_btn_rect = QRectF(self.WIDTH - 46.0, 5.0, 38.0, 18.0)
+        else:
+            self._gui_btn_rect = QRectF()
+
+        if m.supports_bypass:
+            if m.node_type == "plugin":
+                self._bypass_btn_rect = QRectF(self._gui_btn_rect.left() - 26.0, 5.0, 22.0, 18.0)
+            else:
+                self._bypass_btn_rect = QRectF(self.WIDTH - 30.0, 5.0, 22.0, 18.0)
+        else:
+            self._bypass_btn_rect = QRectF()
 
     def _compute_height(self) -> float:
         port_rows = max(self.model.input_port_count, self.model.output_port_count, 1)
@@ -133,28 +157,29 @@ class GraphNodeItem(QGraphicsItem):
 
     def _subtitle_text(self) -> str:
         m = self.model
+        byp_prefix = "[BYPASSED] " if (m.bypassed and m.supports_bypass) else ""
         if m.is_pdc_node:
             ms = samples_to_ms(m.delay_samples, self.sample_rate)
             return f"Compensating delay • +{ms:.2f} ms"
         if m.node_type == "plugin":
-            return f"{m.node_id}  [{m.plugin_format.upper()}]"
+            return f"{byp_prefix}{m.node_id}  [{m.plugin_format.upper()}]"
         if m.node_type == "gain":
             db = "-inf" if m.gain_value <= 1e-6 else f"{20.0 * math.log10(m.gain_value):+.1f} dB"
             flags = []
             if m.gain_mute:
                 flags.append("MUTE")
-            if m.gain_bypass:
-                flags.append("BYPASS")
+            if m.bypassed or m.gain_bypass:
+                flags.append("BYPASSED")
             flag_str = f"  [{','.join(flags)}]" if flags else ""
             return f"Gain: {db} ({m.gain_value:.2f}x){flag_str}"
         if m.node_type == "delay":
             ms = samples_to_ms(m.delay_samples, self.sample_rate)
-            return f"Delay: {m.delay_samples} smp ({ms:.2f} ms)"
+            return f"{byp_prefix}Delay: {m.delay_samples} smp ({ms:.2f} ms)"
         if m.node_type == "mixer":
             return f"Mixer • {m.input_port_count} in → {m.channel_format}"
         if m.node_type in ("input", "output", "sidechain_input"):
             return f"{m.channel_format} ({m.output_channels or m.input_channels}ch)"
-        return m.channel_format
+        return f"{byp_prefix}{m.channel_format}"
 
     def _build_ports(self) -> None:
         extra_detail = 18.0 if self._subtitle_text() else 0.0
@@ -181,6 +206,7 @@ class GraphNodeItem(QGraphicsItem):
             or model.output_port_count != self.model.output_port_count
         )
         self.model = model
+        self._compute_button_rects()
         if ports_changed:
             self.prepareGeometryChange()
             for p in self.input_ports + self.output_ports:
@@ -198,6 +224,12 @@ class GraphNodeItem(QGraphicsItem):
         self._update_tooltip()
         self.update()
 
+    def set_dormant(self, dormant: bool) -> None:
+        if self._dormant != dormant:
+            self._dormant = dormant
+            self._update_tooltip()
+            self.update()
+
     def _update_tooltip(self) -> None:
         m = self.model
         own_ms = samples_to_ms(m.latency_samples, self.sample_rate)
@@ -213,22 +245,61 @@ class GraphNodeItem(QGraphicsItem):
             lines.append(f"Slice Hint: {m.slice_hint}")
         if m.plugin_path:
             lines.append(f"Plugin: {m.plugin_path}")
+        if m.bypassed and m.supports_bypass:
+            if m.node_type == "plugin":
+                lines.append("Status: BYPASSED (latency-compensated dry pass-through)")
+            else:
+                lines.append("Status: BYPASSED (dry pass-through)")
+        if self._dormant:
+            lines.append("Status: UNWIRED (dormant — connect input port to process audio)")
         if self._validation_error:
             lines.append(f"VALIDATION ERROR: {self._validation_error}")
-        self.setToolTip("\n".join(lines))
+        self._base_tooltip = "\n".join(lines)
+        if not self._bypass_hovered and not self._gui_hovered:
+            self.setToolTip(self._base_tooltip)
+
+    def _apply_hover_tooltip(self) -> None:
+        if self._bypass_hovered:
+            self.setToolTip(
+                "Bypassed — click to re-enable (B)" if self.model.bypassed else "Bypass node (B)"
+            )
+        elif self._gui_hovered:
+            self.setToolTip(
+                "Close native plugin GUI" if self.model.gui_open else "Open native plugin GUI"
+            )
+        else:
+            self.setToolTip(self._base_tooltip)
 
     def boundingRect(self) -> QRectF:
         return QRectF(-8.0, -4.0, self.WIDTH + 16.0, self._height + 8.0)
 
+    def _draw_power_icon(self, painter: QPainter, rect: QRectF, color: QColor) -> None:
+        cx = rect.center().x()
+        cy = rect.center().y() + 0.5
+        rad = 4.6
+        arc_rect = QRectF(cx - rad, cy - rad, rad * 2.0, rad * 2.0)
+        pen = QPen(color, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # 284° arc open at 12 o'clock (gap from 52° to 128° in Qt counter-clockwise degrees)
+        painter.drawArc(arc_rect, 128 * 16, 284 * 16)
+        painter.drawLine(QPointF(cx, cy - rad - 1.0), QPointF(cx, cy - 0.5))
+
     def paint(self, painter: QPainter, option: QStyleOptionGraphicsItem, widget: QWidget | None = None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         m = self.model
+        is_bypassed = bool(m.bypassed and m.supports_bypass)
         rect = QRectF(0.0, 0.0, self.WIDTH, self._height)
 
         # Card shadow + background
         body_path = QPainterPath()
         body_path.addRoundedRect(rect, 7.0, 7.0)
-        bg = QColor("#2C2214") if m.is_pdc_node else QColor(COLOR_BG_CARD)
+        if m.is_pdc_node:
+            bg = QColor("#2C2214")
+        elif is_bypassed:
+            bg = QColor("#1A1D24")
+        else:
+            bg = QColor(COLOR_BG_CARD)
         painter.fillPath(body_path, QBrush(bg))
 
         # Header band
@@ -237,27 +308,49 @@ class GraphNodeItem(QGraphicsItem):
         hdr_clip = QPainterPath()
         hdr_clip.addRect(QRectF(0.0, 0.0, self.WIDTH, self.HEADER_H))
         hdr_color = node_header_color(m.node_type, m.plugin_format, m.is_pdc_node)
+        if is_bypassed:
+            hdr_color = QColor(
+                (hdr_color.red() * 35 + 45 * 65) // 100,
+                (hdr_color.green() * 35 + 52 * 65) // 100,
+                (hdr_color.blue() * 35 + 66 * 65) // 100,
+            )
         painter.fillPath(hdr_path.intersected(hdr_clip), QBrush(hdr_color))
         # Square off bottom of header band
         painter.fillRect(QRectF(0.0, self.HEADER_H - 6.0, self.WIDTH, 6.0), QBrush(hdr_color))
 
-        # Slice tag pill in top-left or right of header
+        # Header right-to-left controls: [GUI] ← [⏻] ← [S0] ← [UNWIRED]
         title_right = self.WIDTH - 8.0
         if m.node_type == "plugin":
             # Inline GUI toggle button
-            btn_bg = QColor(COLOR_OK) if m.gui_open else QColor("#1E293B")
-            painter.setPen(QPen(QColor("#94A3B8"), 1.0))
+            btn_bg = QColor(COLOR_OK) if m.gui_open else QColor("#273549" if self._gui_hovered else "#1E293B")
+            btn_border = QColor("#E2E8F0" if self._gui_hovered else "#94A3B8")
+            painter.setPen(QPen(btn_border, 1.0))
             painter.setBrush(QBrush(btn_bg))
             painter.drawRoundedRect(self._gui_btn_rect, 3.0, 3.0)
             gui_font = QFont("Segoe UI", 7.5, QFont.Weight.Bold)
             painter.setFont(gui_font)
             painter.setPen(QColor("#0F172A" if m.gui_open else "#E2E8F0"))
             painter.drawText(self._gui_btn_rect, Qt.AlignmentFlag.AlignCenter, "GUI")
-            title_right = self._gui_btn_rect.left() - 6.0
+            title_right = self._gui_btn_rect.left() - 4.0
+
+        if not self._bypass_btn_rect.isEmpty():
+            if is_bypassed:
+                b_bg = QColor("#EF4444" if self._bypass_hovered else "#DC2626")
+                b_border = QColor("#FDE68A" if self._bypass_hovered else "#FCA5A5")
+                icon_col = QColor("#FFFFFF")
+            else:
+                b_bg = QColor("#273549" if self._bypass_hovered else "#1E293B")
+                b_border = QColor("#4ADE80" if self._bypass_hovered else "#64748B")
+                icon_col = QColor("#86EFAC" if self._bypass_hovered else "#4ADE80")
+            painter.setPen(QPen(b_border, 1.1))
+            painter.setBrush(QBrush(b_bg))
+            painter.drawRoundedRect(self._bypass_btn_rect, 3.0, 3.0)
+            self._draw_power_icon(painter, self._bypass_btn_rect, icon_col)
+            title_right = self._bypass_btn_rect.left() - 4.0
 
         # Slice index badge next to title
         if m.slice_index >= 0 and not m.is_pdc_node:
-            slice_rect = QRectF(title_right - 26.0, 5.0, 24.0, 18.0)
+            slice_rect = QRectF(title_right - 24.0, 5.0, 24.0, 18.0)
             s_col = slice_accent_color(m.slice_index)
             painter.setPen(QPen(s_col, 1.0))
             s_fill = QColor(s_col)
@@ -269,10 +362,22 @@ class GraphNodeItem(QGraphicsItem):
             painter.drawText(slice_rect, Qt.AlignmentFlag.AlignCenter, f"S{m.slice_index}")
             title_right = slice_rect.left() - 4.0
 
+        # Dormant / unwired pill on active graphs
+        if self._dormant and not m.is_pdc_node:
+            pill_w = 50.0
+            pill_rect = QRectF(title_right - pill_w, 5.0, pill_w, 18.0)
+            painter.setPen(QPen(QColor("#94A3B8"), 1.0, Qt.PenStyle.DashLine))
+            painter.setBrush(QBrush(QColor(15, 23, 42, 180)))
+            painter.drawRoundedRect(pill_rect, 3.0, 3.0)
+            painter.setFont(QFont("Consolas", 6.8, QFont.Weight.Bold))
+            painter.setPen(QColor("#CBD5E1"))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, "UNWIRED")
+            title_right = pill_rect.left() - 4.0
+
         # Header title
         title_font = QFont("Segoe UI", 9.0, QFont.Weight.Bold)
         painter.setFont(title_font)
-        painter.setPen(QColor("#FFFFFF"))
+        painter.setPen(QColor("#CBD5E1" if is_bypassed else "#FFFFFF"))
         title_rect = QRectF(8.0, 0.0, max(20.0, title_right - 8.0), self.HEADER_H)
         fm = painter.fontMetrics()
         elided_title = fm.elidedText(m.display_title, Qt.TextElideMode.ElideRight, int(title_rect.width()))
@@ -282,7 +387,13 @@ class GraphNodeItem(QGraphicsItem):
         sub = self._subtitle_text()
         if sub:
             painter.setFont(QFont("Consolas", 7.8))
-            painter.setPen(QColor(COLOR_PDC_TEXT if m.is_pdc_node else COLOR_TEXT_DIM))
+            if m.is_pdc_node:
+                sub_col = QColor(COLOR_PDC_TEXT)
+            elif is_bypassed:
+                sub_col = QColor("#FCA5A5")
+            else:
+                sub_col = QColor(COLOR_TEXT_DIM)
+            painter.setPen(sub_col)
             sub_rect = QRectF(10.0, self.HEADER_H + 4.0, self.WIDTH - 20.0, 16.0)
             painter.drawText(
                 sub_rect,
@@ -293,7 +404,7 @@ class GraphNodeItem(QGraphicsItem):
         # Port labels
         port_font = QFont("Consolas", 7.8)
         painter.setFont(port_font)
-        painter.setPen(QColor(COLOR_TEXT))
+        painter.setPen(QColor("#94A3B8" if is_bypassed else COLOR_TEXT))
         for p in self.input_ports:
             py = p.pos().y()
             painter.drawText(
@@ -344,32 +455,69 @@ class GraphNodeItem(QGraphicsItem):
         painter.setPen(QColor("#93C5FD" if m.cumulative_latency_samples > 0 else "#6B7280"))
         painter.drawText(cum_rect, Qt.AlignmentFlag.AlignCenter, cum_text)
 
-        # Card outline (error / selected / PDC dashed / default)
+        # Card outline (error / selected / PDC dashed / bypassed dashed / dormant dashed / default)
         if self._validation_error:
             pen = QPen(QColor(COLOR_ERR), 2.4)
         elif self.isSelected():
             pen = QPen(QColor("#60A5FA"), 2.2)
         elif m.is_pdc_node:
             pen = QPen(QColor("#F59E0B"), 1.8, Qt.PenStyle.DashLine)
+        elif is_bypassed:
+            pen = QPen(QColor("#F59E0B"), 1.6, Qt.PenStyle.DashLine)
+        elif self._dormant:
+            pen = QPen(QColor("#64748B"), 1.6, Qt.PenStyle.DashLine)
         else:
             pen = QPen(QColor(COLOR_BORDER), 1.2)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(body_path)
 
+    def hoverMoveEvent(self, event) -> None:
+        in_byp = not self._bypass_btn_rect.isEmpty() and self._bypass_btn_rect.contains(event.pos())
+        in_gui = self.model.node_type == "plugin" and self._gui_btn_rect.contains(event.pos())
+        if in_byp != self._bypass_hovered or in_gui != self._gui_hovered:
+            self._bypass_hovered = in_byp
+            self._gui_hovered = in_gui
+            if in_byp or in_gui:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+            self._apply_hover_tooltip()
+            self.update()
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        if self._bypass_hovered or self._gui_hovered:
+            self._bypass_hovered = False
+            self._gui_hovered = False
+            self.unsetCursor()
+            self.setToolTip(self._base_tooltip)
+            self.update()
+        super().hoverLeaveEvent(event)
+
     def mousePressEvent(self, event) -> None:
-        if (
-            self.model.node_type == "plugin"
-            and event.button() == Qt.MouseButton.LeftButton
-            and self._gui_btn_rect.contains(event.pos())
-        ):
-            if self._on_gui_toggle:
-                self._on_gui_toggle(self.model.node_id)
-            event.accept()
-            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self._bypass_btn_rect.isEmpty() and self._bypass_btn_rect.contains(event.pos()):
+                if self._on_bypass_toggle:
+                    self._on_bypass_toggle(self.model.node_id, not self.model.bypassed)
+                event.accept()
+                return
+            if self.model.node_type == "plugin" and self._gui_btn_rect.contains(event.pos()):
+                if self._on_gui_toggle:
+                    self._on_gui_toggle(self.model.node_id)
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if not self._bypass_btn_rect.isEmpty() and self._bypass_btn_rect.contains(event.pos()):
+            if event.button() == Qt.MouseButton.LeftButton and self._on_bypass_toggle:
+                self._on_bypass_toggle(self.model.node_id, not self.model.bypassed)
+            event.accept()
+            return
+        if self.model.node_type == "plugin" and self._gui_btn_rect.contains(event.pos()):
+            event.accept()
+            return
         if self.model.node_type == "plugin" and self._on_gui_toggle:
             self._on_gui_toggle(self.model.node_id)
             event.accept()

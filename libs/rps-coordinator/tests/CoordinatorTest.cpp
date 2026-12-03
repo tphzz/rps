@@ -130,22 +130,142 @@ TEST(Coordinator_ActivatePerformance) {
 }
 
 // ---------------------------------------------------------------------------
-// Cannot modify active graph
+// Live topology editing on active in-process graphs
 // ---------------------------------------------------------------------------
 
-TEST(Coordinator_CannotModifyActiveGraph) {
+TEST(Coordinator_LiveAddRemoveConnectDisconnect_InProcess) {
     Coordinator coord;
-    auto gId = coord.createGraph({48000, 128});
-    coord.addNode(gId, createInputNode("in", {{ChannelFormat::Stereo, 2}, ""}));
-    coord.addNode(gId, createGainNode("gain", {{ChannelFormat::Stereo, 2}, 0.5f, false, false}));
-    coord.addNode(gId, createOutputNode("out", {{ChannelFormat::Stereo, 2}, ""}));
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    auto gId = coord.createGraph({48000, 64});
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    coord.addNode(gId, createGainNode("gain", {stereo, 0.5f, false, false}));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
     coord.connectNodes(gId, "in", 0, "gain", 0);
     coord.connectNodes(gId, "gain", 0, "out", 0);
     coord.activateGraph(gId);
 
-    ASSERT_THROWS(coord.addNode(gId, createGainNode("g2", {{ChannelFormat::Stereo, 2}, 1.0f, false, false})));
-    ASSERT_THROWS(coord.removeNode(gId, "gain"));
-    ASSERT_THROWS(coord.connectNodes(gId, "in", 0, "out", 0));
+    auto runOneBlock = [&](float inVal) -> float {
+        std::unordered_map<std::string, AudioBuffer> ins;
+        std::unordered_map<std::string, AudioBuffer> outs;
+        ins.emplace("in", AudioBuffer(2, 64));
+        outs.emplace("out", AudioBuffer(2, 64));
+        for (uint32_t s = 0; s < 64; ++s) {
+            ins.at("in").channel(0)[s] = inVal;
+            ins.at("in").channel(1)[s] = inVal;
+        }
+        coord.getExecutor(gId)->processBlock(ins, outs);
+        return outs.at("out").channel(0)[0];
+    };
+
+    ASSERT_NEAR(runOneBlock(1.0f), 0.5f, 1e-5f);
+
+    // 1. Live-add a dormant node: audio stays 0.5
+    coord.addNode(gId, createGainNode("gain2", {stereo, 0.25f, false, false}));
+    ASSERT_NEAR(runOneBlock(1.0f), 0.5f, 1e-5f);
+
+    // 2. Wire gain -> gain2 -> out using replaceExisting=true on out:0
+    coord.connectNodes(gId, "gain", 0, "gain2", 0);
+    auto outEdge = coord.connectNodes(gId, "gain2", 0, "out", 0, /*replaceExisting=*/true);
+    ASSERT_NEAR(runOneBlock(1.0f), 0.125f, 1e-5f);
+
+    // 3. Disconnect output wire live -> produces clean silence (0.0)
+    coord.disconnectNodes(gId, outEdge);
+    ASSERT_NEAR(runOneBlock(1.0f), 0.0f, 1e-5f);
+
+    // 4. Reconnect gain -> out live and delete dormant gain2
+    coord.connectNodes(gId, "gain", 0, "out", 0);
+    coord.removeNode(gId, "gain2");
+    ASSERT_NEAR(runOneBlock(1.0f), 0.5f, 1e-5f);
+
+    // 5. Deleting the only InputNode or OutputNode while active MUST be rejected
+    ASSERT_THROWS(coord.removeNode(gId, "in"));
+    ASSERT_THROWS(coord.removeNode(gId, "out"));
+    ASSERT_NEAR(runOneBlock(1.0f), 0.5f, 1e-5f);
+
+    coord.deactivateGraph(gId);
+}
+
+TEST(Coordinator_LiveInsertOnEdgeAndHealRemove) {
+    Coordinator coord;
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    auto gId = coord.createGraph({48000, 64});
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
+    auto directEdge = coord.connectNodes(gId, "in", 0, "out", 0);
+    coord.activateGraph(gId);
+
+    auto runOneBlock = [&](float inVal) -> float {
+        std::unordered_map<std::string, AudioBuffer> ins;
+        std::unordered_map<std::string, AudioBuffer> outs;
+        ins.emplace("in", AudioBuffer(2, 64));
+        outs.emplace("out", AudioBuffer(2, 64));
+        for (uint32_t s = 0; s < 64; ++s) {
+            ins.at("in").channel(0)[s] = inVal;
+            ins.at("in").channel(1)[s] = inVal;
+        }
+        coord.getExecutor(gId)->processBlock(ins, outs);
+        return outs.at("out").channel(0)[0];
+    };
+
+    ASSERT_NEAR(runOneBlock(1.0f), 1.0f, 1e-5f);
+
+    // Splice gain(0.5) inline onto in -> out
+    auto insRes = coord.insertNodeOnEdge(
+        gId, createGainNode("g1", {stereo, 0.5f, false, false}), directEdge);
+    ASSERT_EQ(insRes.nodeId, std::string("g1"));
+    ASSERT_NEAR(runOneBlock(1.0f), 0.5f, 1e-5f);
+
+    // Splice delay(8) inline onto g1 -> out
+    auto insDelay = coord.insertNodeOnEdge(
+        gId, createDelayNode("d8", {stereo, 8}), insRes.outEdgeId);
+    ASSERT_EQ(insDelay.nodeId, std::string("d8"));
+    ASSERT_EQ(coord.getOutputLatency(gId, "out"), 8u);
+
+    // Remove g1 with healBypass=true -> in -> d8 -> out
+    coord.removeNode(gId, "g1", /*healBypass=*/true);
+    ASSERT_EQ(coord.getOutputLatency(gId, "out"), 8u);
+    // Run 1 block of 1.0f; sample 8 (after 8-sample delay) must be 1.0f (g1 healed cleanly!)
+    std::unordered_map<std::string, AudioBuffer> ins;
+    std::unordered_map<std::string, AudioBuffer> outs;
+    ins.emplace("in", AudioBuffer(2, 64));
+    outs.emplace("out", AudioBuffer(2, 64));
+    for (uint32_t s = 0; s < 64; ++s) {
+        ins.at("in").channel(0)[s] = 1.0f;
+        ins.at("in").channel(1)[s] = 1.0f;
+    }
+    coord.getExecutor(gId)->processBlock(ins, outs);
+    ASSERT_NEAR(outs.at("out").channel(0)[10], 1.0f, 1e-5f);
+
+    coord.deactivateGraph(gId);
+}
+
+TEST(Coordinator_LiveRejectsCycleAndPreservesAudio) {
+    Coordinator coord;
+    ChannelLayout stereo{ChannelFormat::Stereo, 2};
+    auto gId = coord.createGraph({48000, 64});
+    coord.addNode(gId, createInputNode("in", {stereo, ""}));
+    coord.addNode(gId, createGainNode("g1", {stereo, 0.5f, false, false}));
+    coord.addNode(gId, createGainNode("g2", {stereo, 0.5f, false, false}));
+    coord.addNode(gId, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gId, "in", 0, "g1", 0);
+    coord.connectNodes(gId, "g1", 0, "g2", 0);
+    coord.connectNodes(gId, "g2", 0, "out", 0);
+    coord.activateGraph(gId);
+
+    // Attempt cyclic connection g2 -> g1 (replacing g1's input) -> must throw!
+    ASSERT_THROWS(coord.connectNodes(gId, "g2", 0, "g1", 0, /*replaceExisting=*/true));
+
+    // Original graph must still be active and produce 0.25
+    std::unordered_map<std::string, AudioBuffer> ins;
+    std::unordered_map<std::string, AudioBuffer> outs;
+    ins.emplace("in", AudioBuffer(2, 64));
+    outs.emplace("out", AudioBuffer(2, 64));
+    for (uint32_t s = 0; s < 64; ++s) {
+        ins.at("in").channel(0)[s] = 1.0f;
+        ins.at("in").channel(1)[s] = 1.0f;
+    }
+    coord.getExecutor(gId)->processBlock(ins, outs);
+    ASSERT_NEAR(outs.at("out").channel(0)[0], 0.25f, 1e-5f);
 
     coord.deactivateGraph(gId);
 }
@@ -878,4 +998,320 @@ TEST(Coordinator_LiveOutOfProcessTelemetry_PdcAndSlicePid) {
 
     coord.deactivateGraph(gid);
     coord.destroyGraph(gid);
+}
+
+TEST(Coordinator_LiveEdit_OutOfProcess_Performance) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::printf(" [SKIP: rps-pluginhost not found]");
+        return;
+    }
+
+    constexpr uint32_t kSr = 48000;
+    constexpr uint32_t kBs = 64;
+    constexpr uint32_t kCh = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kCh};
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+    auto gid = coord.createGraph({kSr, kBs});
+    coord.addNode(gid, createInputNode("in", {stereo, ""}));
+    coord.addNode(gid, createOutputNode("out", {stereo, ""}));
+    auto directEdge = coord.connectNodes(gid, "in", 0, "out", 0);
+    coord.activateGraph(gid, SlicingStrategy::Performance);
+
+    auto* ring = coord.getAudioRing(gid);
+    ASSERT_TRUE(ring != nullptr);
+    const int64_t initialPid = coord.getGraphTelemetry(gid).slices[0].pid;
+    ASSERT_TRUE(initialPid > 0);
+
+    auto pumpAndReadTail = [&](float inVal) -> float {
+        std::vector<float> inBlk(kBs * kCh, inVal);
+        std::vector<float> outBlk(kBs * kCh, 0.0f);
+        // Pump 3 blocks so any 64-sample crossfade settles cleanly
+        for (int b = 0; b < 3; ++b) {
+            ASSERT_TRUE(ring->writeInputBlock(inBlk.data()));
+            bool got = false;
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (ring->waitForOutput(std::chrono::milliseconds(50)) &&
+                    ring->readOutputBlock(outBlk.data())) {
+                    got = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(got);
+        }
+        return outBlk[(kBs - 1) * kCh];
+    };
+
+    // Baseline pass-through: 1.0
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 1.0f, 1e-4f);
+
+    // Live splice gain(0.5) onto in -> out
+    auto ins = coord.insertNodeOnEdge(
+        gid, createGainNode("g1", {stereo, 0.5f, false, false}), directEdge);
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.5f, 1e-4f);
+
+    // Live add dormant gain2(0.5) -> audio still 0.5
+    coord.addNode(gid, createGainNode("g2", {stereo, 0.5f, false, false}));
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.5f, 1e-4f);
+
+    // Wire g1 -> g2 -> out via replaceExisting=true -> audio becomes 0.25
+    coord.connectNodes(gid, "g1", 0, "g2", 0);
+    coord.connectNodes(gid, "g2", 0, "out", 0, /*replaceExisting=*/true);
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.25f, 1e-4f);
+
+    // Heal-remove g1 -> in -> g2 -> out -> audio becomes 0.5
+    coord.removeNode(gid, "g1", /*healBypass=*/true);
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.5f, 1e-4f);
+
+    // Same worker PID throughout!
+    auto tel = coord.getGraphTelemetry(gid);
+    ASSERT_EQ(tel.slices.size(), 1u);
+    ASSERT_EQ(tel.slices[0].pid, initialPid);
+
+    coord.deactivateGraph(gid);
+    coord.destroyGraph(gid);
+}
+
+TEST(Coordinator_LiveEdit_OutOfProcess_MultiSlice) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::printf(" [SKIP: rps-pluginhost not found]");
+        return;
+    }
+
+    constexpr uint32_t kSr = 48000;
+    constexpr uint32_t kBs = 64;
+    constexpr uint32_t kCh = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kCh};
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+    auto gid = coord.createGraph({kSr, kBs});
+    coord.addNode(gid, createInputNode("in", {stereo, ""}));
+    auto gA = createGainNode("gA", {stereo, 0.5f, false, false});
+    gA.sliceHint = "sliceA";
+    coord.addNode(gid, std::move(gA));
+    auto gB = createGainNode("gB", {stereo, 0.5f, false, false});
+    gB.sliceHint = "sliceB";
+    coord.addNode(gid, std::move(gB));
+    coord.addNode(gid, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gid, "in", 0, "gA", 0);
+    coord.connectNodes(gid, "gA", 0, "gB", 0);
+    auto bToOut = coord.connectNodes(gid, "gB", 0, "out", 0);
+
+    // Activate 2-slice graph (sliceA -> sliceB)
+    coord.activateGraph(gid, SlicingStrategy::Default);
+    auto* ring = coord.getAudioRing(gid);
+    ASSERT_TRUE(ring != nullptr);
+
+    auto findPidForNode = [&](const std::string& nodeId) -> int64_t {
+        auto tel = coord.getGraphTelemetry(gid);
+        auto it = tel.nodeSliceIndex.find(nodeId);
+        if (it == tel.nodeSliceIndex.end() || it->second < 0) return 0;
+        const auto idx = static_cast<size_t>(it->second);
+        return idx < tel.slices.size() ? tel.slices[idx].pid : 0;
+    };
+
+    const int64_t pidA = findPidForNode("gA");
+    const int64_t pidB = findPidForNode("gB");
+    ASSERT_TRUE(pidA > 0);
+    ASSERT_TRUE(pidB > 0);
+    ASSERT_TRUE(pidA != pidB);
+
+    auto pumpAndReadTail = [&](float inVal) -> float {
+        std::vector<float> inBlk(kBs * kCh, inVal);
+        std::vector<float> outBlk(kBs * kCh, 0.0f);
+        for (int b = 0; b < 4; ++b) {
+            ASSERT_TRUE(ring->writeInputBlock(inBlk.data()));
+            bool got = false;
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (ring->waitForOutput(std::chrono::milliseconds(50)) &&
+                    ring->readOutputBlock(outBlk.data())) {
+                    got = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(got);
+        }
+        return outBlk[(kBs - 1) * kCh];
+    };
+
+    // Baseline 2-slice chain: 1.0 * 0.5 * 0.5 = 0.25
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.25f, 1e-4f);
+
+    // 1. Live splice a 3rd slice ("sliceC", gain=0.5) onto gB -> out (triggers SPSC OutputNode handoff B -> C!)
+    auto gC = createGainNode("gC", {stereo, 0.5f, false, false});
+    gC.sliceHint = "sliceC";
+    coord.insertNodeOnEdge(gid, std::move(gC), bToOut);
+
+    ASSERT_EQ(coord.getGraphInfo(gid).sliceCount, 3u);
+    ASSERT_EQ(findPidForNode("gA"), pidA); // Untouched sliceA preserved exact PID!
+    ASSERT_EQ(findPidForNode("gB"), pidB); // Surviving sliceB preserved exact PID!
+    const int64_t pidC = findPidForNode("gC");
+    ASSERT_TRUE(pidC > 0 && pidC != pidA && pidC != pidB);
+    // 3-slice chain: 1.0 * 0.5 * 0.5 * 0.5 = 0.125
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.125f, 1e-4f);
+
+    // 2. Live heal-remove gC (terminates sliceC first and hands OutputNode cleanly back to sliceB!)
+    coord.removeNode(gid, "gC", /*healBypass=*/true);
+    ASSERT_EQ(coord.getGraphInfo(gid).sliceCount, 2u);
+    ASSERT_EQ(findPidForNode("gA"), pidA);
+    ASSERT_EQ(findPidForNode("gB"), pidB);
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.25f, 1e-4f);
+
+    // 3. Live heal-remove gB (collapses 2 slices -> 1 slice, keeping sliceA alive with same PID!)
+    coord.removeNode(gid, "gB", /*healBypass=*/true);
+    ASSERT_EQ(coord.getGraphInfo(gid).sliceCount, 1u);
+    ASSERT_EQ(findPidForNode("gA"), pidA);
+    ASSERT_NEAR(pumpAndReadTail(1.0f), 0.5f, 1e-4f);
+
+    coord.deactivateGraph(gid);
+    coord.destroyGraph(gid);
+}
+
+TEST(Coordinator_LiveBypass_OutOfProcess_SingleAndMultiSlice) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::printf(" [SKIP: rps-pluginhost not found]");
+        return;
+    }
+
+    constexpr uint32_t kSr = 48000;
+    constexpr uint32_t kBs = 64;
+    constexpr uint32_t kCh = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kCh};
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+
+    // --- 1. Multi-slice (Default): in -> gA(0.5, sliceA) -> gB(0.5, sliceB) -> out ---
+    auto gid = coord.createGraph({kSr, kBs});
+    coord.addNode(gid, createInputNode("in", {stereo, ""}));
+    auto gA = createGainNode("gA", {stereo, 0.5f, false, false});
+    gA.sliceHint = "sliceA";
+    coord.addNode(gid, std::move(gA));
+    auto gB = createGainNode("gB", {stereo, 0.5f, false, false});
+    gB.sliceHint = "sliceB";
+    coord.addNode(gid, std::move(gB));
+    coord.addNode(gid, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gid, "in", 0, "gA", 0);
+    coord.connectNodes(gid, "gA", 0, "gB", 0);
+    coord.connectNodes(gid, "gB", 0, "out", 0);
+
+    coord.activateGraph(gid, SlicingStrategy::Default);
+    auto* ring = coord.getAudioRing(gid);
+    ASSERT_TRUE(ring != nullptr);
+
+    auto findPidForNode = [&](const std::string& graphId, const std::string& nodeId) -> int64_t {
+        auto tel = coord.getGraphTelemetry(graphId);
+        auto it = tel.nodeSliceIndex.find(nodeId);
+        if (it == tel.nodeSliceIndex.end() || it->second < 0) return 0;
+        const auto idx = static_cast<size_t>(it->second);
+        return idx < tel.slices.size() ? tel.slices[idx].pid : 0;
+    };
+
+    const int64_t pidA = findPidForNode(gid, "gA");
+    const int64_t pidB = findPidForNode(gid, "gB");
+    ASSERT_TRUE(pidA > 0 && pidB > 0 && pidA != pidB);
+
+    auto pumpAndReadTail = [&](rps::audio::SharedAudioRing* r, float inVal) -> float {
+        std::vector<float> inBlk(kBs * kCh, inVal);
+        std::vector<float> outBlk(kBs * kCh, 0.0f);
+        for (int b = 0; b < 4; ++b) {
+            ASSERT_TRUE(r->writeInputBlock(inBlk.data()));
+            bool got = false;
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (r->waitForOutput(std::chrono::milliseconds(50)) &&
+                    r->readOutputBlock(outBlk.data())) {
+                    got = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(got);
+        }
+        return outBlk[(kBs - 1) * kCh];
+    };
+
+    // Baseline: 1.0 * 0.5 * 0.5 = 0.25
+    ASSERT_NEAR(pumpAndReadTail(ring, 1.0f), 0.25f, 1e-4f);
+
+    // Lock-free live bypass gA -> output becomes 0.5, PIDs unchanged
+    coord.setNodeBypass(gid, "gA", true);
+    ASSERT_NEAR(pumpAndReadTail(ring, 1.0f), 0.5f, 1e-4f);
+    ASSERT_EQ(findPidForNode(gid, "gA"), pidA);
+    ASSERT_EQ(findPidForNode(gid, "gB"), pidB);
+    {
+        auto tel = coord.getGraphTelemetry(gid);
+        ASSERT_TRUE(tel.nodeBypassed.at("gA"));
+        ASSERT_TRUE(!tel.nodeBypassed.at("gB"));
+    }
+
+    // Lock-free live bypass gB -> output becomes 1.0
+    coord.setNodeBypass(gid, "gB", true);
+    ASSERT_NEAR(pumpAndReadTail(ring, 1.0f), 1.0f, 1e-4f);
+    ASSERT_TRUE(coord.getGraphTelemetry(gid).nodeBypassed.at("gB"));
+
+    // Un-bypass both -> returns cleanly to 0.25
+    coord.setNodeBypass(gid, "gA", false);
+    coord.setNodeBypass(gid, "gB", false);
+    ASSERT_NEAR(pumpAndReadTail(ring, 1.0f), 0.25f, 1e-4f);
+    ASSERT_EQ(findPidForNode(gid, "gA"), pidA);
+    ASSERT_EQ(findPidForNode(gid, "gB"), pidB);
+
+    // Unsupported nodes (Input / Output) reject bypass cleanly
+    ASSERT_THROWS(coord.setNodeBypass(gid, "in", true));
+    ASSERT_THROWS(coord.setNodeBypass(gid, "out", true));
+
+    coord.deactivateGraph(gid);
+    coord.destroyGraph(gid);
+
+    // --- 2. Single-slice (Performance): DelayNode(16) live bypass switches 16-sample delay -> 0 delay ---
+    auto gid2 = coord.createGraph({kSr, kBs});
+    coord.addNode(gid2, createInputNode("in", {stereo, ""}));
+    coord.addNode(gid2, createDelayNode("dly", {stereo, 16}));
+    coord.addNode(gid2, createOutputNode("out", {stereo, ""}));
+    coord.connectNodes(gid2, "in", 0, "dly", 0);
+    coord.connectNodes(gid2, "dly", 0, "out", 0);
+    coord.activateGraph(gid2, SlicingStrategy::Performance);
+
+    auto* ring2 = coord.getAudioRing(gid2);
+    ASSERT_TRUE(ring2 != nullptr);
+    const int64_t pidDly = findPidForNode(gid2, "dly");
+    ASSERT_TRUE(pidDly > 0);
+
+    auto sendImpulse = [&]() -> std::vector<float> {
+        // Flush 2 blocks of silence so fades & delay rings settle
+        std::vector<float> zeroBlk(kBs * kCh, 0.0f);
+        std::vector<float> outBlk(kBs * kCh, 0.0f);
+        for (int b = 0; b < 2; ++b) {
+            ASSERT_TRUE(ring2->writeInputBlock(zeroBlk.data()));
+            ASSERT_TRUE(ring2->waitForOutput(std::chrono::seconds(5)));
+            ASSERT_TRUE(ring2->readOutputBlock(outBlk.data()));
+        }
+        std::vector<float> impBlk(kBs * kCh, 0.0f);
+        impBlk[4 * kCh] = 1.0f;
+        impBlk[4 * kCh + 1] = 1.0f;
+        ASSERT_TRUE(ring2->writeInputBlock(impBlk.data()));
+        ASSERT_TRUE(ring2->waitForOutput(std::chrono::seconds(5)));
+        ASSERT_TRUE(ring2->readOutputBlock(outBlk.data()));
+        return outBlk;
+    };
+
+    auto activeOut = sendImpulse();
+    ASSERT_NEAR(activeOut[4 * kCh], 0.0f, 1e-4f);
+    ASSERT_NEAR(activeOut[20 * kCh], 1.0f, 1e-4f);
+
+    coord.setNodeBypass(gid2, "dly", true);
+    auto bypassedOut = sendImpulse();
+    ASSERT_NEAR(bypassedOut[4 * kCh], 1.0f, 1e-4f);
+    ASSERT_NEAR(bypassedOut[20 * kCh], 0.0f, 1e-4f);
+    ASSERT_EQ(findPidForNode(gid2, "dly"), pidDly);
+
+    coord.deactivateGraph(gid2);
+    coord.destroyGraph(gid2);
 }

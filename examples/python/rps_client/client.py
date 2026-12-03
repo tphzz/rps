@@ -264,13 +264,15 @@ class RpsClient:
         self, graph_id: str,
         source_node_id: str, source_port: int,
         dest_node_id: str, dest_port: int,
+        replace_existing: bool = False,
     ) -> rps_pb2.ConnectNodesResponse:
-        """Connect two nodes in a graph."""
+        """Connect two nodes in a graph (inactive or live active)."""
         return self._stub.ConnectNodes(
             rps_pb2.ConnectNodesRequest(
                 graph_id=graph_id,
                 source_node_id=source_node_id, source_port=source_port,
                 dest_node_id=dest_node_id, dest_port=dest_port,
+                replace_existing=replace_existing,
             )
         )
 
@@ -354,10 +356,34 @@ class RpsClient:
             )
         )
 
-    def remove_node(self, graph_id: str, node_id: str):
-        """Remove a node and its connected edges."""
+    def remove_node(self, graph_id: str, node_id: str, heal_bypass: bool = False):
+        """Remove a node and its connected edges (optionally healing pass-through wires)."""
         return self._stub.RemoveNode(
-            rps_pb2.RemoveNodeRequest(graph_id=graph_id, node_id=node_id)
+            rps_pb2.RemoveNodeRequest(
+                graph_id=graph_id, node_id=node_id, heal_bypass=heal_bypass,
+            )
+        )
+
+    def insert_node_on_edge(
+        self,
+        graph_id: str,
+        node_id: str,
+        node_type: str,
+        edge_id: str,
+        node_input_port: int = 0,
+        node_output_port: int = 0,
+        **kwargs,
+    ) -> rps_pb2.InsertNodeOnEdgeResponse:
+        """Atomically splice a node inline onto an existing edge (A -> B becomes A -> node -> B)."""
+        node_msg = rps_pb2.GraphNodeMsg(id=node_id, type=node_type, **kwargs)
+        return self._stub.InsertNodeOnEdge(
+            rps_pb2.InsertNodeOnEdgeRequest(
+                graph_id=graph_id,
+                node=node_msg,
+                edge_id=edge_id,
+                node_input_port=node_input_port,
+                node_output_port=node_output_port,
+            )
         )
 
     def disconnect_nodes(self, graph_id: str, edge_id: str):
@@ -475,6 +501,21 @@ class RpsClient:
                 gain=gain,
                 mute=mute,
                 bypass=bypass,
+            )
+        )
+
+    def set_node_bypass(
+        self,
+        graph_id: str,
+        node_id: str,
+        bypassed: bool,
+    ) -> rps_pb2.SetNodeBypassResponse:
+        """Toggle lock-free live bypass on a processing node (plugin, gain, delay, router)."""
+        return self._stub.SetNodeBypass(
+            rps_pb2.SetNodeBypassRequest(
+                graph_id=graph_id,
+                node_id=node_id,
+                bypassed=bypassed,
             )
         )
 

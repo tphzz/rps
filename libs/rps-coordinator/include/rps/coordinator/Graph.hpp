@@ -37,6 +37,13 @@ struct ValidationResult {
     std::vector<ValidationError> errors;
 };
 
+/// Controls how strictly Graph::validate() enforces connectivity and top-level I/O.
+enum class ValidationMode : uint8_t {
+    Strict,     ///< Requires input & output nodes and all non-source input ports connected.
+    Live,       ///< Requires input & output nodes, acyclic, valid ports/channels, unique dest ports; allows dormant/unwired nodes.
+    LiveSlice,  ///< Same as Live without requiring input/output nodes (allows dormant isolated worker slices).
+};
+
 // ---------------------------------------------------------------------------
 // Graph — a directed acyclic graph of audio processing nodes
 // ---------------------------------------------------------------------------
@@ -111,8 +118,9 @@ public:
     /// Check if the graph contains a cycle.
     bool hasCycle() const;
 
-    /// Full validation: acyclic, connected, channel compatibility, no dangling ports.
-    ValidationResult validate() const;
+    /// Graph validation: acyclic, channel compatibility, unique destination ports,
+    /// and (depending on mode) top-level I/O and full input-port connectivity.
+    ValidationResult validate(ValidationMode mode = ValidationMode::Strict) const;
 
     /// Compute wavefronts — nodes grouped by topological depth.
     /// Depth 0 = nodes with no incoming edges (InputNodes).

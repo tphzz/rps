@@ -5,9 +5,9 @@ RPS is a cross-platform audio infrastructure system built on a **multi-process a
 RPS has two major domains:
 
 1. **Plugin Scanning** — A robust, parallel scanning system that discovers and catalogs audio plugins across all major formats (VST2, VST3, CLAP, AAX, AU, LV2, LADSPA) on Windows, macOS, and Linux. Results are stored in a central SQLite database.
-2. **Audio Engine & Plugin Hosting** — A graph-based, out-of-process audio engine with single- and multi-plugin hosting, native GUI embedding (SDL3 + ImGui), parallel wavefront execution, zero-allocation real-time audio path, and CPU topology-aware scheduling. Currently supports **VST3** and **CLAP** plugins.
+2. **Audio Engine & Plugin Hosting** — A graph-based, out-of-process audio engine with single- and multi-plugin hosting, live DAW-style graph topology editing across all slicing strategies (`performance`, `default`, `crash_isolation`), native GUI embedding (SDL3 + ImGui), parallel wavefront execution, automatic PDC, zero-allocation real-time audio path, and CPU topology-aware scheduling. Currently supports **VST3** and **CLAP** plugins.
 
-RPS exposes a **gRPC API** so it can be driven from any language. Example clients in C++, Python and Java are included.
+RPS exposes a **gRPC API** so it can be driven from any language. Example clients in C++ and Python are included.
 
 ## Why RPS?
 
@@ -28,7 +28,7 @@ RPS solves this with a **multi-process architecture** where all plugin code runs
 - **`rps-audio`** (`libs/rps-audio/`): Shared memory SPSC lock-free ring buffer for low-latency inter-process audio transport.
 
 ### Example Clients
-- **`examples/`**: Python TUI, C++ CLI, and Java clients demonstrating the full gRPC API.
+- **`examples/`**: Python TUI / PySide6 GUI and C++ CLI clients demonstrating the full gRPC API.
 
 ## Project Goals
 1. **Robustness**: Unconditional crash and stall isolation through multi-process architecture.
@@ -213,7 +213,7 @@ After a successful build, you will find the following binaries in the `build/` d
 
 Visual Studio adds an additional layer of subdirectories "Release" or "Debug".
 
-Replace `build` with the directory selected above. Every server build refreshes the required `rps-pluginscanner` and `rps-pluginhost` copies beside the server, including incremental builds where the server does not relink. Copies to the Python/Java example directories are convenience copies; locked destination files produce warnings. Required copies beside the server fail the build if they cannot be updated.
+Replace `build` with the directory selected above. Every server build refreshes the required `rps-pluginscanner` and `rps-pluginhost` copies beside the server, including incremental builds where the server does not relink. Copies to the Python example directory are convenience copies; locked destination files produce warnings. Required copies beside the server fail the build if they cannot be updated.
 
 ## Usage
 

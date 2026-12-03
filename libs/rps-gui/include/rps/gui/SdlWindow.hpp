@@ -7,6 +7,8 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <mutex>
+#include <queue>
 #include <set>
 #include <map>
 
@@ -92,6 +94,10 @@ public:
     /// Safe to call from any thread; applied on the SDL main thread in pollEvents().
     void setAlwaysOnTop(bool onTop);
 
+    /// Enqueue a task to execute on the SDL main thread during pollEvents().
+    /// Returns false if the window event loop is closing/closed and cannot accept tasks.
+    bool postMainThreadTask(std::function<void()> task);
+
     /// Get the current window size (excluding sidebar and toolbar).
     void getSize(uint32_t& width, uint32_t& height) const;
 
@@ -107,6 +113,9 @@ public:
 
     /// Set callbacks for toolbar button toggles.
     void setToolbarCallbacks(ToolbarCallbacks cb);
+
+    /// Synchronize toolbar bypass button visual state from host/IPC (safe from any thread).
+    void setBypassState(bool bypassed);
 
     // --- Sidebar / Preset API ---
 
@@ -141,6 +150,10 @@ private:
     SDL_Renderer* m_renderer = nullptr;
     std::atomic<bool> m_closeRequested{false};
     std::atomic<int> m_pendingAlwaysOnTop{-1};  // -1 = none, 0 = false, 1 = true
+    std::atomic<int> m_pendingBypassState{-1};  // -1 = none, 0 = false, 1 = true
+    std::mutex m_taskMutex;
+    std::queue<std::function<void()>> m_mainTasks;
+    bool m_tasksClosed = false;
     ResizeCallback m_resizeCb;
 
     // Sidebar state
@@ -184,6 +197,9 @@ private:
     void initImGui();
     void shutdownImGui();
     void applyPendingAlwaysOnTop();
+    void applyPendingBypassState();
+    void drainMainThreadTasks();
+    void closeAndDrainMainThreadTasks();
     void renderToolbar(int winW, int winH);
     void renderSidebar();
     void toggleSidebar(bool collapse);

@@ -61,10 +61,21 @@ void propagateNonPluginNodes(const Graph& graph,
         }
     }
 
-    // Pass 3: any disconnected/orphan nodes default to slice 0
+    // Pass 3: any disconnected/orphan nodes (including a disconnected OutputNode)
+    // co-locate with the first assigned InputNode so external I/O always clocks silence cleanly.
+    uint32_t fallbackSlice = 0;
+    for (const auto& nodeId : topoOrder) {
+        const auto* node = graph.findNode(nodeId);
+        if (node && (node->type == NodeType::Input || node->type == NodeType::SidechainInput)) {
+            if (auto it = assignment.find(nodeId); it != assignment.end()) {
+                fallbackSlice = it->second;
+                break;
+            }
+        }
+    }
     for (const auto& nodeId : topoOrder) {
         if (!assignment.contains(nodeId)) {
-            assignment[nodeId] = 0;
+            assignment[nodeId] = fallbackSlice;
         }
     }
 }
@@ -89,19 +100,22 @@ std::vector<std::string> deterministicTopoOrder(const Graph& graph) {
     return order;
 }
 
-// Assign a unique slice index to each node based on the strategy.
-// Returns: nodeId → sliceIndex
-std::unordered_map<std::string, uint32_t> assignSlices(
-    const Graph& graph, SlicingStrategy strategy) {
+struct SliceAssignment {
+    std::unordered_map<std::string, uint32_t> nodeToSlice;
+    std::unordered_map<uint32_t, std::string> rawSliceKeys;
+};
 
-    std::unordered_map<std::string, uint32_t> assignment;
+// Assign a unique slice index and stable ownership key to each node based on the strategy.
+SliceAssignment assignSlices(const Graph& graph, SlicingStrategy strategy) {
+    SliceAssignment out;
     const auto topoOrder = deterministicTopoOrder(graph);
 
     if (strategy == SlicingStrategy::Performance) {
+        out.rawSliceKeys[0] = "main";
         for (const auto& id : topoOrder) {
-            assignment[id] = 0;
+            out.nodeToSlice[id] = 0;
         }
-        return assignment;
+        return out;
     }
 
     if (strategy == SlicingStrategy::CrashIsolation) {
@@ -111,66 +125,83 @@ std::unordered_map<std::string, uint32_t> assignSlices(
         for (const auto& id : topoOrder) {
             const auto* node = graph.findNode(id);
             if (node && node->type == NodeType::Plugin) {
-                assignment[id] = nextSlice++;
+                out.rawSliceKeys[nextSlice] = "plugin:" + id;
+                out.nodeToSlice[id] = nextSlice++;
             }
         }
 
         if (nextSlice == 0) {
-            // No plugins — everything in one slice
+            // No plugins — everything in one I/O slice
+            out.rawSliceKeys[0] = "io";
             for (const auto& id : topoOrder) {
-                assignment[id] = 0;
+                out.nodeToSlice[id] = 0;
             }
-            return assignment;
+            return out;
         }
 
-        propagateNonPluginNodes(graph, topoOrder, assignment);
-        return assignment;
+        propagateNonPluginNodes(graph, topoOrder, out.nodeToSlice);
+        return out;
     }
 
     // Default strategy: group PluginNodes by sliceHint in deterministic topo order
     {
         std::unordered_map<std::string, uint32_t> hintToSlice;
         uint32_t nextSlice = 0;
-        hintToSlice[""] = nextSlice++; // Empty hint = "main" slice (0)
+        hintToSlice[""] = nextSlice;
+        out.rawSliceKeys[nextSlice] = "hint:";
+        ++nextSlice;
 
         for (const auto& id : topoOrder) {
             const auto* node = graph.findNode(id);
-            if (node && node->type == NodeType::Plugin) {
+            if (node && (node->type == NodeType::Plugin || !node->sliceHint.empty())) {
                 const std::string& hint = node->sliceHint;
                 if (!hintToSlice.contains(hint)) {
-                    hintToSlice[hint] = nextSlice++;
+                    hintToSlice[hint] = nextSlice;
+                    out.rawSliceKeys[nextSlice] = "hint:" + hint;
+                    ++nextSlice;
                 }
-                assignment[id] = hintToSlice[hint];
+                out.nodeToSlice[id] = hintToSlice[hint];
             }
         }
 
-        propagateNonPluginNodes(graph, topoOrder, assignment);
-        return assignment;
+        propagateNonPluginNodes(graph, topoOrder, out.nodeToSlice);
+        return out;
     }
 }
 
 // Compact slice indices so they're contiguous starting from 0.
-// Returns the number of distinct slices.
-uint32_t compactSliceIndices(std::unordered_map<std::string, uint32_t>& assignment) {
+// Returns the ordered stable slice keys for compacted indices [0..sliceCount-1].
+std::vector<std::string> compactSliceIndices(SliceAssignment& sa) {
     std::set<uint32_t> usedIndices;
-    for (const auto& [_, idx] : assignment) {
+    for (const auto& [_, idx] : sa.nodeToSlice) {
         usedIndices.insert(idx);
     }
 
     std::unordered_map<uint32_t, uint32_t> remap;
+    std::vector<std::string> compactedKeys;
+    compactedKeys.reserve(usedIndices.size());
     uint32_t next = 0;
     for (uint32_t idx : usedIndices) {
         remap[idx] = next++;
+        auto kit = sa.rawSliceKeys.find(idx);
+        compactedKeys.push_back(kit != sa.rawSliceKeys.end() ? kit->second : std::format("slice:{}", idx));
     }
 
-    for (auto& [_, idx] : assignment) {
+    for (auto& [_, idx] : sa.nodeToSlice) {
         idx = remap[idx];
     }
 
-    return next;
+    return compactedKeys;
 }
 
 } // anonymous namespace
+
+std::string ShmBridge::logicalKey() const {
+    return std::format("{}|{}|{}|{}|{}|{}|{}",
+                       sourceSliceKey, sourceNodeId, sourcePort,
+                       destSliceKey, destNodeId, destPort,
+                       channelCount);
+}
 
 // ---------------------------------------------------------------------------
 // SliceResult::hasSliceCycle
@@ -218,22 +249,27 @@ bool SliceResult::hasSliceCycle() const {
 
 SliceResult sliceGraph(const Graph& graph,
                        SlicingStrategy strategy,
-                       const std::string& bridgePrefix) {
+                       const std::string& bridgePrefix,
+                       const std::unordered_map<std::string, std::string>& reusableBridges,
+                       uint32_t* nextBridgeIndex) {
     SliceResult result;
 
     // Performance strategy: return the original graph as-is
     if (strategy == SlicingStrategy::Performance) {
         result.slices.push_back(graph); // copy
+        result.sliceKeys.push_back("main");
         return result;
     }
 
     // Assign each node to a slice
-    auto assignment = assignSlices(graph, strategy);
-    uint32_t sliceCount = compactSliceIndices(assignment);
+    auto sa = assignSlices(graph, strategy);
+    auto sliceKeys = compactSliceIndices(sa);
+    const uint32_t sliceCount = static_cast<uint32_t>(sliceKeys.size());
 
-    // If everything ended up in one slice, return original
+    // If everything ended up in one slice, return original with its stable key
     if (sliceCount <= 1) {
         result.slices.push_back(graph);
+        result.sliceKeys.push_back(sliceKeys.empty() ? "main" : sliceKeys[0]);
         return result;
     }
 
@@ -241,6 +277,7 @@ SliceResult sliceGraph(const Graph& graph,
 
     // Create empty subgraphs with the same config
     result.slices.resize(sliceCount);
+    result.sliceKeys = std::move(sliceKeys);
     for (auto& slice : result.slices) {
         slice.setConfig(graph.config());
     }
@@ -250,17 +287,17 @@ SliceResult sliceGraph(const Graph& graph,
     for (const auto& id : topoOrder) {
         const auto* node = graph.findNode(id);
         if (!node) continue;
-        uint32_t sliceIdx = assignment.at(id);
+        uint32_t sliceIdx = sa.nodeToSlice.at(id);
         result.slices[sliceIdx].addNode(*node);
     }
 
     const std::string prefix = bridgePrefix.empty() ? "rps_bridge" : bridgePrefix;
 
     // Process edges: internal edges stay, cross-slice edges get Send/Receive bridges
-    uint32_t bridgeCounter = 0;
+    uint32_t localBridgeCounter = 0;
     for (const auto& edge : graph.edges()) {
-        uint32_t srcSlice = assignment.at(edge.sourceNodeId);
-        uint32_t dstSlice = assignment.at(edge.destNodeId);
+        uint32_t srcSlice = sa.nodeToSlice.at(edge.sourceNodeId);
+        uint32_t dstSlice = sa.nodeToSlice.at(edge.destNodeId);
 
         if (srcSlice == dstSlice) {
             // Internal edge — add directly to the slice
@@ -268,19 +305,56 @@ SliceResult sliceGraph(const Graph& graph,
                 edge.sourceNodeId, edge.sourcePort,
                 edge.destNodeId, edge.destPort);
         } else {
-            // Cross-slice edge — insert Send/Receive bridge
-            const uint32_t idx = bridgeCounter++;
-            std::string shmName = bridgePrefix.empty()
-                ? std::format("{}_{}", prefix, idx)
-                : std::format("{}_b{}", prefix, idx);
-            std::string sendId = std::format("__send_{}_{}", edge.sourceNodeId, idx + 1);
-            std::string recvId = std::format("__recv_{}_{}", edge.destNodeId, idx + 1);
-
             // Determine channel layout from the source node's output port
             ChannelLayout bridgeLayout = {ChannelFormat::Stereo, 2}; // default
             const auto* srcNode = graph.findNode(edge.sourceNodeId);
             if (srcNode && edge.sourcePort < srcNode->outputPorts.size()) {
                 bridgeLayout = srcNode->outputPorts[edge.sourcePort].layout;
+            }
+            uint32_t channelCount = bridgeLayout.effectiveChannelCount();
+            if (channelCount == 0) channelCount = 2;
+
+            ShmBridge bridge;
+            bridge.sourceSlice = srcSlice;
+            bridge.destSlice = dstSlice;
+            bridge.sourceSliceKey = result.sliceKeys[srcSlice];
+            bridge.destSliceKey = result.sliceKeys[dstSlice];
+            bridge.sourceNodeId = edge.sourceNodeId;
+            bridge.sourcePort = edge.sourcePort;
+            bridge.destNodeId = edge.destNodeId;
+            bridge.destPort = edge.destPort;
+            bridge.channelCount = channelCount;
+
+            // Reuse existing SHM segment if an identical logical bridge already exists
+            std::string shmName;
+            const auto lkey = bridge.logicalKey();
+            if (auto rit = reusableBridges.find(lkey);
+                rit != reusableBridges.end() && !rit->second.empty()) {
+                shmName = rit->second;
+            } else {
+                const uint32_t idx = nextBridgeIndex ? (*nextBridgeIndex)++ : localBridgeCounter++;
+                shmName = bridgePrefix.empty()
+                    ? std::format("{}_{}", prefix, idx)
+                    : std::format("{}_b{}", prefix, idx);
+            }
+
+            // Endpoint-deterministic Send/Receive IDs so untouched slices keep identical JSON
+            std::string sendBase = std::format("__send_{}_{}_to_{}_{}",
+                                               edge.sourceNodeId, edge.sourcePort,
+                                               edge.destNodeId, edge.destPort);
+            std::string sendId = sendBase;
+            uint32_t sendSuffix = 2;
+            while (result.slices[srcSlice].findNode(sendId) != nullptr) {
+                sendId = std::format("{}_{}", sendBase, sendSuffix++);
+            }
+
+            std::string recvBase = std::format("__recv_{}_{}_to_{}_{}",
+                                               edge.sourceNodeId, edge.sourcePort,
+                                               edge.destNodeId, edge.destPort);
+            std::string recvId = recvBase;
+            uint32_t recvSuffix = 2;
+            while (result.slices[dstSlice].findNode(recvId) != nullptr) {
+                recvId = std::format("{}_{}", recvBase, recvSuffix++);
             }
 
             // Create SendNode in source slice
@@ -297,13 +371,9 @@ SliceResult sliceGraph(const Graph& graph,
                 recvId, 0,
                 edge.destNodeId, edge.destPort);
 
-            // Record the bridge
-            ShmBridge bridge;
-            bridge.sendNodeId = sendId;
-            bridge.receiveNodeId = recvId;
-            bridge.shmName = shmName;
-            bridge.sourceSlice = srcSlice;
-            bridge.destSlice = dstSlice;
+            bridge.sendNodeId = std::move(sendId);
+            bridge.receiveNodeId = std::move(recvId);
+            bridge.shmName = std::move(shmName);
             result.bridges.push_back(std::move(bridge));
         }
     }

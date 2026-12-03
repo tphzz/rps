@@ -52,6 +52,9 @@ public:
         std::function<void(std::vector<rps::gui::ParameterValueUpdate>)> paramChangeCb = nullptr) override;
     void requestClose() override;
     void setAlwaysOnTop(bool onTop) override { m_window.setAlwaysOnTop(onTop); }
+    bool postMainThreadTask(std::function<void()> task) override {
+        return m_window.postMainThreadTask(std::move(task));
+    }
     void destroyGui() override;
     std::string getPluginName() const override { return m_pluginName; }
     rps::v1::ParameterList getParameters() override;
@@ -80,6 +83,9 @@ public:
     void teardownAudioProcessing() override;
     void setToolbarCallbacks(const rps::gui::ToolbarCallbacks& cb) override {
         m_window.setToolbarCallbacks(cb);
+    }
+    void setBypassState(bool bypassed) override {
+        m_window.setBypassState(bypassed);
     }
 
     /// Called by our IPlugFrame implementation when the plugin requests a resize.

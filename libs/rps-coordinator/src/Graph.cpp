@@ -203,7 +203,7 @@ bool Graph::hasCycle() const {
     return topologicalSort().empty() && !m_nodes.empty();
 }
 
-ValidationResult Graph::validate() const {
+ValidationResult Graph::validate(ValidationMode mode) const {
     ValidationResult result;
 
     // 1. Check for empty graph
@@ -221,69 +221,107 @@ ValidationResult Graph::validate() const {
         return result; // Can't do further analysis with cycles
     }
 
-    // 3. Check that at least one InputNode and one OutputNode exist
-    bool hasInput = false;
-    bool hasOutput = false;
-    for (const auto& [_, node] : m_nodes) {
-        if (node.type == NodeType::Input || node.type == NodeType::SidechainInput ||
-            node.type == NodeType::Receive) {
-            hasInput = true;
+    // 3. Check that at least one InputNode and one OutputNode exist (Strict & Live)
+    if (mode != ValidationMode::LiveSlice) {
+        bool hasInput = false;
+        bool hasOutput = false;
+        for (const auto& [_, node] : m_nodes) {
+            if (node.type == NodeType::Input || node.type == NodeType::SidechainInput ||
+                node.type == NodeType::Receive) {
+                hasInput = true;
+            }
+            if (node.type == NodeType::Output || node.type == NodeType::Send) {
+                hasOutput = true;
+            }
         }
-        if (node.type == NodeType::Output || node.type == NodeType::Send) {
-            hasOutput = true;
+        if (!hasInput) {
+            result.valid = false;
+            result.errors.push_back({"", "", "Graph has no input nodes"});
         }
-    }
-    if (!hasInput) {
-        result.valid = false;
-        result.errors.push_back({"", "", "Graph has no input nodes"});
-    }
-    if (!hasOutput) {
-        result.valid = false;
-        result.errors.push_back({"", "", "Graph has no output nodes"});
+        if (!hasOutput) {
+            result.valid = false;
+            result.errors.push_back({"", "", "Graph has no output nodes"});
+        }
     }
 
-    // 4. Check that all required input ports are connected
-    for (const auto& [id, node] : m_nodes) {
-        // Source nodes don't need input connections
-        if (node.type == NodeType::Input || node.type == NodeType::SidechainInput ||
-            node.type == NodeType::Receive) {
-            continue;
-        }
+    // 4. In Strict mode, verify that all non-source input ports are connected
+    if (mode == ValidationMode::Strict) {
+        for (const auto& [id, node] : m_nodes) {
+            // Source nodes don't need input connections
+            if (node.type == NodeType::Input || node.type == NodeType::SidechainInput ||
+                node.type == NodeType::Receive) {
+                continue;
+            }
 
-        for (const auto& port : node.inputPorts) {
-            bool connected = false;
-            for (const auto& e : m_edges) {
-                if (e.destNodeId == id && e.destPort == port.index) {
-                    connected = true;
-                    break;
+            for (const auto& port : node.inputPorts) {
+                bool connected = false;
+                for (const auto& e : m_edges) {
+                    if (e.destNodeId == id && e.destPort == port.index) {
+                        connected = true;
+                        break;
+                    }
+                }
+                if (!connected) {
+                    result.valid = false;
+                    result.errors.push_back(
+                        {id, "", std::format("Input port {} is not connected", port.index)});
                 }
             }
-            if (!connected) {
-                result.valid = false;
-                result.errors.push_back(
-                    {id, "", std::format("Input port {} is not connected", port.index)});
-            }
         }
     }
 
-    // 5. Channel compatibility on edges
+    // 5. Edge port bounds, duplicate destination port, and channel compatibility checks
+    std::unordered_set<std::string> seenDestPorts;
+    seenDestPorts.reserve(m_edges.size());
     for (const auto& e : m_edges) {
         auto* src = findNode(e.sourceNodeId);
         auto* dst = findNode(e.destNodeId);
-        if (!src || !dst) continue;
+        if (!src) {
+            result.valid = false;
+            result.errors.push_back(
+                {"", e.id, std::format("Source node '{}' not found", e.sourceNodeId)});
+            continue;
+        }
+        if (!dst) {
+            result.valid = false;
+            result.errors.push_back(
+                {"", e.id, std::format("Destination node '{}' not found", e.destNodeId)});
+            continue;
+        }
 
-        if (e.sourcePort < src->outputPorts.size() && e.destPort < dst->inputPorts.size()) {
-            const auto& srcLayout = src->outputPorts[e.sourcePort].layout;
-            const auto& dstLayout = dst->inputPorts[e.destPort].layout;
-            if (!areLayoutsCompatible(srcLayout, dstLayout)) {
-                result.valid = false;
-                result.errors.push_back(
-                    {"", e.id,
-                     std::format("Channel mismatch: {}→{} ({}ch → {}ch)",
-                                 e.sourceNodeId, e.destNodeId,
-                                 srcLayout.effectiveChannelCount(),
-                                 dstLayout.effectiveChannelCount())});
-            }
+        if (e.sourcePort >= src->outputPorts.size()) {
+            result.valid = false;
+            result.errors.push_back(
+                {e.sourceNodeId, e.id,
+                 std::format("Source port {} out of range", e.sourcePort)});
+            continue;
+        }
+        if (e.destPort >= dst->inputPorts.size()) {
+            result.valid = false;
+            result.errors.push_back(
+                {e.destNodeId, e.id,
+                 std::format("Destination port {} out of range", e.destPort)});
+            continue;
+        }
+
+        const auto destKey = std::format("{}:{}", e.destNodeId, e.destPort);
+        if (!seenDestPorts.insert(destKey).second) {
+            result.valid = false;
+            result.errors.push_back(
+                {e.destNodeId, e.id,
+                 std::format("Input port {} already has an incoming connection", e.destPort)});
+        }
+
+        const auto& srcLayout = src->outputPorts[e.sourcePort].layout;
+        const auto& dstLayout = dst->inputPorts[e.destPort].layout;
+        if (!areLayoutsCompatible(srcLayout, dstLayout)) {
+            result.valid = false;
+            result.errors.push_back(
+                {"", e.id,
+                 std::format("Channel mismatch: {}→{} ({}ch → {}ch)",
+                             e.sourceNodeId, e.destNodeId,
+                             srcLayout.effectiveChannelCount(),
+                             dstLayout.effectiveChannelCount())});
         }
     }
 

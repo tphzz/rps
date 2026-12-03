@@ -6,6 +6,7 @@
 #include <rps/coordinator/LatencyCalculator.hpp>
 #include <rps/coordinator/PdcInserter.hpp>
 #include <rps/audio/SharedAudioRing.hpp>
+#include <rps/gui/SdlWindow.hpp>
 #include <rps/ipc/StdioPipeConnection.hpp>
 #include <rps/core/CpuTopology.hpp>
 #include <rps/core/LoggingInit.hpp>
@@ -34,6 +35,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -280,6 +282,16 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
     return host;
 }
 
+std::unordered_map<std::string, rps::gui::IPluginGuiHost*> makeHostPtrMap(
+    const std::unordered_map<std::string, std::unique_ptr<rps::gui::IPluginGuiHost>>& owned) {
+    std::unordered_map<std::string, rps::gui::IPluginGuiHost*> ptrs;
+    ptrs.reserve(owned.size());
+    for (const auto& [nid, h] : owned) {
+        if (h) ptrs.emplace(nid, h.get());
+    }
+    return ptrs;
+}
+
 /// Build an immutable, pre-allocated LiveAudioPlan off the audio thread.
 /// Reuses existing loaded plugins from @p pluginHosts and already-opened rings from @p rings.
 /// Seeds ReceiveNodes with @p bridgeLatencies (cross-slice PDC), runs PdcInserter,
@@ -287,7 +299,7 @@ std::unique_ptr<rps::gui::IPluginGuiHost> loadPluginForNode(
 std::shared_ptr<LiveAudioPlan> buildAudioPlan(
     Graph graph,
     const std::string& fallbackShm,
-    std::unordered_map<std::string, std::unique_ptr<rps::gui::IPluginGuiHost>>& pluginHosts,
+    const std::unordered_map<std::string, rps::gui::IPluginGuiHost*>& pluginHosts,
     std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>>& rings,
     const std::unordered_map<std::string, uint32_t>& bridgeLatencies) {
 
@@ -299,6 +311,7 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
 
     // Stamp live plugin latencies onto PluginNodes before PDC insertion
     for (const auto& [nodeId, host] : pluginHosts) {
+        if (!host) continue;
         if (auto* mutableNode = plan->graph.findNodeMut(nodeId);
             mutableNode && mutableNode->type == NodeType::Plugin) {
             mutableNode->latencySamples = host->getLatencySamples();
@@ -358,8 +371,8 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
     auto planHosts = std::make_shared<std::unordered_map<std::string, rps::gui::IPluginGuiHost*>>();
     for (const auto& [nodeId, _] : plan->pluginScratch) {
         auto it = pluginHosts.find(nodeId);
-        if (it != pluginHosts.end()) {
-            planHosts->emplace(nodeId, it->second.get());
+        if (it != pluginHosts.end() && it->second) {
+            planHosts->emplace(nodeId, it->second);
         }
     }
 
@@ -593,6 +606,8 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
             nm->set_own_latency_samples(ownLat);
             nm->set_cumulative_latency_samples(nodeCum);
             nm->set_is_pdc_node(isPdc);
+            nm->set_bypassed(node->bypassed ||
+                             (node->type == NodeType::Gain && node->gainConfig && node->gainConfig->bypass));
 
             if (isPdc && node->delayConfig) {
                 const auto inEdges = plan->graph.edgesTo(nid);
@@ -728,8 +743,8 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         return 1;
     }
 
-    // Validate
-    auto validation = graph.validate();
+    // Validate (LiveSlice permits dormant/unwired nodes and isolated slices awaiting live wiring)
+    auto validation = graph.validate(ValidationMode::LiveSlice);
     if (!validation.valid) {
         report(spdlog::level::err, "Graph validation FAILED:");
         for (const auto& err : validation.errors) {
@@ -874,14 +889,14 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
     std::shared_ptr<LiveAudioPlan> activePlan;
     try {
-        activePlan = buildAudioPlan(baseGraph, fallbackShm, pluginHosts, rings, lastBridgeLatencies);
+        activePlan = buildAudioPlan(baseGraph, fallbackShm, makeHostPtrMap(pluginHosts), rings, lastBridgeLatencies);
     } catch (const std::exception& e) {
         report(spdlog::level::err, "Failed to prepare audio plan: {}", e.what());
         safeReleasePlugins(pluginHosts);
         return 1;
     }
 
-    if (!activePlan->outputEndpoints.empty() && activePlan->inputEndpoints.empty()) {
+    if (!useControlPipe && !activePlan->outputEndpoints.empty() && activePlan->inputEndpoints.empty()) {
         report(spdlog::level::err, "Graph slice has output/send endpoints but no input/receive endpoints");
         safeReleasePlugins(pluginHosts);
         return 1;
@@ -900,18 +915,21 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     std::shared_ptr<LiveAudioPlan> pendingPlan;
     std::vector<std::shared_ptr<LiveAudioPlan>> retiredPlans;
     std::atomic<uint64_t> swapGeneration{0};
+    uint64_t targetSwapGen = 0;
 
-    // Dedicated RT audio thread (pinned to P-cores + MMCSS/QoS/SCHED_FIFO)
+    // Dedicated RT audio thread (pinned to P-cores + MMCSS/QoS/SCHED_FIFO).
+    // Always launched when --control-pipe is active so dormant slices can be live-wired later.
     const bool hasAudioEndpoints = !activePlan->inputEndpoints.empty() || !activePlan->outputEndpoints.empty();
+    const bool startAudioThread = useControlPipe || hasAudioEndpoints;
     std::thread audioThread;
 
-    if (hasAudioEndpoints) {
+    if (startAudioThread) {
         report(spdlog::level::info,
                "Starting audio processing loop ({}Hz, bs={}, {} in-endpoints, {} out-endpoints, {} unique rings)",
                activePlan->graph.config().sampleRate, activePlan->graph.config().blockSize,
                activePlan->inputEndpoints.size(), activePlan->outputEndpoints.size(), rings.size());
 
-        audioThread = std::thread([&]() {
+        audioThread = std::thread([&, initialPlan = activePlan]() mutable {
             auto topo = rps::core::discoverTopology();
             report(spdlog::level::info, "CPU topology: {}", rps::core::topologySummary(topo));
             if (topo.isHybrid) {
@@ -923,7 +941,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 report(spdlog::level::info, "Audio thread set to real-time priority");
             }
 
-            std::shared_ptr<LiveAudioPlan> current = activePlan;
+            std::shared_ptr<LiveAudioPlan> current = std::move(initialPlan);
             // Small linear crossfade buffer (pre-allocated on swap, zero alloc in steady state)
             std::vector<float> prevOutBlock;
             bool doCrossfade = false;
@@ -943,6 +961,12 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                             doCrossfade = !prevOutBlock.empty();
                         }
                     }
+                }
+
+                // Dormant slice (no input/receive endpoints yet): sleep cleanly until a live swap wires us
+                if (!current || current->inputEndpoints.empty()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
                 }
 
                 const uint32_t blockSize = current->graph.config().blockSize;
@@ -1028,6 +1052,9 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                             ? ep.ring->writeOutputBlock(ep.interleaved.data())
                             : ep.ring->writeInputBlock(ep.interleaved.data());
                         if (written) break;
+                        if (hasPendingPlan.load(std::memory_order_acquire)) {
+                            break; // Allow live swap to detach from a full bridge ring without deadlocking
+                        }
                         std::this_thread::yield();
                     }
                 }
@@ -1037,14 +1064,44 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         });
     }
 
-    // Helper: reclaim retired plans & removed plugins safely off the RT thread
-    auto reclaimRetiredPlans = [&]() {
+    std::mutex controlOpMutex;
+
+    // Helper: reclaim retired plans & close unreferenced bridge rings safely off the RT thread.
+    // Must be called with controlOpMutex held.
+    auto reclaimRetiredPlansLocked = [&]() {
         std::vector<std::shared_ptr<LiveAudioPlan>> toDrop;
+        bool canPruneRings = false;
         {
             std::lock_guard<std::mutex> lock(planSwapMutex);
             toDrop.swap(retiredPlans);
+            canPruneRings = (!startAudioThread) ||
+                            (pendingPlan == nullptr &&
+                             swapGeneration.load(std::memory_order_acquire) >= targetSwapGen);
         }
         toDrop.clear();
+
+        if (canPruneRings && activePlan) {
+            std::unordered_set<std::string> activeShms;
+            for (const auto& ep : activePlan->inputEndpoints) {
+                activeShms.insert(ep.shmName);
+            }
+            for (const auto& ep : activePlan->outputEndpoints) {
+                activeShms.insert(ep.shmName);
+            }
+            for (auto it = rings.begin(); it != rings.end(); ) {
+                if (!activeShms.contains(it->first)) {
+                    report(spdlog::level::info, "Closing retired audio shared memory: {}", it->first);
+                    it = rings.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    };
+
+    auto reclaimRetiredPlans = [&]() {
+        std::lock_guard<std::mutex> opLock(controlOpMutex);
+        reclaimRetiredPlansLocked();
     };
 
     // Latest off-RT metrics snapshot and per-node parameter/preset caches
@@ -1057,6 +1114,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
     // Helper: stage a newly built LiveAudioPlan, wait for the RT thread to swap it in,
     // and only THEN publish its updated endpoint latencies to downstream/external rings.
+    // Must be called with controlOpMutex held.
     auto commitPlanSwap = [&](std::shared_ptr<LiveAudioPlan> nextPlan) {
         std::vector<std::pair<rps::audio::SharedAudioRing*, uint32_t>> toPublish;
         rps::host::SliceMetricsResult nextMetrics;
@@ -1069,26 +1127,32 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 }
             }
         }
-        const uint64_t beforeGen = swapGeneration.load(std::memory_order_acquire);
+        auto keptPlan = nextPlan;
+        uint64_t expectedGen = targetSwapGen;
         {
             std::lock_guard<std::mutex> lock(planSwapMutex);
+            if (startAudioThread && !pendingPlan) {
+                ++targetSwapGen;
+            }
+            expectedGen = targetSwapGen;
             pendingPlan = std::move(nextPlan);
             hasPendingPlan.store(true, std::memory_order_release);
         }
-        if (hasAudioEndpoints) {
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            while (swapGeneration.load(std::memory_order_acquire) == beforeGen &&
+        if (startAudioThread) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (swapGeneration.load(std::memory_order_acquire) < expectedGen &&
                    std::chrono::steady_clock::now() < deadline &&
                    !g_shutdown.load(std::memory_order_relaxed)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }
+        activePlan = std::move(keptPlan);
         for (const auto& [ring, lat] : toPublish) {
             ring->publishLatency(lat);
         }
         nextMetrics.set_plan_generation(swapGeneration.load(std::memory_order_acquire) + 1);
         latestMetrics = std::move(nextMetrics);
-        reclaimRetiredPlans();
+        reclaimRetiredPlansLocked();
     };
 
     // Helper: detect runtime plugin latency changes (VST3 kLatencyChanged / CLAP latency.changed()
@@ -1098,7 +1162,6 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
     // When allowDirectPluginQuery == false (e.g. from guiIpcThread while a native GUI runs on
     // the main thread), only inspect lock-free consumeLatencyChanged() atomics and SHM bridges
     // to avoid calling main-thread-only plugin APIs concurrently with GUI rendering.
-    std::mutex controlOpMutex;
     auto checkAndRecompensateLatencyLocked = [&](bool allowDirectPluginQuery = true) {
         bool changed = false;
 
@@ -1148,7 +1211,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         if (!changed) return;
 
         try {
-            auto nextPlan = buildAudioPlan(baseGraph, fallbackShm, pluginHosts, rings, lastBridgeLatencies);
+            auto nextPlan = buildAudioPlan(baseGraph, fallbackShm, makeHostPtrMap(pluginHosts), rings, lastBridgeLatencies);
             commitPlanSwap(std::move(nextPlan));
         } catch (const std::exception& e) {
             report(spdlog::level::warn, "Runtime PDC re-compensation failed: {}", e.what());
@@ -1160,12 +1223,269 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
         checkAndRecompensateLatencyLocked(allowDirectPluginQuery);
     };
 
+    struct PendingGuiSwap {
+        uint64_t requestId = 0;
+        std::string graphJson;
+    };
+    std::mutex pendingSwapMutex;
+    std::vector<PendingGuiSwap> pendingGuiSwaps;
+
+    // Helper: lock-free instant RT bypass toggle for a single node (no graph rebuild or swap).
+    // Must be called with controlOpMutex held. Returns empty string on success, or error message.
+    auto applyNodeBypassLocked = [&](const std::string& targetNodeId, bool bypassed) -> std::string {
+        auto* node = baseGraph.findNodeMut(targetNodeId);
+        if (!node) {
+            return fmt::format("Node '{}' not found in slice", targetNodeId);
+        }
+        if (!nodeSupportsBypass(*node)) {
+            return fmt::format("Node '{}' ({}) does not support bypass",
+                               targetNodeId, nodeTypeToString(node->type));
+        }
+        node->bypassed = bypassed;
+        if (node->type == NodeType::Gain && node->gainConfig) {
+            node->gainConfig->bypass = bypassed;
+        }
+        if (activePlan) {
+            activePlan->executor.setNodeBypass(targetNodeId, bypassed);
+        }
+        for (int i = 0; i < latestMetrics.nodes_size(); ++i) {
+            auto* nm = latestMetrics.mutable_nodes(i);
+            if (nm->node_id() == targetNodeId) {
+                nm->set_bypassed(bypassed);
+                break;
+            }
+        }
+        latestMetrics.set_plan_generation(latestMetrics.plan_generation() + 1);
+        return {};
+    };
+
+    // Helper: execute a live SwapGraphCommand strictly on the main thread (COM STA / Cocoa / X11 safe).
+    // Must be called with controlOpMutex held.
+    auto executeSwapGraphLocked = [&](const std::string& graphJson) -> rps::host::SwapGraphResult {
+        rps::host::SwapGraphResult res;
+        std::unordered_map<std::string, std::unique_ptr<rps::gui::IPluginGuiHost>> stagedHosts;
+        std::unordered_map<std::string, std::string> stagedPaths;
+        std::unordered_map<std::string, std::string> stagedUids;
+        std::unordered_map<std::string, uint32_t> stagedLatencies;
+        try {
+            Graph newGraph = GraphSerializer::fromJson(graphJson);
+            auto val = newGraph.validate(ValidationMode::LiveSlice);
+            if (!val.valid) {
+                std::string errs;
+                for (const auto& e : val.errors) errs += e.message + "; ";
+                throw std::runtime_error("Live swap validation failed: " + errs);
+            }
+
+            PdcInserter::stripPdcNodes(newGraph);
+            Graph nextBase = std::move(newGraph);
+
+            // Stage any newly added or replaced PluginNodes off the audio thread (rollback-safe)
+            std::unordered_set<std::string> keepPlugins;
+            for (const auto& [nid, n] : nextBase.nodes()) {
+                if (n.type != NodeType::Plugin) continue;
+                keepPlugins.insert(nid);
+                const std::string wantPath = n.pluginConfig ? n.pluginConfig->pluginPath : std::string{};
+                const std::string wantUid = n.pluginConfig ? n.pluginConfig->pluginUid : std::string{};
+                const bool needLoad = !pluginHosts.contains(nid) ||
+                    (pluginPaths[nid] != wantPath || pluginUids[nid] != wantUid);
+                if (needLoad) {
+                    uint32_t lat = 0;
+                    auto newHost = loadPluginForNode(nid, n, nextBase.config(), factory, lat);
+                    if (!newHost) {
+                        throw std::runtime_error(fmt::format("Failed to load plugin for '{}'", nid));
+                    }
+                    if (auto* mut = nextBase.findNodeMut(nid)) {
+                        mut->latencySamples = lat;
+                    }
+                    stagedPaths[nid] = wantPath;
+                    stagedUids[nid] = wantUid;
+                    stagedLatencies[nid] = lat;
+                    stagedHosts[nid] = std::move(newHost);
+                }
+            }
+
+            // Build merged host pointer view (staged replacements override existing hosts)
+            std::unordered_map<std::string, rps::gui::IPluginGuiHost*> mergedHostPtrs;
+            mergedHostPtrs.reserve(keepPlugins.size());
+            for (const auto& nid : keepPlugins) {
+                if (auto sit = stagedHosts.find(nid); sit != stagedHosts.end() && sit->second) {
+                    mergedHostPtrs.emplace(nid, sit->second.get());
+                } else if (auto pit = pluginHosts.find(nid); pit != pluginHosts.end() && pit->second) {
+                    mergedHostPtrs.emplace(nid, pit->second.get());
+                }
+            }
+
+            // Prepare bridge latencies for ReceiveNodes in the new slice (pre-opening any new bridge ring
+            // so already-published upstream latencies feed straight into the first swapped PDC calculation)
+            std::unordered_map<std::string, uint32_t> nextBridgeLatencies;
+            std::unordered_map<std::string, uint32_t> nextBridgeGens;
+            for (const auto& [nid, n] : nextBase.nodes()) {
+                if (n.type != NodeType::Receive || !n.receiveConfig || n.receiveConfig->shmName.empty()) {
+                    continue;
+                }
+                const auto& shmName = n.receiveConfig->shmName;
+                auto ringIt = rings.find(shmName);
+                rps::audio::SharedAudioRing* rawRing = nullptr;
+                if (ringIt == rings.end()) {
+                    report(spdlog::level::info, "Opening bridge audio shared memory for live swap: {}", shmName);
+                    auto ring = rps::audio::SharedAudioRing::open(shmName);
+                    if (ring->header().blockSize != nextBase.config().blockSize) {
+                        throw std::runtime_error(fmt::format(
+                            "SharedAudioRing '{}' blockSize ({}) does not match graph blockSize ({})",
+                            shmName, ring->header().blockSize, nextBase.config().blockSize));
+                    }
+                    rawRing = ring.get();
+                    rings.emplace(shmName, std::move(ring));
+                } else {
+                    rawRing = ringIt->second.get();
+                }
+
+                uint32_t lat = n.latencySamples;
+                uint32_t gen = 0;
+                if (rawRing && rawRing->readPublishedLatency(lat, gen)) {
+                    nextBridgeLatencies[nid] = lat;
+                    nextBridgeGens[nid] = gen;
+                } else if (auto prevIt = lastBridgeLatencies.find(nid); prevIt != lastBridgeLatencies.end()) {
+                    nextBridgeLatencies[nid] = prevIt->second;
+                    nextBridgeGens[nid] = lastBridgeGens.contains(nid) ? lastBridgeGens[nid] : 0;
+                } else {
+                    nextBridgeLatencies[nid] = lat;
+                    nextBridgeGens[nid] = 0;
+                }
+            }
+
+            auto nextPlan = buildAudioPlan(nextBase, fallbackShm, mergedHostPtrs, rings, nextBridgeLatencies);
+            baseGraph = std::move(nextBase);
+            lastBridgeLatencies = std::move(nextBridgeLatencies);
+            lastBridgeGens = std::move(nextBridgeGens);
+            commitPlanSwap(std::move(nextPlan));
+
+            // Now that the RT thread has switched to nextPlan and retiredPlans have been dropped,
+            // move replaced/removed PluginNodes out of pluginHosts and release them safely on main thread.
+            std::vector<std::pair<std::string, std::unique_ptr<rps::gui::IPluginGuiHost>>> retiredHosts;
+            for (auto& [nid, newHost] : stagedHosts) {
+                if (auto oldIt = pluginHosts.find(nid); oldIt != pluginHosts.end()) {
+                    retiredHosts.emplace_back(nid, std::move(oldIt->second));
+                    oldIt->second = std::move(newHost);
+                } else {
+                    pluginHosts.emplace(nid, std::move(newHost));
+                }
+                pluginPaths[nid] = std::move(stagedPaths[nid]);
+                pluginUids[nid] = std::move(stagedUids[nid]);
+                lastPluginLatencies[nid] = stagedLatencies[nid];
+                cachedNodeParams.erase(nid);
+                cachedNodePresets.erase(nid);
+            }
+            for (auto it = pluginHosts.begin(); it != pluginHosts.end(); ) {
+                if (!keepPlugins.contains(it->first)) {
+                    pluginPaths.erase(it->first);
+                    pluginUids.erase(it->first);
+                    lastPluginLatencies.erase(it->first);
+                    cachedNodeParams.erase(it->first);
+                    cachedNodePresets.erase(it->first);
+                    retiredHosts.emplace_back(it->first, std::move(it->second));
+                    it = pluginHosts.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto& [nid, oldHost] : retiredHosts) {
+                safeReleaseOnePlugin(nid, oldHost);
+            }
+
+            res.set_success(true);
+        } catch (const std::exception& e) {
+            safeReleasePlugins(stagedHosts);
+            reclaimRetiredPlansLocked();
+            res.set_success(false);
+            res.set_error(e.what());
+        }
+        return res;
+    };
+
     // Helper: handle synchronous control commands (safe from main thread or guiIpcThread)
     auto handleControlCommand = [&](const rps::host::HostCommand& cmd,
-                                    rps::gui::IPluginGuiHost* activeGuiHost) -> bool {
-        std::lock_guard<std::mutex> opLock(controlOpMutex);
+                                    rps::gui::IPluginGuiHost* activeGuiHost,
+                                    const std::string& activeGuiNodeId,
+                                    bool& outBreakGuiIpc) -> bool {
         const std::string& nodeId = cmd.node_id();
         const uint64_t reqId = cmd.request_id();
+
+        // Handle SwapGraphCommand BEFORE taking controlOpMutex so main-thread marshaling
+        // from guiIpcThread never deadlocks against controlOpMutex.
+        if (cmd.has_swap_graph()) {
+            const std::string& swapJson = cmd.swap_graph().graph_json();
+            if (activeGuiHost == nullptr) {
+                // Already on the main thread
+                rps::host::HostEvent evt;
+                evt.set_request_id(reqId);
+                {
+                    std::lock_guard<std::mutex> opLock(controlOpMutex);
+                    *evt.mutable_swap_graph_result() = executeSwapGraphLocked(swapJson);
+                }
+                sendEvent(evt);
+                return true;
+            }
+
+            // Running on guiIpcThread while a native plugin GUI event loop runs on the main thread.
+            // Determine whether the node owning the open GUI survives unchanged.
+            bool guiNodeSurvives = false;
+            try {
+                Graph parsed = GraphSerializer::fromJson(swapJson);
+                if (const auto* n = parsed.findNode(activeGuiNodeId);
+                    n && n->type == NodeType::Plugin && n->pluginConfig.has_value()) {
+                    std::lock_guard<std::mutex> opLock(controlOpMutex);
+                    const auto pit = pluginPaths.find(activeGuiNodeId);
+                    const auto uit = pluginUids.find(activeGuiNodeId);
+                    const std::string curUid = (uit != pluginUids.end()) ? uit->second : std::string{};
+                    if (pit != pluginPaths.end() &&
+                        pit->second == n->pluginConfig->pluginPath &&
+                        curUid == n->pluginConfig->pluginUid) {
+                        guiNodeSurvives = true;
+                    }
+                }
+            } catch (const std::exception& e) {
+                rps::host::HostEvent evt;
+                evt.set_request_id(reqId);
+                auto* r = evt.mutable_swap_graph_result();
+                r->set_success(false);
+                r->set_error(e.what());
+                sendEvent(evt);
+                return true;
+            }
+
+            if (guiNodeSurvives) {
+                // Case A: Open GUI node survives — marshal swap onto the main thread safely
+                auto prom = std::make_shared<std::promise<rps::host::SwapGraphResult>>();
+                auto fut = prom->get_future();
+                std::string jsonCopy = swapJson;
+                const bool posted = activeGuiHost->postMainThreadTask(
+                    [&, prom, jsonCopy = std::move(jsonCopy)]() {
+                        std::lock_guard<std::mutex> opLock(controlOpMutex);
+                        prom->set_value(executeSwapGraphLocked(jsonCopy));
+                    });
+                if (posted) {
+                    rps::host::HostEvent evt;
+                    evt.set_request_id(reqId);
+                    *evt.mutable_swap_graph_result() = fut.get();
+                    sendEvent(evt);
+                    return true;
+                }
+                // Window closed concurrently before accepting task — fall through to Case B
+            }
+
+            // Case B: Open GUI node is being removed/replaced (or window just closed).
+            // Stash the swap, close the GUI cleanly on the main thread, then run swap after destroyGui().
+            {
+                std::lock_guard<std::mutex> lock(pendingSwapMutex);
+                pendingGuiSwaps.push_back(PendingGuiSwap{reqId, swapJson});
+            }
+            activeGuiHost->requestClose();
+            outBreakGuiIpc = true;
+            return true;
+        }
+
+        std::lock_guard<std::mutex> opLock(controlOpMutex);
 
         if (cmd.has_close_session()) {
             report(spdlog::level::info, "Received CloseSessionCommand — shutting down gracefully");
@@ -1207,7 +1527,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 *evt.mutable_set_state_result() = std::move(resp);
                 sendEvent(evt);
                 if (ok) {
-                    checkAndRecompensateLatencyLocked();
+                    checkAndRecompensateLatencyLocked(/*allowDirectPluginQuery=*/activeGuiHost == nullptr);
                 }
                 if (ok && activeGuiHost == it->second.get()) {
                     rps::host::HostEvent paramEvt;
@@ -1236,7 +1556,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 *evt.mutable_load_preset_result() = std::move(resp);
                 sendEvent(evt);
                 if (ok) {
-                    checkAndRecompensateLatencyLocked();
+                    checkAndRecompensateLatencyLocked(/*allowDirectPluginQuery=*/activeGuiHost == nullptr);
                     rps::host::HostEvent loadedEvt;
                     loadedEvt.set_node_id(nodeId);
                     loadedEvt.mutable_preset_loaded()->set_preset_id(presetId);
@@ -1283,6 +1603,24 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             return true;
         }
 
+        if (cmd.has_set_node_bypass()) {
+            const bool bypassed = cmd.set_node_bypass().bypassed();
+            const std::string err = applyNodeBypassLocked(nodeId, bypassed);
+            if (err.empty() && activeGuiHost != nullptr && activeGuiNodeId == nodeId) {
+                activeGuiHost->setBypassState(bypassed);
+            }
+            rps::host::HostEvent evt;
+            evt.set_node_id(nodeId);
+            evt.set_request_id(reqId);
+            auto* r = evt.mutable_set_node_bypass_result();
+            r->set_success(err.empty());
+            if (!err.empty()) {
+                r->set_error(err);
+            }
+            sendEvent(evt);
+            return true;
+        }
+
         if (cmd.has_get_presets()) {
             rps::host::HostEvent evt;
             evt.set_node_id(nodeId);
@@ -1303,72 +1641,6 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 }
             } else {
                 evt.mutable_preset_list();
-            }
-            sendEvent(evt);
-            return true;
-        }
-
-        if (cmd.has_swap_graph()) {
-            rps::host::HostEvent evt;
-            evt.set_request_id(reqId);
-            auto* res = evt.mutable_swap_graph_result();
-            try {
-                Graph newGraph = GraphSerializer::fromJson(cmd.swap_graph().graph_json());
-                auto val = newGraph.validate();
-                if (!val.valid) {
-                    std::string errs;
-                    for (const auto& e : val.errors) errs += e.message + "; ";
-                    throw std::runtime_error("Live swap validation failed: " + errs);
-                }
-
-                PdcInserter::stripPdcNodes(newGraph);
-                Graph nextBase = newGraph;
-
-                // Load any newly added PluginNodes off the audio thread
-                std::unordered_set<std::string> keepPlugins;
-                for (const auto& [nid, n] : nextBase.nodes()) {
-                    if (n.type != NodeType::Plugin) continue;
-                    keepPlugins.insert(nid);
-                    bool needLoad = !pluginHosts.contains(nid) ||
-                        (n.pluginConfig && (pluginPaths[nid] != n.pluginConfig->pluginPath ||
-                                            pluginUids[nid] != n.pluginConfig->pluginUid));
-                    if (needLoad) {
-                        uint32_t lat = 0;
-                        auto newHost = loadPluginForNode(nid, n, nextBase.config(), factory, lat);
-                        if (!newHost) {
-                            throw std::runtime_error(fmt::format("Failed to load plugin for '{}'", nid));
-                        }
-                        if (auto* mut = nextBase.findNodeMut(nid)) {
-                            mut->latencySamples = lat;
-                        }
-                        pluginPaths[nid] = n.pluginConfig->pluginPath;
-                        pluginUids[nid] = n.pluginConfig->pluginUid;
-                        lastPluginLatencies[nid] = lat;
-                        pluginHosts[nid] = std::move(newHost);
-                    }
-                }
-
-                auto nextPlan = buildAudioPlan(nextBase, fallbackShm, pluginHosts, rings, lastBridgeLatencies);
-                baseGraph = std::move(nextBase);
-                commitPlanSwap(std::move(nextPlan));
-
-                // Safely release any PluginNodes that were removed in the new graph
-                for (auto it = pluginHosts.begin(); it != pluginHosts.end(); ) {
-                    if (!keepPlugins.contains(it->first)) {
-                        pluginPaths.erase(it->first);
-                        pluginUids.erase(it->first);
-                        lastPluginLatencies.erase(it->first);
-                        safeReleaseOnePlugin(it->first, it->second);
-                        it = pluginHosts.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-
-                res->set_success(true);
-            } catch (const std::exception& e) {
-                res->set_success(false);
-                res->set_error(e.what());
             }
             sendEvent(evt);
             return true;
@@ -1395,7 +1667,8 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                 continue;
             }
 
-            if (handleControlCommand(cmd, nullptr)) {
+            bool unusedBreak = false;
+            if (handleControlCommand(cmd, nullptr, "", unusedBreak)) {
                 continue;
             }
 
@@ -1436,6 +1709,27 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     report(spdlog::level::info, "Node '{}' GUI opened: '{}' ({}x{})",
                            nodeId, openRes.name, openRes.width, openRes.height);
 
+                    // Sync initial toolbar bypass visual state & wire toolbar bypass callback two-way
+                    {
+                        bool initBypassed = false;
+                        {
+                            std::lock_guard<std::mutex> opLock(controlOpMutex);
+                            if (const auto* n = baseGraph.findNode(nodeId)) {
+                                initBypassed = n->bypassed;
+                            }
+                        }
+                        guiHost->setBypassState(initBypassed);
+                        guiHost->setToolbarCallbacks(rps::gui::ToolbarCallbacks{
+                            .onBypassChanged = [&, nodeId](bool active) {
+                                std::lock_guard<std::mutex> opLock(controlOpMutex);
+                                (void)applyNodeBypassLocked(nodeId, active);
+                                report(spdlog::level::info, "Node '{}' toolbar bypass {}",
+                                       nodeId, active ? "ON" : "OFF");
+                            },
+                            .onDeltaChanged = nullptr,
+                        });
+                    }
+
                     {
                         rps::host::HostEvent openEvt;
                         openEvt.set_node_id(nodeId);
@@ -1475,6 +1769,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                             checkAndRecompensateLatency(/*allowDirectPluginQuery=*/false);
                             rps::host::HostCommand guiCmd;
                             if (!ipcConn->receiveProto(guiCmd, 100)) continue;
+                            bool breakIpc = false;
                             if (guiCmd.has_close_gui()) {
                                 if (guiCmd.node_id().empty() || guiCmd.node_id() == nodeId) {
                                     guiHost->requestClose();
@@ -1484,7 +1779,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                                 if (guiCmd.node_id().empty() || guiCmd.node_id() == nodeId) {
                                     guiHost->setAlwaysOnTop(guiCmd.set_gui_always_on_top().always_on_top());
                                 }
-                            } else if (!handleControlCommand(guiCmd, guiHost)) {
+                            } else if (!handleControlCommand(guiCmd, guiHost, nodeId, breakIpc)) {
                                 if (guiCmd.has_show_gui()) {
                                     rps::host::HostEvent errEvt;
                                     errEvt.set_node_id(guiCmd.node_id());
@@ -1493,6 +1788,9 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                                         "Another plugin GUI is currently open in this slice");
                                     sendEvent(errEvt);
                                 }
+                            }
+                            if (breakIpc) {
+                                break;
                             }
                         }
                     });
@@ -1528,6 +1826,23 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     errEvt.mutable_gui_error()->set_error("gui_open_failed");
                     errEvt.mutable_gui_error()->set_details(e.what());
                     sendEvent(errEvt);
+                }
+
+                // Drain any deferred SwapGraphCommands (e.g. removing the node whose GUI was just closed)
+                // strictly on the main thread AFTER destroyGui() has completed.
+                std::vector<PendingGuiSwap> deferredSwaps;
+                {
+                    std::lock_guard<std::mutex> lock(pendingSwapMutex);
+                    deferredSwaps.swap(pendingGuiSwaps);
+                }
+                for (const auto& swap : deferredSwaps) {
+                    rps::host::HostEvent evt;
+                    evt.set_request_id(swap.requestId);
+                    {
+                        std::lock_guard<std::mutex> opLock(controlOpMutex);
+                        *evt.mutable_swap_graph_result() = executeSwapGraphLocked(swap.graphJson);
+                    }
+                    sendEvent(evt);
                 }
             }
         }

@@ -158,3 +158,42 @@ TEST(Serializer_RoundTrip_DelayNode_AndPreservesEdgeIds) {
     auto nextId = restored.addEdge("in", 0, "g2", 0);
     ASSERT_EQ(nextId, "e43");
 }
+
+TEST(Serializer_RoundTrip_NodeBypassed) {
+    Graph g(Graph::Config{48000, 128});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+
+    auto plug = createPluginNode("plug", {"C:/VST3/Comp.vst3", "vst3"}, stereoLayout());
+    plug.bypassed = true;
+    g.addNode(std::move(plug));
+
+    g.addNode(createGainNode("g_byp", {stereoLayout(), 0.5f, false, true}));
+    g.addNode(createGainNode("g_on", {stereoLayout(), 0.5f, false, false}));
+
+    auto dly = createDelayNode("dly", {stereoLayout(), 24});
+    dly.bypassed = true;
+    g.addNode(std::move(dly));
+
+    auto rtr = createChannelRouterNode("rtr", {stereoLayout(), stereoLayout(), {1, 0}});
+    rtr.bypassed = true;
+    g.addNode(std::move(rtr));
+
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "plug", 0);
+    g.addEdge("plug", 0, "g_byp", 0);
+    g.addEdge("g_byp", 0, "g_on", 0);
+    g.addEdge("g_on", 0, "dly", 0);
+    g.addEdge("dly", 0, "rtr", 0);
+    g.addEdge("rtr", 0, "out", 0);
+
+    auto json = GraphSerializer::toJson(g);
+    auto restored = GraphSerializer::fromJson(json);
+
+    ASSERT_TRUE(restored.findNode("plug")->bypassed);
+    ASSERT_TRUE(restored.findNode("g_byp")->bypassed);
+    ASSERT_TRUE(restored.findNode("g_byp")->gainConfig->bypass);
+    ASSERT_TRUE(!restored.findNode("g_on")->bypassed);
+    ASSERT_TRUE(!restored.findNode("g_on")->gainConfig->bypass);
+    ASSERT_TRUE(restored.findNode("dly")->bypassed);
+    ASSERT_TRUE(restored.findNode("rtr")->bypassed);
+}

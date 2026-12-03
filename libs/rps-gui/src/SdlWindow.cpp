@@ -17,11 +17,14 @@
 #endif
 
 #include <rps/gui/SdlWindow.hpp>
+#include <rps/gui/ToolbarLayout.hpp>
 #include <SDL3/SDL.h>
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <numbers>
 
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
@@ -42,6 +45,116 @@ bool sdlEventWatcher(void* userdata, SDL_Event* event) {
         );
     }
     return true;
+}
+
+// --- Procedural vector icons for the plugin window top toolbar ---
+// Drawn via ImDrawList so every symbol is crisp across Windows/macOS/Linux and
+// independent of Dear ImGui's ASCII-only ProggyClean default font.
+
+void drawPresetsIcon(ImDrawList* dl, ImVec2 center, float size, ImU32 col, bool expanded) {
+    const float halfW = std::floor(size * 0.50f);
+    const float halfH = std::floor(size * 0.42f);
+    const ImVec2 rMin(std::floor(center.x - halfW) + 0.5f, std::floor(center.y - halfH) + 0.5f);
+    const ImVec2 rMax(std::floor(center.x + halfW) - 0.5f, std::floor(center.y + halfH) - 0.5f);
+    const float splitX = std::floor(rMin.x + (rMax.x - rMin.x) * 0.36f) + 0.5f;
+
+    // Sidebar strip fill (stronger when sidebar is open)
+    ImVec4 colVec = ImGui::ColorConvertU32ToFloat4(col);
+    colVec.w *= expanded ? 0.85f : 0.38f;
+    dl->AddRectFilled(ImVec2(rMin.x + 1.0f, rMin.y + 1.0f),
+                      ImVec2(splitX, rMax.y - 1.0f),
+                      ImGui::ColorConvertFloat4ToU32(colVec), 0.5f);
+
+    // Outer frame + divider
+    dl->AddRect(rMin, rMax, col, 1.5f, ImDrawFlags_None, 1.2f);
+    dl->AddLine(ImVec2(splitX, rMin.y + 0.5f), ImVec2(splitX, rMax.y - 0.5f), col, 1.1f);
+
+    // Directional chevron in right pane ('<' expands sidebar to left, '>' collapses it)
+    const float chevCx = (splitX + rMax.x) * 0.5f;
+    const float chevR = std::max(1.8f, size * 0.16f);
+    const float tipDx = expanded ? chevR * 0.65f : -chevR * 0.65f;
+    const float backDx = -tipDx;
+    const ImVec2 p0(chevCx + backDx, center.y - chevR);
+    const ImVec2 p1(chevCx + tipDx, center.y);
+    const ImVec2 p2(chevCx + backDx, center.y + chevR);
+    dl->AddLine(p0, p1, col, 1.3f);
+    dl->AddLine(p1, p2, col, 1.3f);
+}
+
+void drawDeltaIcon(ImDrawList* dl, ImVec2 center, float size, ImU32 col, bool active) {
+    const ImVec2 top(center.x, center.y - size * 0.42f);
+    const ImVec2 br(center.x + size * 0.44f, center.y + size * 0.38f);
+    const ImVec2 bl(center.x - size * 0.44f, center.y + size * 0.38f);
+    dl->AddTriangle(top, br, bl, col, active ? 1.7f : 1.45f);
+}
+
+void drawBypassIcon(ImDrawList* dl, ImVec2 center, float size, ImU32 col, bool active) {
+    constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+    const float r = size * 0.38f;
+    const ImVec2 arcCenter(center.x, center.y + 0.5f);
+    const float thickness = active ? 1.7f : 1.45f;
+
+    // 280-degree open arc leaving a clean gap at 12 o'clock (-90 deg +/- 40 deg)
+    dl->PathClear();
+    dl->PathArcTo(arcCenter, r, -50.0f * kDegToRad, 230.0f * kDegToRad, 16);
+    dl->PathStroke(col, ImDrawFlags_None, thickness);
+
+    // Vertical stem centered in the top gap
+    dl->AddLine(ImVec2(center.x, center.y - size * 0.44f),
+                ImVec2(center.x, center.y - size * 0.04f),
+                col, thickness);
+}
+
+void drawLevelsIcon(ImDrawList* dl, ImVec2 center, float size, ImU32 col) {
+    const float barW = 2.5f;
+    const float barGap = 1.5f;
+    const float totalW = barW * 3.0f + barGap * 2.0f;
+    const float startX = std::floor(center.x - totalW * 0.5f);
+    const float bottomY = std::floor(center.y + size * 0.42f);
+    const float heights[3] = {size * 0.42f, size * 0.84f, size * 0.62f};
+
+    for (int i = 0; i < 3; ++i) {
+        const float x0 = startX + static_cast<float>(i) * (barW + barGap);
+        const float y0 = std::floor(bottomY - heights[i]);
+        dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + barW, bottomY), col, 0.75f);
+    }
+}
+
+void drawOverflowIcon(ImDrawList* dl, ImVec2 center, ImVec2 btnMin, ImVec2 btnMax,
+                      ImU32 col, ImU32 activeBadgeCol) {
+    const float dx = 4.0f;
+    const float dotR = 1.3f;
+    dl->AddCircleFilled(ImVec2(center.x - dx, center.y), dotR, col, 8);
+    dl->AddCircleFilled(ImVec2(center.x, center.y), dotR, col, 8);
+    dl->AddCircleFilled(ImVec2(center.x + dx, center.y), dotR, col, 8);
+
+    if (activeBadgeCol != 0) {
+        dl->AddCircleFilled(ImVec2(btnMax.x - 4.0f, btnMin.y + 4.0f), 2.3f, activeBadgeCol, 10);
+    }
+}
+
+void renderToolbarTooltip(const char* text, ImVec2 btnMin, ImVec2 btnMax) {
+    if (!text || text[0] == '\0') return;
+    if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+        return;
+    }
+    // Multi-viewport platforms (Windows/macOS) can float the tooltip in its own top-level OS
+    // window above the embedded native plugin child window. On Linux/X11 (viewports disabled),
+    // a below-toolbar tooltip would be occluded by the X11 child container.
+    if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) == 0) {
+        return;
+    }
+    ImGuiWindowClass overlayClass;
+    overlayClass.ViewportFlagsOverrideSet =
+        ImGuiViewportFlags_NoAutoMerge | ImGuiViewportFlags_TopMost;
+    ImGui::SetNextWindowClass(&overlayClass);
+    ImGui::SetNextWindowPos(ImVec2(btnMin.x, btnMax.y + 4.0f), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 4.0f));
+    if (ImGui::BeginTooltip()) {
+        ImGui::TextUnformatted(text);
+        ImGui::EndTooltip();
+    }
+    ImGui::PopStyleVar();
 }
 } // anonymous namespace
 
@@ -77,6 +190,9 @@ void SdlWindow::destroy() {
 #endif
     m_closeRequested.store(false, std::memory_order_relaxed);
     m_pendingAlwaysOnTop.store(-1, std::memory_order_relaxed);
+    m_pendingBypassState.store(-1, std::memory_order_relaxed);
+    m_bypassActive = false;
+    closeAndDrainMainThreadTasks();
     m_lastRenderTime = {};
     // Flush any stale quit/close events so they don't affect the next window
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -89,6 +205,10 @@ void SdlWindow::hide() {
 }
 
 void SdlWindow::show() {
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        m_tasksClosed = false;
+    }
     if (m_window) {
         SDL_ShowWindow(m_window);
         raise();
@@ -134,6 +254,68 @@ void SdlWindow::applyPendingAlwaysOnTop() {
     }
 }
 
+void SdlWindow::setBypassState(bool bypassed) {
+    m_pendingBypassState.store(bypassed ? 1 : 0, std::memory_order_release);
+    SDL_Event event{};
+    event.type = SDL_EVENT_USER;
+    event.user.code = 3;
+    SDL_PushEvent(&event);
+}
+
+void SdlWindow::applyPendingBypassState() {
+    const int pending = m_pendingBypassState.exchange(-1, std::memory_order_acq_rel);
+    if (pending != -1) {
+        m_bypassActive = (pending != 0);
+    }
+}
+
+bool SdlWindow::postMainThreadTask(std::function<void()> task) {
+    if (!task) return true;
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        if (m_tasksClosed) {
+            return false;
+        }
+        m_mainTasks.push(std::move(task));
+    }
+    SDL_Event event{};
+    event.type = SDL_EVENT_USER;
+    event.user.code = 2;
+    SDL_PushEvent(&event);
+    return true;
+}
+
+void SdlWindow::drainMainThreadTasks() {
+    std::queue<std::function<void()>> local;
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        std::swap(local, m_mainTasks);
+    }
+    while (!local.empty()) {
+        auto fn = std::move(local.front());
+        local.pop();
+        if (fn) {
+            fn();
+        }
+    }
+}
+
+void SdlWindow::closeAndDrainMainThreadTasks() {
+    std::queue<std::function<void()>> local;
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        m_tasksClosed = true;
+        std::swap(local, m_mainTasks);
+    }
+    while (!local.empty()) {
+        auto fn = std::move(local.front());
+        local.pop();
+        if (fn) {
+            fn();
+        }
+    }
+}
+
 void SdlWindow::create(const std::string& title, uint32_t width, uint32_t height,
                         bool resizable, bool enableSidebar) {
     // Flush any stale events from a previous window
@@ -143,6 +325,14 @@ void SdlWindow::create(const std::string& title, uint32_t width, uint32_t height
     // pollEvents() would return false immediately on the second open.
     m_closeRequested.store(false, std::memory_order_relaxed);
     m_pendingAlwaysOnTop.store(-1, std::memory_order_relaxed);
+    m_pendingBypassState.store(-1, std::memory_order_relaxed);
+    m_bypassActive = false;
+    {
+        std::lock_guard<std::mutex> lock(m_taskMutex);
+        m_tasksClosed = false;
+        std::queue<std::function<void()>> empty;
+        std::swap(m_mainTasks, empty);
+    }
 #ifdef __linux__
     m_x11PluginChild = 0;
     m_x11Display = nullptr;
@@ -392,10 +582,13 @@ void SdlWindow::setMaximumSize(uint32_t width, uint32_t height) {
 
 bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
     if (m_closeRequested.load(std::memory_order_relaxed)) {
+        closeAndDrainMainThreadTasks();
         return false;
     }
 
     applyPendingAlwaysOnTop();
+    applyPendingBypassState();
+    drainMainThreadTasks();
 
     // Block on the OS message queue for up to 16ms (~60Hz).
     SDL_Event event;
@@ -440,8 +633,8 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
 
             switch (event.type) {
                 case SDL_EVENT_QUIT:
-                    return false;
                 case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                    closeAndDrainMainThreadTasks();
                     return false;
                 default:
                     break;
@@ -450,6 +643,8 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
     }
 
     applyPendingAlwaysOnTop();
+    applyPendingBypassState();
+    drainMainThreadTasks();
 
     // Render toolbar/sidebar if ImGui active and plugin container exists,
     // throttled to ~60Hz so rapid mouse motion never triggers 500+ Hz ImGui redraws.
@@ -467,14 +662,14 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
 
 void SdlWindow::renderToolbar(int winW, int winH) {
     (void)winH;
-    float toolbarH = static_cast<float>(kToolbarHeight);
-    float sidebarW = static_cast<float>(getSidebarWidth());
-    float toolbarX = sidebarW;
-    float toolbarW = static_cast<float>(winW) - sidebarW;
+    const float toolbarH = static_cast<float>(kToolbarHeight);
+    const float sidebarW = static_cast<float>(getSidebarWidth());
+    const float toolbarX = sidebarW;
+    const float toolbarW = std::max(0.0f, static_cast<float>(winW) - sidebarW);
 
-    ImGui::SetNextWindowPos(ImVec2(toolbarX, 0));
+    ImGui::SetNextWindowPos(ImVec2(toolbarX, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(toolbarW, toolbarH));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6, 4));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 4.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.10f, 0.10f, 0.12f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
@@ -489,79 +684,198 @@ void SdlWindow::renderToolbar(int winW, int winH) {
                  ImGuiWindowFlags_NoBringToFrontOnFocus |
                  ImGuiWindowFlags_NoNav);
 
-    float btnH = toolbarH - 8.0f; // button height with padding
+    const float btnH = toolbarH - 8.0f;
+    const float btnY = 4.0f;
 
-    // --- Left: Presets toggle (at left edge of toolbar = left edge of plugin area) ---
-    if (m_sidebarCollapsed) {
-        if (ImGui::Button("<< Presets", ImVec2(0, btnH))) {
-            toggleSidebar(false);
+    // Measure current font widths for responsive 4-tier layout computation
+    ToolbarMetrics metrics;
+    metrics.presetsFullTextW = ImGui::CalcTextSize("Presets").x;
+    metrics.deltaFullTextW = ImGui::CalcTextSize("Delta").x;
+    metrics.bypassFullTextW = ImGui::CalcTextSize("Bypass").x;
+    metrics.levelsFullTextW = ImGui::CalcTextSize("Output Levels").x;
+    metrics.presetsCompactTextW = metrics.presetsFullTextW;
+    metrics.bypassCompactTextW = ImGui::CalcTextSize("Byp").x;
+    metrics.levelsCompactTextW = ImGui::CalcTextSize("Lvl").x;
+
+    const ToolbarLayoutPlan plan = computeToolbarLayout(toolbarW, metrics);
+    const float iconSize = metrics.iconSize;
+    const float iconTextGap = (plan.mode == ToolbarMode::Compact)
+                                  ? std::max(3.0f, metrics.iconTextGap - 1.0f)
+                                  : metrics.iconTextGap;
+    const ImU32 textCol = ImGui::GetColorU32(ImGuiCol_Text);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    auto drawIconTextButton = [&](const char* hiddenId,
+                                  const ToolbarButtonSlot& slot,
+                                  const char* label,
+                                  const char* tooltip,
+                                  const auto& drawIconFn,
+                                  ImVec2* outBtnMax = nullptr) -> bool {
+        ImGui::SetCursorPos(ImVec2(slot.x, btnY));
+        const bool clicked = ImGui::Button(hiddenId, ImVec2(slot.width, btnH));
+        const ImVec2 btnMin = ImGui::GetItemRectMin();
+        const ImVec2 btnMax = ImGui::GetItemRectMax();
+        if (outBtnMax) {
+            *outBtnMax = btnMax;
         }
-    } else {
-        if (ImGui::Button(">> Presets", ImVec2(0, btnH))) {
-            toggleSidebar(true);
+        const float cy = (btnMin.y + btnMax.y) * 0.5f;
+
+        if (label && label[0] != '\0') {
+            const ImVec2 textSz = ImGui::CalcTextSize(label);
+            const float contentW = iconSize + iconTextGap + textSz.x;
+            const float startX = std::floor(btnMin.x + (slot.width - contentW) * 0.5f);
+            drawIconFn(ImVec2(startX + iconSize * 0.5f, cy), btnMin, btnMax);
+            dl->AddText(ImVec2(startX + iconSize + iconTextGap, std::floor(cy - textSz.y * 0.5f)),
+                        textCol, label);
+        } else {
+            drawIconFn(ImVec2((btnMin.x + btnMax.x) * 0.5f, cy), btnMin, btnMax);
+        }
+
+        renderToolbarTooltip(tooltip, btnMin, btnMax);
+        return clicked;
+    };
+
+    ImVec2 overflowBtnMax{};
+    for (size_t i = 0; i < plan.slotCount; ++i) {
+        const ToolbarButtonSlot& slot = plan.slots[i];
+        switch (slot.item) {
+            case ToolbarItem::Presets: {
+                const bool expanded = !m_sidebarCollapsed;
+                if (expanded) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.36f, 0.54f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.44f, 0.64f, 1.0f));
+                }
+                const char* label = slot.showLabel ? "Presets" : nullptr;
+                const char* tip = expanded ? "Hide Presets" : "Show Presets";
+                if (drawIconTextButton(
+                        "##ToolbarPresets", slot, label, tip,
+                        [&](ImVec2 c, ImVec2, ImVec2) {
+                            drawPresetsIcon(dl, c, iconSize, textCol, expanded);
+                        })) {
+                    toggleSidebar(expanded);
+                }
+                if (expanded) {
+                    ImGui::PopStyleColor(2);
+                }
+                break;
+            }
+            case ToolbarItem::Delta: {
+                const bool wasActive = m_deltaActive;
+                if (wasActive) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.55f, 0.10f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.65f, 0.15f, 1.0f));
+                }
+                const char* label = slot.showLabel ? "Delta" : nullptr;
+                const char* tip = wasActive ? "Delta: Active (Wet - Dry)" : "Delta (Wet - Dry)";
+                if (drawIconTextButton(
+                        "##ToolbarDelta", slot, label, tip,
+                        [&](ImVec2 c, ImVec2, ImVec2) {
+                            drawDeltaIcon(dl, c, iconSize, textCol, wasActive);
+                        })) {
+                    m_deltaActive = !m_deltaActive;
+                    if (m_toolbarCallbacks.onDeltaChanged) {
+                        m_toolbarCallbacks.onDeltaChanged(m_deltaActive);
+                    }
+                }
+                if (wasActive) {
+                    ImGui::PopStyleColor(2);
+                }
+                break;
+            }
+            case ToolbarItem::Bypass: {
+                const bool wasActive = m_bypassActive;
+                if (wasActive) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.20f, 0.20f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.30f, 0.30f, 1.0f));
+                }
+                const char* label = slot.showLabel ? (slot.compactLabel ? "Byp" : "Bypass") : nullptr;
+                const char* tip = wasActive ? "Bypass: Active" : "Bypass";
+                if (drawIconTextButton(
+                        "##ToolbarBypass", slot, label, tip,
+                        [&](ImVec2 c, ImVec2, ImVec2) {
+                            drawBypassIcon(dl, c, iconSize, textCol, wasActive);
+                        })) {
+                    m_bypassActive = !m_bypassActive;
+                    if (m_toolbarCallbacks.onBypassChanged) {
+                        m_toolbarCallbacks.onBypassChanged(m_bypassActive);
+                    }
+                }
+                if (wasActive) {
+                    ImGui::PopStyleColor(2);
+                }
+                break;
+            }
+            case ToolbarItem::OutputLevels: {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.20f, 0.22f, 1.0f));
+                const char* label = slot.showLabel ? (slot.compactLabel ? "Lvl" : "Output Levels") : nullptr;
+                drawIconTextButton(
+                    "##ToolbarLevels", slot, label, "Output Levels",
+                    [&](ImVec2 c, ImVec2, ImVec2) {
+                        drawLevelsIcon(dl, c, iconSize, textCol);
+                    });
+                ImGui::PopStyleColor();
+                break;
+            }
+            case ToolbarItem::Overflow: {
+                ImU32 badgeCol = 0;
+                if (plan.overflowBypass && m_bypassActive) {
+                    badgeCol = IM_COL32(235, 68, 68, 255);
+                } else if (plan.overflowDelta && m_deltaActive) {
+                    badgeCol = IM_COL32(225, 165, 30, 255);
+                }
+                if (drawIconTextButton(
+                        "##ToolbarOverflowBtn", slot, nullptr, "More controls",
+                        [&](ImVec2 c, ImVec2 bMin, ImVec2 bMax) {
+                            drawOverflowIcon(dl, c, bMin, bMax, textCol, badgeCol);
+                        },
+                        &overflowBtnMax)) {
+                    ImGui::OpenPopup("##ToolbarOverflow");
+                }
+                break;
+            }
         }
     }
 
-    // --- Right side buttons ---
-    // Calculate right-aligned positions
-    float spacing = ImGui::GetStyle().ItemSpacing.x;
-    ImVec2 levelsSize = ImGui::CalcTextSize("Output Levels >>");
-    ImVec2 bypassSize = ImGui::CalcTextSize("Bypass");
-    ImVec2 deltaSize = ImGui::CalcTextSize("Delta");
-    float btnPadX = ImGui::GetStyle().FramePadding.x * 2.0f;
-
-    // Right-aligned positions are relative to toolbar width (not window width)
-    float rightEdge = toolbarW - ImGui::GetStyle().WindowPadding.x;
-    float levelsW = levelsSize.x + btnPadX;
-    float bypassW = bypassSize.x + btnPadX;
-    float deltaW = deltaSize.x + btnPadX;
-
-    float levelsX = rightEdge - levelsW;
-    float bypassX = levelsX - spacing - bypassW;
-    float deltaX = bypassX - spacing - deltaW;
-
-    // Delta toggle
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(deltaX);
-    bool deltaWasActive = m_deltaActive;
-    if (deltaWasActive) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.55f, 0.10f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.65f, 0.15f, 1.0f));
-    }
-    if (ImGui::Button("Delta", ImVec2(deltaW, btnH))) {
-        m_deltaActive = !m_deltaActive;
-        if (m_toolbarCallbacks.onDeltaChanged) {
-            m_toolbarCallbacks.onDeltaChanged(m_deltaActive);
+    if (plan.hasOverflow()) {
+        if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+            ImGuiWindowClass popupClass;
+            popupClass.ViewportFlagsOverrideSet =
+                ImGuiViewportFlags_NoAutoMerge | ImGuiViewportFlags_TopMost;
+            ImGui::SetNextWindowClass(&popupClass);
         }
-    }
-    if (deltaWasActive) {
-        ImGui::PopStyleColor(2);
-    }
-
-    // Bypass toggle
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(bypassX);
-    bool bypassWasActive = m_bypassActive;
-    if (bypassWasActive) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.80f, 0.20f, 0.20f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.30f, 0.30f, 1.0f));
-    }
-    if (ImGui::Button("Bypass", ImVec2(bypassW, btnH))) {
-        m_bypassActive = !m_bypassActive;
-        if (m_toolbarCallbacks.onBypassChanged) {
-            m_toolbarCallbacks.onBypassChanged(m_bypassActive);
+        ImGui::SetNextWindowPos(ImVec2(overflowBtnMax.x, overflowBtnMax.y + 2.0f),
+                                ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+        if (ImGui::BeginPopup("##ToolbarOverflow")) {
+            if (plan.overflowPresets) {
+                const bool expanded = !m_sidebarCollapsed;
+                if (ImGui::MenuItem(expanded ? "Hide Presets" : "Show Presets", nullptr, expanded)) {
+                    toggleSidebar(expanded);
+                }
+            }
+            if (plan.overflowDelta) {
+                if (ImGui::MenuItem("Delta", nullptr, m_deltaActive)) {
+                    m_deltaActive = !m_deltaActive;
+                    if (m_toolbarCallbacks.onDeltaChanged) {
+                        m_toolbarCallbacks.onDeltaChanged(m_deltaActive);
+                    }
+                }
+            }
+            if (plan.overflowBypass) {
+                if (ImGui::MenuItem("Bypass", nullptr, m_bypassActive)) {
+                    m_bypassActive = !m_bypassActive;
+                    if (m_toolbarCallbacks.onBypassChanged) {
+                        m_toolbarCallbacks.onBypassChanged(m_bypassActive);
+                    }
+                }
+            }
+            if (plan.overflowLevels) {
+                ImGui::MenuItem("Output Levels", nullptr, false, false);
+            }
+            ImGui::EndPopup();
         }
+        ImGui::PopStyleVar();
     }
-    if (bypassWasActive) {
-        ImGui::PopStyleColor(2);
-    }
-
-    // Output Levels placeholder
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(levelsX);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.20f, 0.22f, 1.0f));
-    ImGui::Button("Output Levels >>", ImVec2(levelsW, btnH));
-    ImGui::PopStyleColor();
 
     ImGui::End();
     ImGui::PopStyleColor(4);

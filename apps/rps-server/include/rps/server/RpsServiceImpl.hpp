@@ -186,6 +186,14 @@ public:
                              const rps::v1::SetNodeGainRequest* request,
                              rps::v1::SetNodeGainResponse* response) override;
 
+    grpc::Status SetNodeBypass(grpc::ServerContext* context,
+                               const rps::v1::SetNodeBypassRequest* request,
+                               rps::v1::SetNodeBypassResponse* response) override;
+
+    grpc::Status InsertNodeOnEdge(grpc::ServerContext* context,
+                                  const rps::v1::InsertNodeOnEdgeRequest* request,
+                                  rps::v1::InsertNodeOnEdgeResponse* response) override;
+
     // Called by main to set the server pointer for shutdown
     void setServer(grpc::Server* server);
 
