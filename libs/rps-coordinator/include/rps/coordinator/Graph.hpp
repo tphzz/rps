@@ -40,7 +40,7 @@ struct ValidationResult {
 /// Controls how strictly Graph::validate() enforces connectivity and top-level I/O.
 enum class ValidationMode : uint8_t {
     Strict,     ///< Requires input & output nodes and all non-source input ports connected.
-    Live,       ///< Requires input & output nodes, acyclic, valid ports/channels, unique dest ports; allows dormant/unwired nodes.
+    Live,       ///< Requires input & output nodes, acyclic, valid ports/channels, no duplicate identical edges; allows dormant/unwired nodes and multi-edge fan-in.
     LiveSlice,  ///< Same as Live without requiring input/output nodes (allows dormant isolated worker slices).
 };
 
@@ -118,8 +118,9 @@ public:
     /// Check if the graph contains a cycle.
     bool hasCycle() const;
 
-    /// Graph validation: acyclic, channel compatibility, unique destination ports,
-    /// and (depending on mode) top-level I/O and full input-port connectivity.
+    /// Graph validation: acyclic, channel compatibility, no duplicate identical edges
+    /// (distinct sources may fan in to sum on the same input port), and (depending on mode)
+    /// top-level I/O and full input-port connectivity.
     ValidationResult validate(ValidationMode mode = ValidationMode::Strict) const;
 
     /// Compute wavefronts — nodes grouped by topological depth.

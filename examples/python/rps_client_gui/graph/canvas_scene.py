@@ -18,7 +18,7 @@ class GraphScene(QGraphicsScene):
     node_selected = Signal(object)       # NodeModel | None
     edge_selected = Signal(object)       # EdgeModel | None
     slice_selected = Signal(object)      # SliceModel | None
-    connection_requested = Signal(str, int, str, int)  # src_node, src_port, dst_node, dst_port
+    connection_requested = Signal(str, int, str, int, bool)  # src_node, src_port, dst_node, dst_port, replace_existing
     node_gui_toggled = Signal(str)       # node_id
     node_bypass_toggled = Signal(str, bool)  # (node_id, new_bypassed)
     delete_requested = Signal(list, list, bool)  # (node_ids, edge_ids, heal_bypass)
@@ -44,6 +44,7 @@ class GraphScene(QGraphicsScene):
         self._drag_source_socket: PortSocketItem | None = None
         self._drag_temp_edge: GraphEdgeItem | None = None
         self._drag_hover_target: PortSocketItem | None = None
+        self._drag_hover_mode: str = ""
         self._drop_highlight_edge_id: str | None = None
 
         self.selectionChanged.connect(self._on_selection_changed)
@@ -194,6 +195,10 @@ class GraphScene(QGraphicsScene):
         auto_pos = compute_layered_layout(all_ids, edge_pairs, node_types=type_map)
 
         connected_dest_nodes = {e.dest_node_id for e in graph.edges}
+        incoming_counts: dict[tuple[str, int], int] = {}
+        for e in graph.edges:
+            key = (e.dest_node_id, e.dest_port)
+            incoming_counts[key] = incoming_counts.get(key, 0) + 1
         is_active = graph.state == "active"
 
         for n in vis_nodes:
@@ -204,6 +209,9 @@ class GraphScene(QGraphicsScene):
                 on_gui_toggle=lambda nid: self.node_gui_toggled.emit(nid),
                 on_bypass_toggle=lambda nid, byp: self.node_bypass_toggled.emit(nid, byp),
             )
+            if not n.is_pdc_node:
+                for sock in item.input_ports:
+                    sock.set_incoming_count(incoming_counts.get((n.node_id, sock.port_index), 0))
             if n.node_id in self._saved_positions:
                 px, py = self._saved_positions[n.node_id]
             else:
@@ -377,10 +385,24 @@ class GraphScene(QGraphicsScene):
                 return item
         return None
 
+    def _edge_already_exists(
+        self, src_node: str, src_port: int, dst_node: str, dst_port: int
+    ) -> bool:
+        if self._graph is None:
+            return False
+        return any(
+            e.source_node_id == src_node
+            and e.source_port == src_port
+            and e.dest_node_id == dst_node
+            and e.dest_port == dst_port
+            for e in self._graph.edges
+        )
+
     def _cancel_wire_drag(self) -> None:
         if self._drag_hover_target:
             self._drag_hover_target.set_drop_highlight(False)
             self._drag_hover_target = None
+        self._drag_hover_mode = ""
         if self._drag_temp_edge:
             if self._drag_temp_edge.scene() is self:
                 self.removeItem(self._drag_temp_edge)
@@ -403,20 +425,38 @@ class GraphScene(QGraphicsScene):
         if self._drag_temp_edge is not None and self._drag_source_socket is not None:
             self._drag_temp_edge.set_temp_end(event.scenePos())
             cand = self._socket_at(event.scenePos())
+            replace_mode = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             valid_target: PortSocketItem | None = None
+            target_mode = ""
             if (
                 cand is not None
                 and cand.direction != self._drag_source_socket.direction
                 and cand.node_item is not self._drag_source_socket.node_item
                 and not cand.node_item.model.is_pdc_node
             ):
-                valid_target = cand
-            if self._drag_hover_target is not valid_target:
+                if self._drag_source_socket.direction == "out":
+                    out_sock, in_sock = self._drag_source_socket, cand
+                else:
+                    out_sock, in_sock = cand, self._drag_source_socket
+                is_dup = self._edge_already_exists(
+                    out_sock.node_item.model.node_id,
+                    out_sock.port_index,
+                    in_sock.node_item.model.node_id,
+                    in_sock.port_index,
+                )
+                if replace_mode or not is_dup:
+                    valid_target = cand
+                    if in_sock.incoming_count >= 1:
+                        target_mode = "replace" if replace_mode else "sum"
+                    else:
+                        target_mode = "connect"
+            if self._drag_hover_target is not valid_target or self._drag_hover_mode != target_mode:
                 if self._drag_hover_target:
                     self._drag_hover_target.set_drop_highlight(False)
                 self._drag_hover_target = valid_target
+                self._drag_hover_mode = target_mode
                 if self._drag_hover_target:
-                    self._drag_hover_target.set_drop_highlight(True)
+                    self._drag_hover_target.set_drop_highlight(True, mode=target_mode)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -425,6 +465,7 @@ class GraphScene(QGraphicsScene):
         if self._drag_temp_edge is not None and self._drag_source_socket is not None:
             src = self._drag_source_socket
             dst = self._drag_hover_target or self._socket_at(event.scenePos())
+            replace_existing = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             self._cancel_wire_drag()
             if (
                 dst is not None
@@ -436,12 +477,18 @@ class GraphScene(QGraphicsScene):
                     out_sock, in_sock = src, dst
                 else:
                     out_sock, in_sock = dst, src
-                self.connection_requested.emit(
-                    out_sock.node_item.model.node_id,
-                    out_sock.port_index,
-                    in_sock.node_item.model.node_id,
-                    in_sock.port_index,
-                )
+                out_nid = out_sock.node_item.model.node_id
+                in_nid = in_sock.node_item.model.node_id
+                if replace_existing or not self._edge_already_exists(
+                    out_nid, out_sock.port_index, in_nid, in_sock.port_index
+                ):
+                    self.connection_requested.emit(
+                        out_nid,
+                        out_sock.port_index,
+                        in_nid,
+                        in_sock.port_index,
+                        replace_existing,
+                    )
             event.accept()
             return
         super().mouseReleaseEvent(event)

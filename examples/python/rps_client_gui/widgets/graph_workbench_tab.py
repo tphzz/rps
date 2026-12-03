@@ -1137,21 +1137,38 @@ class GraphWorkbenchTab(QWidget):
 
         self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
 
-    def _on_connection_requested(self, src: str, src_p: int, dst: str, dst_p: int) -> None:
+    def _on_connection_requested(
+        self, src: str, src_p: int, dst: str, dst_p: int, replace_existing: bool = False
+    ) -> None:
         if not self._ensure_editable():
             return
         gid = self._current_graph_id
         assert gid is not None
+        had_existing = bool(
+            self._current_detail
+            and any(
+                e.dest_node_id == dst and e.dest_port == dst_p
+                for e in self._current_detail.edges
+            )
+        )
 
         def _work():
             assert self.backend.client is not None
             return self.backend.client.connect_nodes(
-                gid, src, src_p, dst, dst_p, replace_existing=True
+                gid, src, src_p, dst, dst_p, replace_existing=replace_existing
             )
 
         def _done(resp):
             self.val_banner.setVisible(False)
-            self.backend.log_message.emit("ok", f"Connected {src}:{src_p} → {dst}:{dst_p} ({resp.edge_id})")
+            if replace_existing and had_existing:
+                verb = "Re-patched"
+            elif had_existing:
+                verb = "Summed in parallel"
+            else:
+                verb = "Connected"
+            self.backend.log_message.emit(
+                "ok", f"{verb} {src}:{src_p} → {dst}:{dst_p} ({resp.edge_id})"
+            )
             self.refresh_current_graph()
 
         self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)

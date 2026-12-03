@@ -84,7 +84,7 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
     m_graph = &graph;
     m_pluginCallback = std::move(pluginCallback);
     m_portBuffers.clear();
-    m_inputBufferLookup.clear();
+    m_inputBindings.clear();
     m_nodeOutputBuffer.clear();
     m_delayStates.clear();
     m_bypassStates.clear();
@@ -121,12 +121,28 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
         }
     }
 
-    // 2. Edge lookup: destNodeId → destPort → AudioBuffer* of upstream output
+    // 2. Edge lookup: destNodeId → destPort → upstream AudioBuffer* list (+ pre-allocated sumBuffer for fan-in)
     for (const auto& edge : graph.edges()) {
         auto outputKey = std::format("{}:{}", edge.sourceNodeId, edge.sourcePort);
         auto bufIt = m_portBuffers.find(outputKey);
         if (bufIt != m_portBuffers.end()) {
-            m_inputBufferLookup[edge.destNodeId][edge.destPort] = &bufIt->second;
+            m_inputBindings[edge.destNodeId][edge.destPort].sources.push_back(&bufIt->second);
+        }
+    }
+    for (auto& [destNodeId, portMap] : m_inputBindings) {
+        const auto* destNode = graph.findNode(destNodeId);
+        for (auto& [portIdx, binding] : portMap) {
+            if (binding.sources.size() > 1) {
+                uint32_t channels = 0;
+                if (destNode && portIdx < destNode->inputPorts.size()) {
+                    channels = destNode->inputPorts[portIdx].layout.effectiveChannelCount();
+                }
+                if (channels == 0) {
+                    channels = binding.sources[0]->numChannels();
+                }
+                if (channels == 0) channels = 2;
+                binding.sumBuffer = std::make_unique<AudioBuffer>(channels, blockSize);
+            }
         }
     }
 
@@ -334,10 +350,35 @@ void GraphExecutor::processNode(const std::string& nodeId) {
 
 AudioBuffer* GraphExecutor::getInputBuffer(const std::string& nodeId, uint32_t portIndex) {
     // Hot path: two hash lookups, zero string allocations
-    auto nodeIt = m_inputBufferLookup.find(nodeId);
-    if (nodeIt == m_inputBufferLookup.end()) return nullptr;
+    auto nodeIt = m_inputBindings.find(nodeId);
+    if (nodeIt == m_inputBindings.end()) return nullptr;
     auto portIt = nodeIt->second.find(portIndex);
-    return portIt != nodeIt->second.end() ? portIt->second : nullptr;
+    if (portIt == nodeIt->second.end()) return nullptr;
+
+    auto& binding = portIt->second;
+    if (binding.sources.empty()) return nullptr;
+    if (binding.sources.size() == 1) {
+        return binding.sources[0];
+    }
+
+    auto* sum = binding.sumBuffer.get();
+    if (!sum) return binding.sources[0];
+
+    const uint32_t numCh = sum->numChannels();
+    const uint32_t bs = sum->blockSize();
+    for (uint32_t ch = 0; ch < numCh; ++ch) {
+        float* dst = sum->channel(ch);
+        for (uint32_t s = 0; s < bs; ++s) {
+            double acc = 0.0;
+            for (const AudioBuffer* src : binding.sources) {
+                if (ch < src->numChannels()) {
+                    acc += static_cast<double>(src->channel(ch)[s]);
+                }
+            }
+            dst[s] = static_cast<float>(acc);
+        }
+    }
+    return sum;
 }
 
 bool GraphExecutor::setNodeBypass(const std::string& nodeId, bool bypassed) {

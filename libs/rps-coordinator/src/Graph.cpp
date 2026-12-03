@@ -270,9 +270,10 @@ ValidationResult Graph::validate(ValidationMode mode) const {
         }
     }
 
-    // 5. Edge port bounds, duplicate destination port, and channel compatibility checks
-    std::unordered_set<std::string> seenDestPorts;
-    seenDestPorts.reserve(m_edges.size());
+    // 5. Edge port bounds, duplicate exact edge, and channel compatibility checks
+    //    (Multiple distinct sources may fan in to the same input port for 64-bit summing.)
+    std::unordered_set<std::string> seenExactEdges;
+    seenExactEdges.reserve(m_edges.size());
     for (const auto& e : m_edges) {
         auto* src = findNode(e.sourceNodeId);
         auto* dst = findNode(e.destNodeId);
@@ -304,12 +305,16 @@ ValidationResult Graph::validate(ValidationMode mode) const {
             continue;
         }
 
-        const auto destKey = std::format("{}:{}", e.destNodeId, e.destPort);
-        if (!seenDestPorts.insert(destKey).second) {
+        const auto exactEdgeKey = std::format("{}:{}->{}:{}",
+                                              e.sourceNodeId, e.sourcePort,
+                                              e.destNodeId, e.destPort);
+        if (!seenExactEdges.insert(exactEdgeKey).second) {
             result.valid = false;
             result.errors.push_back(
                 {e.destNodeId, e.id,
-                 std::format("Input port {} already has an incoming connection", e.destPort)});
+                 std::format("Duplicate connection from '{}:{}' to '{}:{}'",
+                             e.sourceNodeId, e.sourcePort,
+                             e.destNodeId, e.destPort)});
         }
 
         const auto& srcLayout = src->outputPorts[e.sourcePort].layout;

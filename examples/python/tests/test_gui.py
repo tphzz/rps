@@ -1170,6 +1170,104 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         finally:
             insp.close()
 
+    def test_parallel_fan_in_wire_drag_shift_replace_and_sum_badge(self) -> None:
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QPainter, QPixmap
+        from PySide6.QtWidgets import QGraphicsSceneMouseEvent, QStyleOptionGraphicsItem
+
+        graph = GraphDetailModel(
+            graph_id="g_fanin",
+            name="Parallel Fan-In UI",
+            state="active",
+            strategy="performance",
+            sample_rate=48000,
+            block_size=128,
+            nodes=[
+                NodeModel(node_id="in", node_type="input", output_channels=2, output_port_count=1, slice_index=0),
+                NodeModel(
+                    node_id="p1", node_type="plugin", plugin_path="/p/Diode.vst3", plugin_format="vst3",
+                    plugin_name="AIR Diode Clip", input_channels=2, output_channels=2,
+                    input_port_count=1, output_port_count=1, slice_index=0,
+                ),
+                NodeModel(
+                    node_id="p2", node_type="plugin", plugin_path="/p/Vinyl.vst3", plugin_format="vst3",
+                    plugin_name="Abbey Road Vinyl Stereo", input_channels=2, output_channels=2,
+                    input_port_count=1, output_port_count=1, latency_samples=117, cumulative_latency_samples=117,
+                    slice_index=0,
+                ),
+                NodeModel(node_id="out", node_type="output", input_channels=2, input_port_count=1, slice_index=0),
+            ],
+            edges=[
+                EdgeModel(edge_id="e0", source_node_id="in", source_port=0, dest_node_id="p1", dest_port=0),
+                EdgeModel(edge_id="e1", source_node_id="in", source_port=0, dest_node_id="p2", dest_port=0),
+                EdgeModel(edge_id="e2", source_node_id="p1", source_port=0, dest_node_id="out", dest_port=0),
+            ],
+        )
+
+        scene = GraphScene()
+        scene.load_graph(graph, reset_positions=True)
+
+        conn_events: list[tuple[str, int, str, int, bool]] = []
+        scene.connection_requested.connect(
+            lambda s, sp, d, dp, rep: conn_events.append((s, sp, d, dp, rep))
+        )
+
+        def _drag_sockets(src_sock, dst_sock, mods=Qt.KeyboardModifier.NoModifier) -> None:
+            p_ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMousePress)
+            p_ev.setButton(Qt.MouseButton.LeftButton)
+            p_ev.setScenePos(src_sock.scene_center())
+            p_ev.setModifiers(mods)
+            scene.mousePressEvent(p_ev)
+
+            m_ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseMove)
+            m_ev.setScenePos(dst_sock.scene_center())
+            m_ev.setModifiers(mods)
+            scene.mouseMoveEvent(m_ev)
+
+            r_ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseRelease)
+            r_ev.setButton(Qt.MouseButton.LeftButton)
+            r_ev.setScenePos(dst_sock.scene_center())
+            r_ev.setModifiers(mods)
+            scene.mouseReleaseEvent(r_ev)
+
+        p1_out = scene.node_items["p1"].get_port_socket("out", 0)
+        p2_out = scene.node_items["p2"].get_port_socket("out", 0)
+        out_in = scene.node_items["out"].get_port_socket("in", 0)
+        assert p1_out and p2_out and out_in
+        self.assertEqual(out_in.incoming_count, 1)
+
+        # 1. Normal drag from p2:0 to occupied out:0 emits replace_existing=False (parallel sum!)
+        _drag_sockets(p2_out, out_in, Qt.KeyboardModifier.NoModifier)
+        self.assertEqual(conn_events, [("p2", 0, "out", 0, False)])
+
+        # 2. Shift+drag from p2:0 to occupied out:0 emits replace_existing=True (replace!)
+        conn_events.clear()
+        _drag_sockets(p2_out, out_in, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(conn_events, [("p2", 0, "out", 0, True)])
+
+        # 3. Exact duplicate drag (p1:0 -> out:0 again without Shift) is ignored cleanly
+        conn_events.clear()
+        _drag_sockets(p1_out, out_in, Qt.KeyboardModifier.NoModifier)
+        self.assertEqual(conn_events, [])
+
+        # 4. Reload with 2 incoming edges on out:0 -> incoming_count == 2 and offscreen Σ2 paint succeeds
+        graph.edges.append(
+            EdgeModel(edge_id="e3", source_node_id="p2", source_port=0, dest_node_id="out", dest_port=0)
+        )
+        scene.load_graph(graph, reset_positions=False)
+        out_item = scene.node_items["out"]
+        out_in2 = out_item.get_port_socket("in", 0)
+        assert out_in2 is not None
+        self.assertEqual(out_in2.incoming_count, 2)
+        self.assertIn("Summing 2 parallel inputs", out_in2.toolTip())
+        pix = QPixmap(300, 160)
+        painter = QPainter(pix)
+        try:
+            out_item.paint(painter, QStyleOptionGraphicsItem(), None)
+            out_in2.paint(painter, QStyleOptionGraphicsItem(), None)
+        finally:
+            painter.end()
+
 
 class TestLiveGrpcTelemetryE2E(unittest.TestCase):
     @classmethod
@@ -1527,6 +1625,87 @@ class TestLiveGrpcTelemetryE2E(unittest.TestCase):
             self.assertAlmostEqual(out_restored[20 * ch], 0.0, places=3)
 
             client.destroy_graph(loaded.graph_id)
+            client.destroy_graph(gid)
+
+    def test_live_server_parallel_fan_in_without_mixer_and_pdc(self) -> None:
+        server_bin = find_server_bin()
+        if not server_bin:
+            self.skipTest("rps-server binary not found")
+
+        port = 50281
+        bs, ch = 64, 2
+        with (
+            ServerManager(server_bin=server_bin, port=port, db=None) as mgr,
+            RpsClient(mgr.uds_address) as client,
+        ):
+            cg = client.create_graph(sample_rate=48000, block_size=bs, name="Parallel Fan-In E2E")
+            gid = cg.graph_id
+            stereo = rps_pb2.ChannelLayoutMsg(format="stereo", channel_count=ch)
+
+            # Build: in -> { gain(1.0, 0 smp), dly(16 smp) } -> out (direct fan-in on out:0, no Mixer!)
+            client.add_node(gid, "in", "input", io_layout=stereo)
+            client.add_node(gid, "dry", "gain", gain_layout=stereo, gain_value=1.0)
+            client.add_node(gid, "dly", "delay", delay_layout=stereo, delay_samples=16)
+            client.add_node(gid, "out", "output", io_layout=stereo)
+            client.connect_nodes(gid, "in", 0, "dry", 0)
+            client.connect_nodes(gid, "in", 0, "dly", 0)
+            dry_to_out = client.connect_nodes(gid, "dry", 0, "out", 0).edge_id
+
+            # Activate with only dry branch first, then connect dly -> out LIVE without replacing!
+            act = client.activate_graph(gid, strategy="performance")
+            self.assertTrue(act.success, act.error)
+
+            conn2 = client.connect_nodes(gid, "dly", 0, "out", 0, replace_existing=False)
+            self.assertTrue(bool(conn2.edge_id))
+
+            # Wait for live telemetry to report PDC +16 smp on dry -> out
+            live_model: GraphDetailModel | None = None
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                cand = GraphDetailModel.from_proto(client.get_graph_detail(gid))
+                if (
+                    cand.total_output_latency_samples == 16
+                    and cand.edge_map()[dry_to_out].pdc_delay_samples == 16
+                ):
+                    live_model = cand
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(live_model)
+            assert live_model is not None
+            self.assertEqual(live_model.edge_map()[conn2.edge_id].pdc_delay_samples, 0)
+
+            # Verify impulse sums phase-aligned at frame 4 + 16 = 20 with amplitude 2.0
+            zero = array.array("f", [0.0] * (bs * ch)).tobytes()
+            imp = array.array("f", [0.0] * (bs * ch))
+            imp[4 * ch] = 1.0
+            imp[4 * ch + 1] = 1.0
+            imp_bytes = imp.tobytes()
+
+            def _gen():
+                yield zero
+                yield zero
+                yield imp_bytes
+
+            last = array.array("f")
+            for blk in client.stream_graph_audio(gid, _gen(), audio_device=""):
+                chunk = array.array("f")
+                chunk.frombytes(blk.audio_data)
+                last = chunk
+
+            self.assertAlmostEqual(last[4 * ch], 0.0, places=3)
+            self.assertAlmostEqual(last[20 * ch], 2.0, places=3)
+
+            # Heal-deleting parallel branch 'dly' leaves only 'dry -> out' (amplitude 1.0 at frame 4)
+            client.remove_node(gid, "dly", heal_bypass=True)
+            last2 = array.array("f")
+            for blk in client.stream_graph_audio(gid, _gen(), audio_device=""):
+                chunk = array.array("f")
+                chunk.frombytes(blk.audio_data)
+                last2 = chunk
+            self.assertAlmostEqual(last2[4 * ch], 1.0, places=3)
+            self.assertAlmostEqual(last2[20 * ch], 0.0, places=3)
+
             client.destroy_graph(gid)
 
 

@@ -916,3 +916,60 @@ TEST(GraphExecutor_ZeroAlloc_BypassToggle) {
         ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Edge Fan-In (Implicit 64-Bit Port Summing, Serial & Parallel, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+TEST(GraphExecutor_FanIn_ImplicitPortSumming_64Bit_ZeroAlloc) {
+    // in -> { g1(0.25), g2(0.50), g3(0.75) } -> post(2.0) -> out
+    // Both post:0 (3-way fan-in into a processing node) and out:0 (2-way fan-in with dry g4(0.10))
+    Graph g(Graph::Config{48000, kBlockSize});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    g.addNode(createGainNode("g1", {stereoLayout(), 0.25f, false, false}));
+    g.addNode(createGainNode("g2", {stereoLayout(), 0.50f, false, false}));
+    g.addNode(createGainNode("g3", {stereoLayout(), 0.75f, false, false}));
+    g.addNode(createGainNode("post", {stereoLayout(), 2.0f, false, false}));
+    g.addNode(createGainNode("g4", {stereoLayout(), 0.10f, false, false}));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+
+    g.addEdge("in", 0, "g1", 0);
+    g.addEdge("in", 0, "g2", 0);
+    g.addEdge("in", 0, "g3", 0);
+    g.addEdge("in", 0, "g4", 0);
+    g.addEdge("g1", 0, "post", 0);
+    g.addEdge("g2", 0, "post", 0);
+    g.addEdge("g3", 0, "post", 0);
+    g.addEdge("post", 0, "out", 0);
+    g.addEdge("g4", 0, "out", 0);
+
+    ASSERT_TRUE(g.validate().valid);
+
+    // Expected: ((0.25 + 0.50 + 0.75) * 2.0) + 0.10 = 3.10
+    for (bool parallel : {false, true}) {
+        GraphExecutor exec;
+        exec.setParallelEnabled(parallel);
+        if (parallel) exec.setThreadCount(2);
+        exec.prepare(g);
+        ASSERT_EQ(exec.isParallel(), parallel);
+
+        std::unordered_map<std::string, AudioBuffer> inputs;
+        inputs.emplace("in", makeTestBuffer(1.0f));
+        auto outputs = makeOutputMap(2);
+
+        exec.processBlock(inputs, outputs);
+        {
+            rps::test::ScopedNoAlloc noAlloc;
+            for (int b = 0; b < 16; ++b) {
+                exec.processBlock(inputs, outputs);
+            }
+            ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
+        }
+
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            for (uint32_t s = 0; s < kBlockSize; ++s) {
+                ASSERT_NEAR(outputs.at("out").channel(ch)[s], 3.10f, 1e-5f);
+            }
+        }
+    }
+}

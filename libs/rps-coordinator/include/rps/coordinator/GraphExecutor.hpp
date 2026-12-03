@@ -111,10 +111,15 @@ private:
     /// Internal buffers: one per output port, keyed by pre-computed "nodeId:portIndex"
     std::unordered_map<std::string, AudioBuffer> m_portBuffers;
 
-    /// Pre-built direct pointer lookup: nodeId → portIndex → AudioBuffer*
-    /// Points into m_portBuffers. Built once in prepare(), gives O(1) getInputBuffer()
-    /// with zero string allocations.
-    std::unordered_map<std::string, std::unordered_map<uint32_t, AudioBuffer*>> m_inputBufferLookup;
+    /// Pre-built per-(nodeId, portIndex) input binding.
+    /// Single-wire fast path (sources.size() == 1): sumBuffer == nullptr, returns sources[0] directly.
+    /// Multi-wire fan-in path (sources.size() >= 2): pre-allocated sumBuffer accumulates all sources
+    /// in 64-bit double precision with zero heap allocations on the audio thread.
+    struct PortInputBinding {
+        std::vector<AudioBuffer*> sources;
+        std::unique_ptr<AudioBuffer> sumBuffer;
+    };
+    std::unordered_map<std::string, std::unordered_map<uint32_t, PortInputBinding>> m_inputBindings;
 
     /// Per-node pre-computed output buffer pointer (nodeId → AudioBuffer* for port 0).
     /// Points into m_portBuffers. Eliminates all string formatting from the hot path.

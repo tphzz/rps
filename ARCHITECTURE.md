@@ -516,9 +516,12 @@ This rule exists because:
 - **API contract**: `processOutputNode` throws if the output buffer wasn't pre-allocated. Callers must be correct — no silent fallback allocations.
 - **Automated CI verification**: `rps-coordinator-tests` overrides global `operator new`/`new[]` with a `ScopedNoAlloc` guard (`tests/AllocationGuard.hpp`) around `GraphExecutor::processBlock()` to verify zero heap allocations across all node types in both serial and parallel execution modes.
 
-### 9.3 64-Bit Summing
+### 9.3 64-Bit Summing & Multi-Edge Fan-In
 
-`MixerNode` accumulates in `double` (64-bit) and outputs as `float` (32-bit). This prevents floating-point precision loss when summing many inputs — a common source of subtle artifacts in large mixes. The `mixIn()` method uses double accumulation internally.
+Both `MixerNode` and **implicit multi-edge fan-in on any audio input port** accumulate in `double` (64-bit) and output as `float` (32-bit), preventing floating-point precision loss when summing parallel chains or many inputs:
+- Any audio input port (`Output`, `Plugin`, `Gain`, `Delay`, `ChannelRouter`, `Downmix`, `Mixer`) may accept multiple incoming edges from distinct `(sourceNodeId, sourcePort)` sources (only exact duplicate `(src:p → dst:p)` edges are rejected).
+- `GraphExecutor::prepare()` keeps single-wire ports on a zero-copy direct pointer fast path (`sources.size() == 1`) and pre-allocates a per-port `sumBuffer` only when `sources.size() >= 2`, summing all incoming buffers in a single 64-bit pass with zero RT heap allocations.
+- `PdcInserter` automatically aligns asymmetric parallel fan-in branches (both intra-slice and cross-slice) and extends existing `__pdc_*` nodes in place during multi-output alignment so parallel signals always sum phase-accurately.
 
 ---
 
@@ -620,7 +623,7 @@ Each `ProcessSlice` attaches a bidirectional `StdioPipeConnection` control chann
 
 Active graphs can be edited live across **all** slicing strategies (`Performance`, `Default`, and `CrashIsolation`) without deactivating audio, losing untouched plugin states, or closing unrelated open plugin GUIs:
 
-- **Validation Modes (`Graph::validate(ValidationMode)`)**: `ValidationMode::Strict` (default for offline validation) requires every non-source input port to be wired; `ValidationMode::Live` permits dormant/unwired nodes while still rejecting cycles, invalid ports, duplicate destination ports, and channel mismatches; `ValidationMode::LiveSlice` permits dormant isolated plugin worker slices with zero I/O endpoints until wired.
+- **Validation Modes (`Graph::validate(ValidationMode)`)**: `ValidationMode::Strict` (default for offline validation) requires every non-source input port to be wired; `ValidationMode::Live` permits dormant/unwired nodes while still rejecting cycles, invalid ports, exact duplicate edges, and channel mismatches (distinct sources may fan in to sum on the same input port); `ValidationMode::LiveSlice` permits dormant isolated plugin worker slices with zero I/O endpoints until wired.
 - **Granular & Compound Mutations**: `AddNode`, `RemoveNode` (with optional `heal_bypass` to bridge pass-through wires atomically), `ConnectNodes` (with optional `replace_existing` for one-step wire re-patching), `DisconnectNodes`, `InsertNodeOnEdge` (atomic inline wire splice `A → node → B`), `SetNodeGain`, and `SwapGraphLive` all work seamlessly on both inactive and active graphs, serialized per-graph via a dedicated `mutationMutex`.
 - **Multi-Slice Live Orchestration (`GraphSlicer` + `Coordinator::swapActiveGraph`)**:
   1. `GraphSlicer` assigns deterministic stable slice ownership keys (`"main"`, `"plugin:<id>"` / `"io"`, `"hint:<h>"`), co-locates disconnected `OutputNode`s with `InputNode` so silent output blocks keep clocking cleanly, reuses unchanged logical `ShmBridge` segments across live edits, and allocates monotonic generation-safe names for new bridges within macOS's 31-character `PSEMNAMLEN` limit.

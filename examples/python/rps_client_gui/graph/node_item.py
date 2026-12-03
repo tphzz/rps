@@ -47,26 +47,51 @@ class PortSocketItem(QGraphicsEllipseItem):
         self.direction = direction
         self.port_index = port_index
         self.channels = channels
+        self.incoming_count = 0
         self._hovered = False
-        self._highlight_valid = False
+        self._highlight_mode = ""  # "" | "connect" | "sum" | "replace"
 
         self.setAcceptHoverEvents(True)
         self.setZValue(5)
-        self.setToolTip(
-            f"{node_item.model.node_id} — {'Input' if direction == 'in' else 'Output'} "
-            f"port {port_index} ({channels}ch)"
-        )
+        self._refresh_tooltip()
         self._update_style()
 
     def scene_center(self) -> QPointF:
         return self.mapToScene(QPointF(0.0, 0.0))
 
-    def set_drop_highlight(self, active: bool) -> None:
-        self._highlight_valid = active
-        self._update_style()
+    def set_incoming_count(self, count: int) -> None:
+        if self.incoming_count != count:
+            self.incoming_count = max(0, count)
+            self._refresh_tooltip()
+            self._update_style()
+            self.update()
+
+    def _refresh_tooltip(self) -> None:
+        base = (
+            f"{self.node_item.model.node_id} — "
+            f"{'Input' if self.direction == 'in' else 'Output'} "
+            f"port {self.port_index} ({self.channels}ch)"
+        )
+        if self.direction == "in" and self.incoming_count >= 2:
+            base += f"\nSumming {self.incoming_count} parallel inputs (64-bit) — drag to add, Shift+drag to replace"
+        elif self.direction == "in" and self.incoming_count == 1:
+            base += "\nDrag another wire here to sum in parallel (hold Shift to replace)"
+        self.setToolTip(base)
+
+    def set_drop_highlight(self, active: bool, mode: str = "connect") -> None:
+        new_mode = mode if active else ""
+        if self._highlight_mode != new_mode:
+            self._highlight_mode = new_mode
+            self._update_style()
 
     def _update_style(self) -> None:
-        if self._highlight_valid:
+        if self._highlight_mode == "sum":
+            self.setBrush(QBrush(QColor("#06B6D4")))
+            self.setPen(QPen(QColor("#CFFAFE"), 2.2))
+        elif self._highlight_mode == "replace":
+            self.setBrush(QBrush(QColor("#F59E0B")))
+            self.setPen(QPen(QColor("#FEF3C7"), 2.2))
+        elif self._highlight_mode == "connect":
             self.setBrush(QBrush(QColor("#22C55E")))
             self.setPen(QPen(QColor("#DCFCE7"), 2.0))
         elif self._hovered:
@@ -76,6 +101,21 @@ class PortSocketItem(QGraphicsEllipseItem):
             fill = QColor("#38BDF8") if self.direction == "out" else QColor("#A3E635")
             self.setBrush(QBrush(fill))
             self.setPen(QPen(QColor("#0F172A"), 1.5))
+
+    def boundingRect(self) -> QRectF:
+        pad = self.RADIUS + 4.0
+        return QRectF(-pad, -pad, 2.0 * pad, 2.0 * pad)
+
+    def paint(self, painter: QPainter, option: QStyleOptionGraphicsItem, widget: QWidget | None = None) -> None:
+        if self.direction == "in" and self.incoming_count >= 2:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            halo_r = self.RADIUS + 2.6
+            painter.setPen(QPen(QColor("#38BDF8"), 1.4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(-halo_r, -halo_r, 2 * halo_r, 2 * halo_r))
+            painter.restore()
+        super().paint(painter, option, widget)
 
     def hoverEnterEvent(self, event) -> None:
         self._hovered = True
@@ -401,17 +441,34 @@ class GraphNodeItem(QGraphicsItem):
                 painter.fontMetrics().elidedText(sub, Qt.TextElideMode.ElideRight, int(sub_rect.width())),
             )
 
-        # Port labels
+        # Port labels (+ ΣN badge on multi-edge fan-in summing ports)
         port_font = QFont("Consolas", 7.8)
         painter.setFont(port_font)
-        painter.setPen(QColor("#94A3B8" if is_bypassed else COLOR_TEXT))
+        port_fm = painter.fontMetrics()
         for p in self.input_ports:
             py = p.pos().y()
+            label = f"in{p.port_index} ({p.channels}ch)"
+            painter.setFont(port_font)
+            painter.setPen(QColor("#94A3B8" if is_bypassed else COLOR_TEXT))
             painter.drawText(
                 QRectF(12.0, py - 9.0, self.WIDTH * 0.45, 18.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                f"in{p.port_index} ({p.channels}ch)",
+                label,
             )
+            if p.incoming_count >= 2:
+                sum_txt = f"Σ{p.incoming_count}"
+                lw = port_fm.horizontalAdvance(label)
+                sum_font = QFont("Consolas", 7.0, QFont.Weight.Bold)
+                painter.setFont(sum_font)
+                sw = painter.fontMetrics().horizontalAdvance(sum_txt) + 8.0
+                sum_rect = QRectF(12.0 + lw + 5.0, py - 7.5, sw, 15.0)
+                painter.setPen(QPen(QColor("#38BDF8"), 1.0))
+                painter.setBrush(QBrush(QColor("#0E4F5C")))
+                painter.drawRoundedRect(sum_rect, 3.0, 3.0)
+                painter.setPen(QColor("#CFFAFE"))
+                painter.drawText(sum_rect, Qt.AlignmentFlag.AlignCenter, sum_txt)
+        painter.setFont(port_font)
+        painter.setPen(QColor("#94A3B8" if is_bypassed else COLOR_TEXT))
         for p in self.output_ports:
             py = p.pos().y()
             painter.drawText(

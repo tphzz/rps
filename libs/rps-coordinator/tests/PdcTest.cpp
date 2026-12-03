@@ -328,3 +328,74 @@ TEST(PdcInserter_DoesNotCrossAlignSendNodes) {
     ASSERT_EQ(LatencyCalculator::computeForOutput(g, "__send_0"), 16u);
     ASSERT_EQ(LatencyCalculator::computeForOutput(g, "__send_1"), 0u);
 }
+
+TEST(PdcInserter_FanInOnSinglePort_AndMultiOutputAlignment) {
+    // 1. Three parallel branches (0, 20, 60 smp) converging directly onto outA:0 (no Mixer!)
+    //    AND a slower sibling output outB (100 smp) -> outA's branches must ALL end up at 100 smp
+    //    with NO chained __pdc_* -> __pdc_* nodes!
+    Graph g({48000, 64});
+    g.addNode(createInputNode("in", {stereo(), ""}));
+    g.addNode(createGainNode("b0", {stereo(), 1.0f, false, false}));
+    g.addNode(createDelayNode("b20", {stereo(), 20}));
+    g.addNode(createDelayNode("b60", {stereo(), 60}));
+    g.addNode(createDelayNode("slowB", {stereo(), 100}));
+    g.addNode(createOutputNode("outA", {stereo(), ""}));
+    g.addNode(createOutputNode("outB", {stereo(), ""}));
+
+    g.addEdge("in", 0, "b0", 0);
+    g.addEdge("in", 0, "b20", 0);
+    g.addEdge("in", 0, "b60", 0);
+    g.addEdge("b0", 0, "outA", 0);
+    g.addEdge("b20", 0, "outA", 0);
+    g.addEdge("b60", 0, "outA", 0);
+
+    g.addEdge("in", 0, "slowB", 0);
+    g.addEdge("slowB", 0, "outB", 0);
+
+    auto pdc = PdcInserter::insert(g, /*alignOutputs=*/true);
+    ASSERT_EQ(pdc.maxOutputLatency, 100u);
+    ASSERT_EQ(pdc.insertedCount, 3u); // One PDC delay per branch into outA (100, 80, 40)
+    ASSERT_TRUE(g.validate().valid);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "outA"), 100u);
+    ASSERT_EQ(LatencyCalculator::computeForOutput(g, "outB"), 100u);
+
+    // Verify no __pdc_* node feeds another __pdc_* node
+    for (const auto& e : g.edges()) {
+        ASSERT_FALSE(e.sourceNodeId.starts_with("__pdc_") && e.destNodeId.starts_with("__pdc_"));
+    }
+
+    // Verify impulse arrives simultaneously on outA (sum=3.0) and outB (1.0) at sample 4 + 100 = 104
+    GraphExecutor exec;
+    exec.prepare(g);
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", AudioBuffer(2, 64));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("outA", AudioBuffer(2, 64));
+    outputs.emplace("outB", AudioBuffer(2, 64));
+
+    std::vector<float> streamA, streamB;
+    for (uint32_t b = 0; b < 3; ++b) {
+        inputs.at("in").clear();
+        if (b == 0) {
+            inputs.at("in").channel(0)[4] = 1.0f;
+            inputs.at("in").channel(1)[4] = 1.0f;
+        }
+        outputs.at("outA").clear();
+        outputs.at("outB").clear();
+        exec.processBlock(inputs, outputs);
+        for (uint32_t s = 0; s < 64; ++s) {
+            streamA.push_back(outputs.at("outA").channel(0)[s]);
+            streamB.push_back(outputs.at("outB").channel(0)[s]);
+        }
+    }
+    for (size_t i = 0; i < streamA.size(); ++i) {
+        ASSERT_NEAR(streamA[i], (i == 104) ? 3.0f : 0.0f, 1e-5f);
+        ASSERT_NEAR(streamB[i], (i == 104) ? 1.0f : 0.0f, 1e-5f);
+    }
+
+    // Stripping PDC nodes restores the clean original 3 fan-in edges onto outA:0
+    uint32_t stripped = PdcInserter::stripPdcNodes(g);
+    ASSERT_EQ(stripped, 3u);
+    ASSERT_EQ(g.edgesTo("outA").size(), 3u);
+    ASSERT_TRUE(g.validate().valid);
+}

@@ -166,17 +166,40 @@ PdcResult PdcInserter::insert(Graph& graph, bool alignOutputs) {
                     const uint32_t curLat = outLatency[outId];
                     if (curLat >= maxOutLat) continue;
 
-                    auto inEdges = graph.edgesTo(outId);
-                    if (inEdges.empty()) continue;
-                    Edge inCopy = *inEdges[0];
-                    const uint32_t delta = maxOutLat - curLat;
-                    auto delayId = spliceDelayOnEdge(
-                        graph, inCopy, delta, std::format("__pdc_out_{}", outId));
+                    auto inEdgesRaw = graph.edgesTo(outId);
+                    if (inEdgesRaw.empty()) continue;
 
-                    outLatency[delayId] = curLat + delta;
+                    std::vector<Edge> inCopies;
+                    inCopies.reserve(inEdgesRaw.size());
+                    for (const auto* ie : inEdgesRaw) {
+                        inCopies.push_back(*ie);
+                    }
+                    std::sort(inCopies.begin(), inCopies.end(), [](const Edge& a, const Edge& b) {
+                        if (a.destPort != b.destPort) return a.destPort < b.destPort;
+                        return a.id < b.id;
+                    });
+
+                    const uint32_t delta = maxOutLat - curLat;
+                    for (const auto& inCopy : inCopies) {
+                        // If this branch already arrives from an exclusive synthetic __pdc_* node,
+                        // extend its delay in place instead of chaining two __pdc_* nodes.
+                        if (inCopy.sourceNodeId.starts_with("__pdc_") &&
+                            graph.edgesFrom(inCopy.sourceNodeId).size() == 1) {
+                            if (auto* existingPdc = graph.findNodeMut(inCopy.sourceNodeId);
+                                existingPdc && existingPdc->type == NodeType::Delay && existingPdc->delayConfig) {
+                                existingPdc->delayConfig->delaySamples += delta;
+                                existingPdc->latencySamples = existingPdc->delayConfig->delaySamples;
+                                outLatency[existingPdc->id] = curLat + delta;
+                                continue;
+                            }
+                        }
+                        auto delayId = spliceDelayOnEdge(
+                            graph, inCopy, delta, std::format("__pdc_out_{}", outId));
+                        outLatency[delayId] = curLat + delta;
+                        result.insertedNodeIds.push_back(std::move(delayId));
+                        ++result.insertedCount;
+                    }
                     outLatency[outId] = maxOutLat;
-                    result.insertedNodeIds.push_back(std::move(delayId));
-                    ++result.insertedCount;
                 }
             }
         }

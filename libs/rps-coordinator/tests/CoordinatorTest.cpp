@@ -1315,3 +1315,93 @@ TEST(Coordinator_LiveBypass_OutOfProcess_SingleAndMultiSlice) {
     coord.deactivateGraph(gid2);
     coord.destroyGraph(gid2);
 }
+
+TEST(Coordinator_LiveParallelFanIn_SingleAndMultiSlice) {
+    auto hostBin = findHostBinary();
+    if (hostBin.empty()) {
+        std::printf(" [SKIP: rps-pluginhost not found]");
+        return;
+    }
+
+    constexpr uint32_t kSr = 48000;
+    constexpr uint32_t kBs = 64;
+    constexpr uint32_t kCh = 2;
+    ChannelLayout stereo{ChannelFormat::Stereo, kCh};
+
+    Coordinator coord;
+    coord.setHostBinaryPath(hostBin.string());
+
+    // Multi-slice (Default): in -> gA(1.0, sliceA, 0 smp) -> out, then live-add parallel dB(16 smp, sliceB) -> out!
+    auto gid = coord.createGraph({kSr, kBs});
+    coord.addNode(gid, createInputNode("in", {stereo, ""}));
+    auto gA = createGainNode("gA", {stereo, 1.0f, false, false});
+    gA.sliceHint = "sliceA";
+    coord.addNode(gid, std::move(gA));
+    coord.addNode(gid, createOutputNode("out", {stereo, ""}));
+    auto eAToOut = coord.connectNodes(gid, "gA", 0, "out", 0);
+    coord.connectNodes(gid, "in", 0, "gA", 0);
+
+    coord.activateGraph(gid, SlicingStrategy::Default);
+    auto* ring = coord.getAudioRing(gid);
+    ASSERT_TRUE(ring != nullptr);
+
+    auto sendImpulse = [&]() -> std::vector<float> {
+        std::vector<float> zeroBlk(kBs * kCh, 0.0f);
+        std::vector<float> outBlk(kBs * kCh, 0.0f);
+        for (int b = 0; b < 3; ++b) {
+            ASSERT_TRUE(ring->writeInputBlock(zeroBlk.data()));
+            ASSERT_TRUE(ring->waitForOutput(std::chrono::seconds(5)));
+            ASSERT_TRUE(ring->readOutputBlock(outBlk.data()));
+        }
+        std::vector<float> impBlk(kBs * kCh, 0.0f);
+        impBlk[4 * kCh] = 1.0f;
+        impBlk[4 * kCh + 1] = 1.0f;
+        ASSERT_TRUE(ring->writeInputBlock(impBlk.data()));
+        ASSERT_TRUE(ring->waitForOutput(std::chrono::seconds(5)));
+        ASSERT_TRUE(ring->readOutputBlock(outBlk.data()));
+        return outBlk;
+    };
+
+    // Baseline single branch: impulse at frame 4 with amplitude 1.0
+    auto baseOut = sendImpulse();
+    ASSERT_NEAR(baseOut[4 * kCh], 1.0f, 1e-4f);
+
+    // Live-add second parallel branch in sliceB with 16-sample delay and wire directly into out:0!
+    auto dB = createDelayNode("dB", {stereo, 16});
+    dB.sliceHint = "sliceB";
+    coord.addNode(gid, std::move(dB));
+    coord.connectNodes(gid, "in", 0, "dB", 0);
+    coord.connectNodes(gid, "dB", 0, "out", 0, /*replaceExisting=*/false);
+
+    // Exact duplicate edge (dB:0 -> out:0 again) must be rejected cleanly
+    ASSERT_THROWS(coord.connectNodes(gid, "dB", 0, "out", 0, /*replaceExisting=*/false));
+
+    // Wait for live telemetry to publish PDC +16 smp on eAToOut (gA -> out)
+    bool pdcReady = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto tel = coord.getGraphTelemetry(gid);
+        if (tel.totalOutputLatencySamples == 16u &&
+            tel.edgeTelemetry.contains(eAToOut) &&
+            tel.edgeTelemetry.at(eAToOut).pdcDelaySamples == 16u) {
+            pdcReady = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(pdcReady);
+
+    // Both parallel slices sum phase-aligned at frame 4 + 16 = 20 with amplitude 2.0!
+    auto sumOut = sendImpulse();
+    ASSERT_NEAR(sumOut[4 * kCh], 0.0f, 1e-4f);
+    ASSERT_NEAR(sumOut[20 * kCh], 2.0f, 1e-4f);
+
+    // Heal-delete single-node parallel branch dB: must NOT inject raw dry in -> out wire!
+    coord.removeNode(gid, "dB", /*healBypass=*/true);
+    auto afterDel = sendImpulse();
+    ASSERT_NEAR(afterDel[4 * kCh], 1.0f, 1e-4f);
+    ASSERT_NEAR(afterDel[20 * kCh], 0.0f, 1e-4f);
+
+    coord.deactivateGraph(gid);
+    coord.destroyGraph(gid);
+}

@@ -168,8 +168,8 @@ TEST(Graph_Validate_LiveAllowsDormantNodes) {
     ASSERT_FALSE(g.validate(ValidationMode::LiveSlice).valid);
 }
 
-TEST(Graph_Validate_LiveRejectsDuplicateDestPortAndLiveSliceAllowsNoIO) {
-    // Duplicate destination port rejected in Live
+TEST(Graph_Validate_FanInAllowed_RejectsDuplicateExactEdge_AndLiveSliceAllowsNoIO) {
+    // Distinct sources converging on the same destination port (out:0) are valid for implicit 64-bit summing
     Graph g;
     g.addNode(createInputNode("in", {stereoLayout(), ""}));
     g.addNode(createGainNode("g1", {stereoLayout(), 1.0f, false, false}));
@@ -178,7 +178,13 @@ TEST(Graph_Validate_LiveRejectsDuplicateDestPortAndLiveSliceAllowsNoIO) {
     g.addEdge("in", 0, "g1", 0);
     g.addEdge("in", 0, "g2", 0);
     g.addEdge("g1", 0, "out", 0);
-    g.addEdge("g2", 0, "out", 0); // duplicate dest port (out:0)
+    g.addEdge("g2", 0, "out", 0);
+    ASSERT_TRUE(g.validate(ValidationMode::Strict).valid);
+    ASSERT_TRUE(g.validate(ValidationMode::Live).valid);
+
+    // Exact duplicate edge (g1:0 -> out:0 twice) is rejected in both Strict and Live
+    g.addEdge("g1", 0, "out", 0);
+    ASSERT_FALSE(g.validate(ValidationMode::Strict).valid);
     ASSERT_FALSE(g.validate(ValidationMode::Live).valid);
 
     // Dormant isolated slice with no Input/Output nodes is invalid in Live, valid in LiveSlice

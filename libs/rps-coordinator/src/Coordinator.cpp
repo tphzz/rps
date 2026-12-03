@@ -163,6 +163,14 @@ void applyRemoveNode(Graph& g, const std::string& nodeId, bool healBypass) {
 
             g.removeNode(nodeId);
 
+            bool srcStillFansOut = false;
+            for (const auto* existing : g.edgesFrom(inCopy.sourceNodeId)) {
+                if (existing->sourcePort == inCopy.sourcePort) {
+                    srcStillFansOut = true;
+                    break;
+                }
+            }
+
             for (const auto& oe : outCopies) {
                 if (inCopy.sourceNodeId == oe.destNodeId) continue; // Avoid self-loop
                 const auto* dstNode = g.findNode(oe.destNodeId);
@@ -170,17 +178,24 @@ void applyRemoveNode(Graph& g, const std::string& nodeId, bool healBypass) {
                 if (srcLayout && !areLayoutsCompatible(*srcLayout, dstNode->inputPorts[oe.destPort].layout)) {
                     continue;
                 }
-                // Skip if dest port already has another incoming edge
-                bool destOccupied = false;
+                bool duplicateExists = false;
+                bool destHasOtherInput = false;
                 for (const auto* existing : g.edgesTo(oe.destNodeId)) {
                     if (existing->destPort == oe.destPort) {
-                        destOccupied = true;
-                        break;
+                        destHasOtherInput = true;
+                        if (existing->sourceNodeId == inCopy.sourceNodeId &&
+                            existing->sourcePort == inCopy.sourcePort) {
+                            duplicateExists = true;
+                            break;
+                        }
                     }
                 }
-                if (!destOccupied) {
-                    g.addEdge(inCopy.sourceNodeId, inCopy.sourcePort, oe.destNodeId, oe.destPort);
+                // Avoid duplicate edges and avoid creating a raw dry parallel wire when
+                // deleting a single-node parallel branch between a fan-out split and fan-in merge.
+                if (duplicateExists || (srcStillFansOut && destHasOtherInput)) {
+                    continue;
                 }
+                g.addEdge(inCopy.sourceNodeId, inCopy.sourcePort, oe.destNodeId, oe.destPort);
             }
             return;
         }
@@ -227,6 +242,16 @@ std::string applyConnectNodes(Graph& g,
         }
         for (const auto& eid : toRemove) {
             g.removeEdge(eid);
+        }
+    } else {
+        for (const auto* e : g.edgesTo(destNodeId)) {
+            if (e->sourceNodeId == sourceNodeId &&
+                e->sourcePort == sourcePort &&
+                e->destPort == destPort) {
+                throw std::invalid_argument(std::format(
+                    "Connection '{}:{}' → '{}:{}' already exists",
+                    sourceNodeId, sourcePort, destNodeId, destPort));
+            }
         }
     }
 
