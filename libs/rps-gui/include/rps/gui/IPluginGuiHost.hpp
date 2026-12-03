@@ -143,6 +143,9 @@ public:
     /// Synchronize toolbar bypass toggle visual state from any thread.
     virtual void setBypassState(bool /*bypassed*/) {}
 
+    /// Synchronize toolbar delta (wet - dry) toggle visual state from any thread.
+    virtual void setDeltaState(bool /*delta*/) {}
+
     // -----------------------------------------------------------------------
     // Audio processing interface (Phase 1)
     // All methods have default no-op implementations so existing GUI-only

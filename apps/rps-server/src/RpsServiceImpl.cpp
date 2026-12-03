@@ -228,26 +228,31 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
                 CASE
                     WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.name, ''), p.name, '')
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.name, ''), p.name, '')
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.name, ''), p.name, '')
                     ELSE COALESCE(p.name, '')
                 END AS eff_name,
                 CASE
                     WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.uid, ''), p.uid, '')
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.uid, ''), p.uid, '')
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.uid, ''), p.uid, '')
                     ELSE COALESCE(p.uid, '')
                 END AS eff_uid,
                 CASE
                     WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.vendor, ''), p.vendor, '')
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.vendor, ''), p.vendor, '')
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.vendor, ''), p.vendor, '')
                     ELSE COALESCE(p.vendor, '')
                 END AS eff_vendor,
                 CASE
                     WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.version, ''), p.version, '')
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.version, ''), p.version, '')
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.version, ''), p.version, '')
                     ELSE COALESCE(p.version, '')
                 END AS eff_version,
                 CASE
                     WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.sub_categories, ''), NULLIF(c.category, ''), p.category, '')
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.category, ''), p.category, '')
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.category, ''), p.category, '')
                     ELSE COALESCE(p.category, '')
                 END AS eff_category,
                 CASE
@@ -258,6 +263,10 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN
                         CASE WHEN COALESCE(cp.num_inputs, 0) > 0 THEN cp.num_inputs
                              WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_inputs, 0)
+                             ELSE 0 END
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(au.num_inputs, 0) > 0 THEN au.num_inputs
+                             WHEN lower(COALESCE(au.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_inputs, 0)
                              ELSE 0 END
                     ELSE COALESCE(p.num_inputs, 0)
                 END AS eff_inputs,
@@ -270,6 +279,10 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
                         CASE WHEN COALESCE(cp.num_outputs, 0) > 0 THEN cp.num_outputs
                              WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_outputs, 0)
                              ELSE 0 END
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(au.num_outputs, 0) > 0 THEN au.num_outputs
+                             WHEN lower(COALESCE(au.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.num_outputs, 0)
+                             ELSE 0 END
                     ELSE COALESCE(p.num_outputs, 0)
                 END AS eff_outputs,
                 CASE
@@ -280,6 +293,10 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN
                         CASE WHEN COALESCE(cp.latency_samples, -1) >= 0 THEN cp.latency_samples
                              WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_samples, -1)
+                             ELSE -1 END
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(au.latency_samples, -1) >= 0 THEN au.latency_samples
+                             WHEN lower(COALESCE(au.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_samples, -1)
                              ELSE -1 END
                     ELSE COALESCE(p.latency_samples, -1)
                 END AS eff_latency_samples,
@@ -292,10 +309,15 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
                         CASE WHEN COALESCE(cp.latency_samples, -1) >= 0 THEN COALESCE(cp.latency_sample_rate, 0)
                              WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_sample_rate, 0)
                              ELSE 0 END
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN
+                        CASE WHEN COALESCE(au.latency_samples, -1) >= 0 THEN COALESCE(au.latency_sample_rate, 0)
+                             WHEN lower(COALESCE(au.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_sample_rate, 0)
+                             ELSE 0 END
                     ELSE COALESCE(p.latency_sample_rate, 0)
                 END AS eff_latency_sr,
                 CASE
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.description, ''), p.description, '')
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.description, ''), p.description, '')
                     ELSE COALESCE(p.description, '')
                 END AS eff_description,
                 CASE
@@ -315,6 +337,7 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
                 CASE
                     WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN c.class_index
                     WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN cp.plugin_index
+                    WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(au.component_index, 0)
                     ELSE -1
                 END AS eff_class_index,
                 COALESCE(c.class_category, ''),
@@ -330,6 +353,9 @@ grpc::Status RpsServiceImpl::ListPlugins(grpc::ServerContext* /*context*/,
             LEFT JOIN clap_plugins cp
                 ON p.format = 'clap'
                 AND cp.plugin_id = p.id
+            LEFT JOIN au_plugins au
+                ON p.format = 'au'
+                AND au.plugin_id = p.id
             LEFT JOIN (
                 SELECT plugin_id, COUNT(*) AS param_count
                 FROM parameters
@@ -1088,13 +1114,20 @@ grpc::Status RpsServiceImpl::ActivateGraph(grpc::ServerContext* /*context*/,
             strategy = coordinator::SlicingStrategy::CrashIsolation;
         }
 
+        coordinator::SliceRecoveryPolicy policy;
+        policy.autoRestartOnCrash = request->auto_restart_on_crash();
+        if (request->max_restarts() > 0) {
+            policy.maxRestarts = request->max_restarts();
+        }
+        m_coordinator.setSliceRecoveryPolicy(request->graph_id(), policy);
+
         m_coordinator.activateGraph(request->graph_id(), strategy);
         auto info = m_coordinator.getGraphInfo(request->graph_id());
         response->set_success(true);
         response->set_slice_count(info.sliceCount);
-        spdlog::info("ActivateGraph: graph={} strategy={} slices={}",
+        spdlog::info("ActivateGraph: graph={} strategy={} slices={} auto_restart={}",
                      request->graph_id(), strategyStr.empty() ? "performance" : strategyStr,
-                     info.sliceCount);
+                     info.sliceCount, policy.autoRestartOnCrash);
         return grpc::Status::OK;
     } catch (const std::exception& e) {
         response->set_success(false);
@@ -1214,13 +1247,16 @@ grpc::Status RpsServiceImpl::CreateChain(grpc::ServerContext* /*context*/,
             m_coordinator.connectNodes(graphId, nodeIds[i], 0, nodeIds[i + 1], 0);
         }
 
-        // Activate with Performance strategy (single crash-isolated rps-pluginhost process)
-        m_coordinator.activateGraph(graphId, coordinator::SlicingStrategy::Performance);
+        // Activate unless caller explicitly passed auto_activate=false
+        const bool shouldActivate = !request->has_auto_activate() || request->auto_activate();
+        if (shouldActivate) {
+            m_coordinator.activateGraph(graphId, coordinator::SlicingStrategy::Performance);
+        }
 
         response->set_graph_id(graphId);
         response->set_success(true);
-        spdlog::info("CreateChain: graph={} plugins={} sr={} bs={} ch={}",
-                     graphId, request->plugins_size(), sampleRate, blockSize, numChannels);
+        spdlog::info("CreateChain: graph={} plugins={} sr={} bs={} ch={} activated={}",
+                     graphId, request->plugins_size(), sampleRate, blockSize, numChannels, shouldActivate);
         return grpc::Status::OK;
 
     } catch (const std::exception& e) {
@@ -1360,6 +1396,10 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
             if (node.gainConfig) {
                 nd->set_gain_bypass(isBypassed);
             }
+            const bool isDelta = telemetry.nodeDelta.contains(nodeId)
+                ? telemetry.nodeDelta.at(nodeId)
+                : node.delta;
+            nd->set_delta(isDelta && !isBypassed);
 
             nd->set_input_channels(static_cast<uint32_t>(
                 !node.inputPorts.empty() ? node.inputPorts[0].layout.effectiveChannelCount() : 0));
@@ -1397,6 +1437,7 @@ grpc::Status RpsServiceImpl::GetGraphDetail(grpc::ServerContext* /*context*/,
                 sd->add_node_ids(nid);
             }
             sd->set_recent_stderr(s.recentStderr);
+            sd->set_restart_count(s.restartCount);
         }
 
         // Populate cross-slice bridges
@@ -1644,6 +1685,17 @@ grpc::Status RpsServiceImpl::OpenGraphNodeGui(grpc::ServerContext* context,
         slice->sendCommand(closeCmd);
     }
     slice->unsubscribeNodeEvents(nodeId);
+    // Snapshot latest plugin state on clean GUI close so slice auto-restarts preserve user edits
+    if (slice->isRunning()) {
+        rps::host::HostCommand stateCmd;
+        stateCmd.mutable_get_state();
+        auto stateReply = m_coordinator.sendNodeRequest(graphId, nodeId, std::move(stateCmd), 2000);
+        if (stateReply && stateReply->has_get_state_result() &&
+            stateReply->get_state_result().success()) {
+            m_coordinator.cacheNodePluginState(
+                graphId, nodeId, stateReply->get_state_result().state_data());
+        }
+    }
     spdlog::info("OpenGraphNodeGui: ended for graph={} node={}", graphId, nodeId);
     return grpc::Status::OK;
 }
@@ -1717,6 +1769,10 @@ grpc::Status RpsServiceImpl::SetGraphNodeState(grpc::ServerContext* /*context*/,
     }
     response->set_success(reply->set_state_result().success());
     response->set_error(reply->set_state_result().error());
+    if (reply->set_state_result().success()) {
+        m_coordinator.cacheNodePluginState(
+            request->graph_id(), request->node_id(), request->state_data());
+    }
     return grpc::Status::OK;
 }
 
@@ -1733,6 +1789,17 @@ grpc::Status RpsServiceImpl::LoadGraphNodePreset(grpc::ServerContext* /*context*
     }
     response->set_success(reply->load_preset_result().success());
     response->set_error(reply->load_preset_result().error());
+    if (reply->load_preset_result().success()) {
+        rps::host::HostCommand stateCmd;
+        stateCmd.mutable_get_state();
+        auto stateReply = m_coordinator.sendNodeRequest(
+            request->graph_id(), request->node_id(), std::move(stateCmd), 2000);
+        if (stateReply && stateReply->has_get_state_result() &&
+            stateReply->get_state_result().success()) {
+            m_coordinator.cacheNodePluginState(
+                request->graph_id(), request->node_id(), stateReply->get_state_result().state_data());
+        }
+    }
     return grpc::Status::OK;
 }
 
@@ -1798,6 +1865,8 @@ grpc::Status RpsServiceImpl::SaveGraph(grpc::ServerContext* /*context*/,
                     cmd.mutable_get_state();
                     auto reply = m_coordinator.sendNodeRequest(graphId, nid, std::move(cmd));
                     if (reply && reply->has_get_state_result() && reply->get_state_result().success()) {
+                        m_coordinator.cacheNodePluginState(
+                            graphId, nid, reply->get_state_result().state_data());
                         json::object stObj;
                         stObj["format"] = fmt;
                         stObj["stateBase64"] = base64Encode(reply->get_state_result().state_data());
@@ -1883,9 +1952,10 @@ grpc::Status RpsServiceImpl::LoadGraph(grpc::ServerContext* /*context*/,
                         json::value_to<std::string>(stObj.at("stateBase64")));
 
                     rps::host::HostCommand cmd;
-                    cmd.mutable_set_state()->set_state_data(std::move(rawState));
+                    cmd.mutable_set_state()->set_state_data(rawState);
                     auto reply = m_coordinator.sendNodeRequest(graphId, nodeId, std::move(cmd));
                     if (reply && reply->has_set_state_result() && reply->set_state_result().success()) {
+                        m_coordinator.cacheNodePluginState(graphId, nodeId, std::move(rawState));
                         ++restoredStates;
                     } else {
                         spdlog::warn("LoadGraph: failed to restore state for node '{}'", nodeId);
@@ -1989,6 +2059,49 @@ grpc::Status RpsServiceImpl::SetNodeBypass(grpc::ServerContext* /*context*/,
     }
 }
 
+grpc::Status RpsServiceImpl::SetNodeDelta(grpc::ServerContext* /*context*/,
+                                            const rps::v1::SetNodeDeltaRequest* request,
+                                            rps::v1::SetNodeDeltaResponse* response) {
+    try {
+        m_coordinator.setNodeDelta(request->graph_id(), request->node_id(), request->delta());
+        response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::SetNodeDelay(grpc::ServerContext* /*context*/,
+                                            const rps::v1::SetNodeDelayRequest* request,
+                                            rps::v1::SetNodeDelayResponse* response) {
+    try {
+        m_coordinator.setNodeDelay(request->graph_id(), request->node_id(), request->delay_samples());
+        response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::SetNodeMixerGains(grpc::ServerContext* /*context*/,
+                                                 const rps::v1::SetNodeMixerGainsRequest* request,
+                                                 rps::v1::SetNodeMixerGainsResponse* response) {
+    try {
+        std::vector<float> gains(request->input_gains().begin(), request->input_gains().end());
+        m_coordinator.setNodeMixerGains(request->graph_id(), request->node_id(), gains);
+        response->set_success(true);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
 grpc::Status RpsServiceImpl::InsertNodeOnEdge(grpc::ServerContext* /*context*/,
                                                const rps::v1::InsertNodeOnEdgeRequest* request,
                                                rps::v1::InsertNodeOnEdgeResponse* response) {
@@ -2007,6 +2120,123 @@ grpc::Status RpsServiceImpl::InsertNodeOnEdge(grpc::ServerContext* /*context*/,
         spdlog::info("InsertNodeOnEdge: graph={} edge={} -> node={} (in={}, out={})",
                      request->graph_id(), request->edge_id(),
                      res.nodeId, res.inEdgeId, res.outEdgeId);
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        response->set_success(false);
+        response->set_error(e.what());
+        return grpc::Status::OK;
+    }
+}
+
+grpc::Status RpsServiceImpl::WatchGraphEvents(grpc::ServerContext* context,
+                                               const rps::v1::WatchGraphEventsRequest* request,
+                                               grpc::ServerWriter<rps::v1::GraphEvent>* writer) {
+    const auto& graphId = request->graph_id();
+
+    struct HealthQueue {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::deque<coordinator::GraphHealthEvent> events;
+        bool done = false;
+    };
+    auto queue = std::make_shared<HealthQueue>();
+
+    uint64_t subId = 0;
+    try {
+        subId = m_coordinator.subscribeGraphEvents(
+            graphId, [queue](const coordinator::GraphHealthEvent& ev) {
+                std::lock_guard<std::mutex> lk(queue->mtx);
+                queue->events.push_back(ev);
+                if (ev.type == coordinator::GraphHealthEventType::GraphDeactivated) {
+                    queue->done = true;
+                }
+                queue->cv.notify_one();
+            });
+    } catch (const std::exception& e) {
+        return grpc::Status(grpc::StatusCode::NOT_FOUND, e.what());
+    }
+
+    spdlog::info("WatchGraphEvents: started stream for graph={} sub={}", graphId, subId);
+
+    bool finished = false;
+    while (!finished && !context->IsCancelled()) {
+        std::deque<coordinator::GraphHealthEvent> batch;
+        {
+            std::unique_lock<std::mutex> lk(queue->mtx);
+            queue->cv.wait_for(lk, std::chrono::milliseconds(100), [&]() {
+                return !queue->events.empty() || queue->done;
+            });
+            batch.swap(queue->events);
+            finished = queue->done && batch.empty();
+        }
+
+        for (const auto& ev : batch) {
+            rps::v1::GraphEvent out;
+            out.set_graph_id(ev.graphId);
+            out.set_timestamp_ms(ev.timestampMs);
+            switch (ev.type) {
+                case coordinator::GraphHealthEventType::SliceCrashed: {
+                    auto* c = out.mutable_slice_crashed();
+                    c->set_slice_id(ev.sliceId);
+                    c->set_slice_index(ev.sliceIndex);
+                    c->set_exit_code(ev.exitCode);
+                    c->set_stderr_summary(ev.stderrSummary);
+                    for (const auto& nid : ev.affectedNodeIds) {
+                        c->add_affected_node_ids(nid);
+                    }
+                    break;
+                }
+                case coordinator::GraphHealthEventType::SliceRestarting: {
+                    auto* r = out.mutable_slice_restarting();
+                    r->set_slice_id(ev.sliceId);
+                    r->set_slice_index(ev.sliceIndex);
+                    r->set_attempt(ev.attempt);
+                    r->set_max_attempts(ev.maxAttempts);
+                    r->set_backoff_ms(ev.backoffMs);
+                    break;
+                }
+                case coordinator::GraphHealthEventType::SliceRestarted: {
+                    auto* r = out.mutable_slice_restarted();
+                    r->set_slice_id(ev.sliceId);
+                    r->set_slice_index(ev.sliceIndex);
+                    r->set_new_pid(ev.newPid);
+                    r->set_restored_plugin_states(ev.restoredPluginStates);
+                    break;
+                }
+                case coordinator::GraphHealthEventType::SliceFailedPermanently: {
+                    auto* f = out.mutable_slice_failed_permanently();
+                    f->set_slice_id(ev.sliceId);
+                    f->set_slice_index(ev.sliceIndex);
+                    f->set_reason(ev.reason);
+                    break;
+                }
+                case coordinator::GraphHealthEventType::GraphDeactivated: {
+                    out.mutable_graph_deactivated();
+                    finished = true;
+                    break;
+                }
+            }
+
+            if (!writer->Write(out)) {
+                finished = true;
+                break;
+            }
+        }
+    }
+
+    m_coordinator.unsubscribeGraphEvents(graphId, subId);
+    spdlog::info("WatchGraphEvents: ended stream for graph={} sub={}", graphId, subId);
+    return grpc::Status::OK;
+}
+
+grpc::Status RpsServiceImpl::RestartGraphSlice(grpc::ServerContext* /*context*/,
+                                                const rps::v1::RestartGraphSliceRequest* request,
+                                                rps::v1::RestartGraphSliceResponse* response) {
+    try {
+        auto res = m_coordinator.restartSlice(request->graph_id(), request->slice_id());
+        response->set_success(true);
+        response->set_new_pid(res.newPid);
+        response->set_restored_plugin_states(res.restoredPluginStates);
         return grpc::Status::OK;
     } catch (const std::exception& e) {
         response->set_success(false);

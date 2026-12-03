@@ -23,6 +23,7 @@ message HostCommand {
     GetSliceMetricsCommand get_slice_metrics = 12;
     SetGuiAlwaysOnTopCommand set_gui_always_on_top = 13;
     SetNodeBypassCommand set_node_bypass = 14;
+    SetNodeDeltaCommand set_node_delta = 15;
   }
   string node_id = 10;       // Empty in single-plugin mode; targets a node ID in graph mode
   uint64 request_id = 11;    // Optional correlation ID echoed in response HostEvent
@@ -45,6 +46,7 @@ message HostEvent {
     rps.v1.GuiError gui_error = 12;
     SliceMetricsResult slice_metrics = 13;
     SetNodeBypassResult set_node_bypass_result = 14;
+    SetNodeDeltaResult set_node_delta_result = 15;
   }
   string node_id = 20;       // Originating node ID in graph mode
   uint64 request_id = 21;    // Echoed HostCommand.request_id for request/response matching
@@ -83,6 +85,10 @@ message SetNodeBypassCommand {
   bool bypassed = 1;
 }
 
+message SetNodeDeltaCommand {
+  bool delta = 1;
+}
+
 // ---------------------------------------------------------------------------
 // Host → server events
 // ---------------------------------------------------------------------------
@@ -119,12 +125,18 @@ message SetNodeBypassResult {
   string error = 2;
 }
 
+message SetNodeDeltaResult {
+  bool success = 1;
+  string error = 2;
+}
+
 message SliceNodeMetric {
   string node_id = 1;
   uint32 own_latency_samples = 2;
   uint32 cumulative_latency_samples = 3;
   bool is_pdc_node = 4;
   bool bypassed = 5;
+  bool delta = 6;
 }
 
 message SlicePdcInsertion {

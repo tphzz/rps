@@ -193,6 +193,13 @@ class QuickChainDialog(QDialog):
         lists.addLayout(right_col, stretch=1)
         root.addLayout(lists, stretch=1)
 
+        self.auto_activate_cb = QCheckBox("Activate immediately")
+        self.auto_activate_cb.setChecked(True)
+        self.auto_activate_cb.setToolTip(
+            "Uncheck to create the linear chain in inactive mode so you can customize slicing or topology first"
+        )
+        root.addWidget(self.auto_activate_cb)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -281,6 +288,7 @@ class QuickChainDialog(QDialog):
             "sample_rate": self.sr_spin.value(),
             "block_size": self.bs_spin.value(),
             "num_channels": self.ch_spin.value(),
+            "auto_activate": self.auto_activate_cb.isChecked(),
         }
 
 

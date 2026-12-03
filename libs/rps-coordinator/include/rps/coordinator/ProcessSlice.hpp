@@ -30,6 +30,9 @@ public:
     };
 
     using EventCallback = std::function<void(const rps::host::HostEvent&)>;
+    using UnexpectedExitCallback = std::function<void(const std::string& sliceId,
+                                                      int exitCode,
+                                                      const std::string& stderrSummary)>;
 
     ProcessSlice();
     ~ProcessSlice();
@@ -58,10 +61,13 @@ public:
     int64_t pid() const;
 
     /// Get the current state.
-    State state() const { return m_state; }
+    State state() const;
 
     /// Get the exit code (valid only after process has stopped).
-    int exitCode() const { return m_exitCode; }
+    int exitCode() const;
+
+    /// Register a callback fired once on an unexpected child process exit (never on terminate()).
+    void setUnexpectedExitCallback(UnexpectedExitCallback cb);
 
     /// Gracefully terminate the child process (sends CloseSessionCommand over the
     /// control pipe when available before falling back to OS termination).
@@ -101,8 +107,6 @@ private:
     std::unique_ptr<Impl> m_impl;
 
     std::string m_sliceId;
-    State m_state = State::NotStarted;
-    int m_exitCode = 0;
     std::string m_graphFilePath;
     std::vector<std::string> m_shmNames;
 };

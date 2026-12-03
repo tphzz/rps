@@ -283,11 +283,20 @@ class RpsClient:
         )
 
     def activate_graph(
-        self, graph_id: str, strategy: str = "performance",
+        self,
+        graph_id: str,
+        strategy: str = "performance",
+        auto_restart_on_crash: bool = False,
+        max_restarts: int = 0,
     ) -> rps_pb2.ActivateGraphResponse:
         """Activate a graph for audio processing."""
         return self._stub.ActivateGraph(
-            rps_pb2.ActivateGraphRequest(graph_id=graph_id, strategy=strategy)
+            rps_pb2.ActivateGraphRequest(
+                graph_id=graph_id,
+                strategy=strategy,
+                auto_restart_on_crash=auto_restart_on_crash,
+                max_restarts=max_restarts,
+            )
         )
 
     def deactivate_graph(self, graph_id: str) -> rps_pb2.DeactivateGraphResponse:
@@ -316,6 +325,7 @@ class RpsClient:
         block_size: int = 128,
         num_channels: int = 2,
         name: str = "",
+        auto_activate: bool = True,
     ) -> rps_pb2.CreateChainResponse:
         """Create a linear plugin chain.
 
@@ -324,6 +334,8 @@ class RpsClient:
             sample_rate: Sample rate (default 48000).
             block_size: Block size (default 128).
             num_channels: Channel count (default 2).
+            name: Optional user-friendly graph name.
+            auto_activate: Whether to activate the chain immediately (default True).
 
         Returns:
             CreateChainResponse with graph_id and success status.
@@ -343,6 +355,7 @@ class RpsClient:
                 block_size=block_size,
                 num_channels=num_channels,
                 name=name,
+                auto_activate=auto_activate,
             )
         )
 
@@ -516,6 +529,70 @@ class RpsClient:
                 graph_id=graph_id,
                 node_id=node_id,
                 bypassed=bypassed,
+            )
+        )
+
+    def set_node_delta(
+        self,
+        graph_id: str,
+        node_id: str,
+        delta: bool,
+    ) -> rps_pb2.SetNodeDeltaResponse:
+        """Toggle session-only lock-free Delta (wet minus dry) monitoring on a PluginNode."""
+        return self._stub.SetNodeDelta(
+            rps_pb2.SetNodeDeltaRequest(
+                graph_id=graph_id,
+                node_id=node_id,
+                delta=delta,
+            )
+        )
+
+    def set_node_delay(
+        self,
+        graph_id: str,
+        node_id: str,
+        delay_samples: int,
+    ) -> rps_pb2.SetNodeDelayResponse:
+        """Update a user DelayNode's delay in samples (recomputes PDC live if active)."""
+        return self._stub.SetNodeDelay(
+            rps_pb2.SetNodeDelayRequest(
+                graph_id=graph_id,
+                node_id=node_id,
+                delay_samples=delay_samples,
+            )
+        )
+
+    def set_node_mixer_gains(
+        self,
+        graph_id: str,
+        node_id: str,
+        input_gains: list[float],
+    ) -> rps_pb2.SetNodeMixerGainsResponse:
+        """Update a MixerNode's per-input linear gain weights (hot-swapping if active)."""
+        return self._stub.SetNodeMixerGains(
+            rps_pb2.SetNodeMixerGainsRequest(
+                graph_id=graph_id,
+                node_id=node_id,
+                input_gains=input_gains,
+            )
+        )
+
+    def watch_graph_events(self, graph_id: str):
+        """Stream GraphEvent slice health and crash-recovery lifecycle events."""
+        return self._stub.WatchGraphEvents(
+            rps_pb2.WatchGraphEventsRequest(graph_id=graph_id)
+        )
+
+    def restart_graph_slice(
+        self,
+        graph_id: str,
+        slice_id: str,
+    ) -> rps_pb2.RestartGraphSliceResponse:
+        """Manually restart a specific worker slice (crashed or running)."""
+        return self._stub.RestartGraphSlice(
+            rps_pb2.RestartGraphSliceRequest(
+                graph_id=graph_id,
+                slice_id=slice_id,
             )
         )
 

@@ -280,10 +280,26 @@ void DatabaseManager::initializeSchema() {
         CREATE TABLE IF NOT EXISTS au_plugins (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             plugin_id INTEGER NOT NULL,
+            component_index INTEGER DEFAULT 0,
+            name TEXT,
+            uid TEXT,
+            vendor TEXT,
+            version TEXT,
+            category TEXT,
+            description TEXT,
             au_type TEXT,
             au_subtype TEXT,
             au_manufacturer TEXT,
+            au_type_num INTEGER DEFAULT 0,
+            au_subtype_num INTEGER DEFAULT 0,
+            au_manufacturer_num INTEGER DEFAULT 0,
             au_flags INTEGER DEFAULT 0,
+            num_inputs INTEGER DEFAULT 0,
+            num_outputs INTEGER DEFAULT 0,
+            latency_samples INTEGER DEFAULT -1,
+            latency_sample_rate INTEGER DEFAULT 0,
+            scan_method TEXT,
+            registration_mode TEXT,
             FOREIGN KEY (plugin_id) REFERENCES plugins(id) ON DELETE CASCADE
         );
     )";
@@ -337,10 +353,28 @@ void DatabaseManager::initializeSchema() {
     tryAddColumn("ALTER TABLE vst3_classes ADD COLUMN num_outputs INTEGER DEFAULT 0;");
     tryAddColumn("ALTER TABLE vst3_classes ADD COLUMN latency_samples INTEGER DEFAULT -1;");
     tryAddColumn("ALTER TABLE vst3_classes ADD COLUMN latency_sample_rate INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN component_index INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN name TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN uid TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN vendor TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN version TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN category TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN description TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN au_type_num INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN au_subtype_num INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN au_manufacturer_num INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN num_inputs INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN num_outputs INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN latency_samples INTEGER DEFAULT -1;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN latency_sample_rate INTEGER DEFAULT 0;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN scan_method TEXT;");
+    tryAddColumn("ALTER TABLE au_plugins ADD COLUMN registration_mode TEXT;");
     executeQuery("CREATE INDEX IF NOT EXISTS idx_vst3_classes_plugin_uid "
                  "ON vst3_classes(plugin_id, uid COLLATE NOCASE);");
     executeQuery("CREATE INDEX IF NOT EXISTS idx_clap_plugins_plugin_uid "
                  "ON clap_plugins(plugin_id, uid COLLATE NOCASE);");
+    executeQuery("CREATE INDEX IF NOT EXISTS idx_au_plugins_plugin_uid "
+                 "ON au_plugins(plugin_id, uid COLLATE NOCASE);");
 
     // -----------------------------------------------------------------------
     // Indexes — CREATE INDEX IF NOT EXISTS is safe for incremental migration.
@@ -995,51 +1029,193 @@ void DatabaseManager::upsertClapPlugins(int64_t pluginId, const rps::ipc::ScanRe
 }
 
 void DatabaseManager::upsertAuPlugins(int64_t pluginId, const rps::ipc::ScanResult& result) {
+    struct PreservedAuLatency {
+        int32_t latencySamples = -1;
+        int32_t latencySampleRate = 0;
+    };
+    std::map<std::string, PreservedAuLatency> preservedByUid;
     sqlite3_stmt* stmt = nullptr;
-    const std::string deleteOldSql = "DELETE FROM au_plugins WHERE plugin_id = ?";
-    if (sqlite3_prepare_v2(m_db, deleteOldSql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+    const char* snapSql =
+        "SELECT lower(COALESCE(uid, '')), COALESCE(latency_samples, -1), COALESCE(latency_sample_rate, 0) "
+        "FROM au_plugins WHERE plugin_id = ?;";
+    if (sqlite3_prepare_v2(m_db, snapSql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, pluginId);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            if (const auto* u = sqlite3_column_text(stmt, 0)) {
+                std::string key = reinterpret_cast<const char*>(u);
+                if (!key.empty()) {
+                    preservedByUid[std::move(key)] = {
+                        sqlite3_column_int(stmt, 1),
+                        sqlite3_column_int(stmt, 2),
+                    };
+                }
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    const char* deleteOldSql = "DELETE FROM au_plugins WHERE plugin_id = ?;";
+    if (sqlite3_prepare_v2(m_db, deleteOldSql, -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, pluginId);
         sqlite3_step(stmt);
         sqlite3_finalize(stmt);
     }
 
-    const std::string insertSql = R"(
-        INSERT INTO au_plugins (plugin_id, au_type, au_subtype, au_manufacturer, au_flags)
-        VALUES (?, ?, ?, ?, ?)
-    )";
+    const char* insertSql =
+        "INSERT INTO au_plugins ("
+        "plugin_id, component_index, name, uid, vendor, version, category, description, "
+        "au_type, au_subtype, au_manufacturer, au_type_num, au_subtype_num, au_manufacturer_num, "
+        "au_flags, num_inputs, num_outputs, latency_samples, latency_sample_rate, "
+        "scan_method, registration_mode"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
 
-    if (sqlite3_prepare_v2(m_db, insertSql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(m_db, insertSql, -1, &stmt, nullptr) != SQLITE_OK) {
         std::cerr << "Failed to prepare AU insert.\n";
         return;
     }
 
-    auto getStr = [&](const std::string& key) -> std::string {
+    auto toLowerCopy = [](const std::string& s) {
+        std::string out = s;
+        std::transform(out.begin(), out.end(), out.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return out;
+    };
+
+    auto getStrFrom = [&](const std::string& key) -> std::string {
         auto found = result.extraData.find(key);
         return (found != result.extraData.end()) ? found->second : "";
     };
 
-    auto getInt = [&](const std::string& key) -> int64_t {
+    auto getInt64From = [&](const std::string& key, int64_t defVal = 0) -> int64_t {
         auto found = result.extraData.find(key);
         if (found != result.extraData.end() && !found->second.empty()) {
-            try { return std::stoll(found->second); } catch (...) {}
+            int64_t parsed = defVal;
+            const auto* begin = found->second.data();
+            const auto* end = begin + found->second.size();
+            if (std::from_chars(begin, end, parsed).ec == std::errc{}) {
+                return parsed;
+            }
         }
-        return 0;
+        return defVal;
     };
 
-    sqlite3_bind_int64(stmt, 1, pluginId);
-    
-    std::string auType = getStr("au_type");
-    sqlite3_bind_text(stmt, 2, auType.c_str(), -1, SQLITE_TRANSIENT);
-    
-    std::string auSubtype = getStr("au_subtype");
-    sqlite3_bind_text(stmt, 3, auSubtype.c_str(), -1, SQLITE_TRANSIENT);
-    
-    std::string auManufacturer = getStr("au_manufacturer");
-    sqlite3_bind_text(stmt, 4, auManufacturer.c_str(), -1, SQLITE_TRANSIENT);
-    
-    sqlite3_bind_int64(stmt, 5, getInt("au_flags"));
+    int componentCount = 0;
+    if (auto countIt = result.extraData.find("au_component_count"); countIt != result.extraData.end()) {
+        int parsed = 0;
+        const auto* begin = countIt->second.data();
+        const auto* end = begin + countIt->second.size();
+        if (std::from_chars(begin, end, parsed).ec == std::errc{} && parsed > 0) {
+            componentCount = parsed;
+        }
+    }
 
-    sqlite3_step(stmt);
+    const std::string mainUidLower = toLowerCopy(result.uid);
+
+    if (componentCount > 0) {
+        for (int i = 0; i < componentCount; ++i) {
+            const std::string pfx = "au_c" + std::to_string(i) + "_";
+            std::string name = getStrFrom(pfx + "name");
+            std::string uid = getStrFrom(pfx + "uid");
+            std::string vendor = getStrFrom(pfx + "vendor");
+            std::string version = getStrFrom(pfx + "version");
+            std::string category = getStrFrom(pfx + "category");
+            std::string description = getStrFrom(pfx + "description");
+            std::string auType = getStrFrom(pfx + "au_type");
+            std::string auSubtype = getStrFrom(pfx + "au_subtype");
+            std::string auManufacturer = getStrFrom(pfx + "au_manufacturer");
+            int64_t auTypeNum = getInt64From(pfx + "au_type_num", 0);
+            int64_t auSubtypeNum = getInt64From(pfx + "au_subtype_num", 0);
+            int64_t auManufNum = getInt64From(pfx + "au_manufacturer_num", 0);
+            int64_t auFlags = getInt64From(pfx + "au_flags", 0);
+            int32_t numIn = static_cast<int32_t>(getInt64From(pfx + "num_inputs", 0));
+            int32_t numOut = static_cast<int32_t>(getInt64From(pfx + "num_outputs", 0));
+            int32_t latSamples = static_cast<int32_t>(getInt64From(pfx + "latency_samples", -1));
+            int32_t latSr = static_cast<int32_t>(getInt64From(pfx + "latency_sample_rate", 0));
+            std::string scanMethod = getStrFrom(pfx + "scan_method");
+            std::string regMode = getStrFrom(pfx + "registration_mode");
+
+            const std::string uidLower = toLowerCopy(uid);
+            if (latSamples < 0) {
+                if (auto pit = preservedByUid.find(uidLower); pit != preservedByUid.end()) {
+                    latSamples = pit->second.latencySamples;
+                    latSr = pit->second.latencySampleRate;
+                }
+            }
+            if (latSamples < 0 && !mainUidLower.empty() && uidLower == mainUidLower &&
+                result.latencySamples >= 0) {
+                latSamples = result.latencySamples;
+                latSr = static_cast<int32_t>(result.latencySampleRate);
+            }
+
+            sqlite3_bind_int64(stmt, 1, pluginId);
+            sqlite3_bind_int(stmt, 2, i);
+            sqlite3_bind_text(stmt, 3, name.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 4, uid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 5, vendor.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 6, version.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 7, category.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 8, description.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 9, auType.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 10, auSubtype.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 11, auManufacturer.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 12, auTypeNum);
+            sqlite3_bind_int64(stmt, 13, auSubtypeNum);
+            sqlite3_bind_int64(stmt, 14, auManufNum);
+            sqlite3_bind_int64(stmt, 15, auFlags);
+            sqlite3_bind_int(stmt, 16, numIn);
+            sqlite3_bind_int(stmt, 17, numOut);
+            sqlite3_bind_int(stmt, 18, latSamples);
+            sqlite3_bind_int(stmt, 19, latSr);
+            sqlite3_bind_text(stmt, 20, scanMethod.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 21, regMode.c_str(), -1, SQLITE_TRANSIENT);
+
+            sqlite3_step(stmt);
+            sqlite3_reset(stmt);
+        }
+    } else {
+        // Legacy single-component ScanResult fallback
+        int32_t latSamples = result.latencySamples;
+        int32_t latSr = static_cast<int32_t>(result.latencySampleRate);
+        if (latSamples < 0 && !mainUidLower.empty()) {
+            if (auto pit = preservedByUid.find(mainUidLower); pit != preservedByUid.end()) {
+                latSamples = pit->second.latencySamples;
+                latSr = pit->second.latencySampleRate;
+            }
+        }
+        std::string auType = getStrFrom("au_type");
+        std::string auSubtype = getStrFrom("au_subtype");
+        std::string auManufacturer = getStrFrom("au_manufacturer");
+        int64_t auTypeNum = getInt64From("au_type_num", 0);
+        int64_t auSubtypeNum = getInt64From("au_subtype_num", 0);
+        int64_t auManufNum = getInt64From("au_manufacturer_num", 0);
+        int64_t auFlags = getInt64From("au_flags", 0);
+        std::string regMode = getStrFrom("au_registration_mode");
+
+        sqlite3_bind_int64(stmt, 1, pluginId);
+        sqlite3_bind_int(stmt, 2, 0);
+        sqlite3_bind_text(stmt, 3, result.name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, result.uid.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, result.vendor.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 6, result.version.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 7, result.category.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 8, result.description.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 9, auType.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 10, auSubtype.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 11, auManufacturer.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 12, auTypeNum);
+        sqlite3_bind_int64(stmt, 13, auSubtypeNum);
+        sqlite3_bind_int64(stmt, 14, auManufNum);
+        sqlite3_bind_int64(stmt, 15, auFlags);
+        sqlite3_bind_int(stmt, 16, static_cast<int>(result.numInputs));
+        sqlite3_bind_int(stmt, 17, static_cast<int>(result.numOutputs));
+        sqlite3_bind_int(stmt, 18, latSamples);
+        sqlite3_bind_int(stmt, 19, latSr);
+        sqlite3_bind_text(stmt, 20, result.scanMethod.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 21, regMode.c_str(), -1, SQLITE_TRANSIENT);
+
+        sqlite3_step(stmt);
+    }
+
     sqlite3_finalize(stmt);
 }
 
@@ -1437,6 +1613,18 @@ void DatabaseManager::updatePluginLatency(const std::string& pluginPath,
             sqlite3_step(stmt);
             sqlite3_finalize(stmt);
         }
+
+        const char* updAu =
+            "UPDATE au_plugins SET latency_samples = ?, latency_sample_rate = ? "
+            "WHERE plugin_id = ? AND lower(COALESCE(uid, '')) = lower(?);";
+        if (sqlite3_prepare_v2(m_db, updAu, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int(stmt, 1, latencySamples);
+            sqlite3_bind_int(stmt, 2, static_cast<int>(sampleRate));
+            sqlite3_bind_int64(stmt, 3, pluginId);
+            sqlite3_bind_text(stmt, 4, effectiveUid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
     }
 
     // 2. Update parent plugins row when no specific non-primary sub-plugin UID was targeted
@@ -1462,8 +1650,9 @@ std::vector<DatabaseManager::LatencyProbeTarget> DatabaseManager::loadPluginsFor
     if (!m_db) return targets;
     std::lock_guard<std::mutex> lock(m_dbMutex);
 
-    // Expand VST3 audio module classes from vst3_classes and CLAP sub-plugins from clap_plugins,
-    // falling back seamlessly to the parent plugins row when no sub-entries exist.
+    // Expand VST3 audio module classes from vst3_classes, CLAP sub-plugins from clap_plugins,
+    // and AU components from au_plugins, falling back seamlessly to the parent plugins row
+    // when no sub-entries exist.
     std::string sql = R"(
         SELECT
             p.path,
@@ -1471,11 +1660,13 @@ std::vector<DatabaseManager::LatencyProbeTarget> DatabaseManager::loadPluginsFor
             CASE
                 WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(c.uid, p.uid, '')
                 WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(cp.uid, p.uid, '')
+                WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.uid, ''), p.uid, '')
                 ELSE COALESCE(p.uid, '')
             END AS eff_uid,
             CASE
                 WHEN p.format = 'vst3' AND c.id IS NOT NULL THEN COALESCE(NULLIF(c.name, ''), p.name, '')
                 WHEN p.format = 'clap' AND cp.id IS NOT NULL THEN COALESCE(NULLIF(cp.name, ''), p.name, '')
+                WHEN p.format = 'au' AND au.id IS NOT NULL THEN COALESCE(NULLIF(au.name, ''), p.name, '')
                 ELSE COALESCE(p.name, '')
             END AS eff_name,
             CASE
@@ -1491,6 +1682,12 @@ std::vector<DatabaseManager::LatencyProbeTarget> DatabaseManager::loadPluginsFor
                         WHEN lower(COALESCE(cp.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_samples, -1)
                         ELSE -1
                     END
+                WHEN p.format = 'au' AND au.id IS NOT NULL THEN
+                    CASE
+                        WHEN COALESCE(au.latency_samples, -1) >= 0 THEN au.latency_samples
+                        WHEN lower(COALESCE(au.uid, '')) = lower(COALESCE(p.uid, '')) THEN COALESCE(p.latency_samples, -1)
+                        ELSE -1
+                    END
                 ELSE COALESCE(p.latency_samples, -1)
             END AS eff_latency
         FROM plugins p
@@ -1501,6 +1698,9 @@ std::vector<DatabaseManager::LatencyProbeTarget> DatabaseManager::loadPluginsFor
         LEFT JOIN clap_plugins cp
             ON p.format = 'clap'
             AND cp.plugin_id = p.id
+        LEFT JOIN au_plugins au
+            ON p.format = 'au'
+            AND au.plugin_id = p.id
         WHERE p.status = 'SUCCESS'
     )";
 

@@ -93,7 +93,7 @@ ScanSummary ScanEngine::runScan(const ScanConfig& config, ScanObserver* observer
         std::vector<std::string> probeFormats;
         for (const auto* traits : formatsToScan) {
             const std::string name = traits->getName();
-            if (name == "vst3" || name == "clap") {
+            if (name == "vst3" || name == "clap" || name == "au") {
                 probeFormats.push_back(name);
             }
         }
@@ -109,7 +109,7 @@ ScanSummary ScanEngine::runScan(const ScanConfig& config, ScanObserver* observer
                         break;
                     }
                 }
-                if (fmt == "vst3" || fmt == "clap") {
+                if (fmt == "vst3" || fmt == "clap" || fmt == "au") {
                     targets.push_back({ p.string(), fmt, "", p.stem().string(), -1 });
                 }
             }

@@ -973,3 +973,106 @@ TEST(GraphExecutor_FanIn_ImplicitPortSumming_64Bit_ZeroAlloc) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Graph-Mode Delta Monitoring (wet - latency-compensated dry, zero-alloc)
+// ---------------------------------------------------------------------------
+
+TEST(GraphExecutor_PluginNode_LatencyCompensatedDelta) {
+    constexpr uint32_t kBs = 128;
+    constexpr uint32_t kLat = 16;
+
+    Graph g(Graph::Config{48000, kBs});
+    g.addNode(createInputNode("in", {stereoLayout(), ""}));
+    auto plug = createPluginNode("plug", {"lat16_delta.vst3", "vst3"}, stereoLayout());
+    plug.latencySamples = kLat;
+    g.addNode(std::move(plug));
+    g.addNode(createOutputNode("out", {stereoLayout(), ""}));
+    g.addEdge("in", 0, "plug", 0);
+    g.addEdge("plug", 0, "out", 0);
+
+    // Mock plugin: delays audio by kLat samples and scales by configurable wetScale
+    std::vector<std::vector<float>> plugRing(2, std::vector<float>(kLat, 0.0f));
+    size_t plugWrite = 0;
+    float wetScale = 0.25f;
+
+    GraphExecutor exec;
+    exec.prepare(g, [&](const std::string&, const AudioBuffer& in, AudioBuffer& out) -> bool {
+        for (uint32_t ch = 0; ch < in.numChannels(); ++ch) {
+            const float* src = in.channel(ch);
+            float* dst = out.channel(ch);
+            size_t wp = plugWrite;
+            for (uint32_t s = 0; s < in.blockSize(); ++s) {
+                dst[s] = plugRing[ch][wp] * wetScale;
+                plugRing[ch][wp] = src[s];
+                wp = (wp + 1) % kLat;
+            }
+        }
+        plugWrite = (plugWrite + in.blockSize()) % kLat;
+        return true;
+    });
+
+    auto makeBuf = [](float val) {
+        AudioBuffer b(2, kBs);
+        for (uint32_t ch = 0; ch < 2; ++ch) {
+            for (uint32_t s = 0; s < kBs; ++s) b.channel(ch)[s] = val;
+        }
+        return b;
+    };
+
+    std::unordered_map<std::string, AudioBuffer> inputs;
+    inputs.emplace("in", makeBuf(1.0f));
+    std::unordered_map<std::string, AudioBuffer> outputs;
+    outputs.emplace("out", AudioBuffer(2, kBs));
+
+    // Warm up 2 blocks -> wet output steady at 0.25
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], 0.25f, 1e-4f);
+    ASSERT_TRUE(!exec.isNodeDelta("plug"));
+
+    // Enable Delta -> smooth 64-sample crossfade from 0.25 to (0.25 - 1.0) = -0.75
+    ASSERT_TRUE(exec.setNodeDelta("plug", true));
+    ASSERT_TRUE(exec.isNodeDelta("plug"));
+    ASSERT_TRUE(!exec.isNodeBypassed("plug"));
+
+    exec.processBlock(inputs, outputs);
+    float prev = 0.25f;
+    for (uint32_t s = 0; s < kBs; ++s) {
+        float cur = outputs.at("out").channel(0)[s];
+        ASSERT_TRUE(cur <= prev + 1e-4f);
+        ASSERT_TRUE((prev - cur) <= 0.025f);
+        prev = cur;
+    }
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], -0.75f, 1e-4f);
+    ASSERT_NEAR(outputs.at("out").channel(1)[kBs - 1], -0.75f, 1e-4f);
+
+    // Unity gain plugin with 16-sample latency must null to exact 0.0 in Delta mode!
+    wetScale = 1.0f;
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], 0.0f, 1e-5f);
+    ASSERT_NEAR(outputs.at("out").channel(1)[kBs - 1], 0.0f, 1e-5f);
+
+    // Mutual exclusion: enabling Bypass clears Delta and fades to dry 1.0
+    wetScale = 0.25f;
+    ASSERT_TRUE(exec.setNodeBypass("plug", true));
+    ASSERT_TRUE(exec.isNodeBypassed("plug"));
+    ASSERT_TRUE(!exec.isNodeDelta("plug"));
+    exec.processBlock(inputs, outputs);
+    exec.processBlock(inputs, outputs);
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], 1.0f, 1e-4f);
+
+    // Enabling Delta again clears Bypass and returns to wet - dry = -0.75 (zero heap allocations)
+    {
+        rps::test::ScopedNoAlloc noAlloc;
+        ASSERT_TRUE(exec.setNodeDelta("plug", true));
+        ASSERT_TRUE(exec.isNodeDelta("plug"));
+        ASSERT_TRUE(!exec.isNodeBypassed("plug"));
+        for (int b = 0; b < 4; ++b) {
+            exec.processBlock(inputs, outputs);
+        }
+        ASSERT_EQ(noAlloc.allocations(), static_cast<uint64_t>(0));
+    }
+    ASSERT_NEAR(outputs.at("out").channel(0)[kBs - 1], -0.75f, 1e-4f);
+}

@@ -71,6 +71,9 @@ public:
     void setBypassState(bool bypassed) override {
         m_window.setBypassState(bypassed);
     }
+    void setDeltaState(bool delta) override {
+        m_window.setDeltaState(delta);
+    }
 
     /// Called by the hostGuiRequestResize callback when the plugin requests a resize.
     void onPluginRequestResize(uint32_t width, uint32_t height);

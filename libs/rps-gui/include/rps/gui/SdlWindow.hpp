@@ -117,6 +117,9 @@ public:
     /// Synchronize toolbar bypass button visual state from host/IPC (safe from any thread).
     void setBypassState(bool bypassed);
 
+    /// Synchronize toolbar delta (wet - dry) button visual state from host/IPC (safe from any thread).
+    void setDeltaState(bool delta);
+
     // --- Sidebar / Preset API ---
 
     /// Get the sidebar width in pixels (0 if sidebar is disabled or collapsed).
@@ -151,6 +154,7 @@ private:
     std::atomic<bool> m_closeRequested{false};
     std::atomic<int> m_pendingAlwaysOnTop{-1};  // -1 = none, 0 = false, 1 = true
     std::atomic<int> m_pendingBypassState{-1};  // -1 = none, 0 = false, 1 = true
+    std::atomic<int> m_pendingDeltaState{-1};   // -1 = none, 0 = false, 1 = true
     std::mutex m_taskMutex;
     std::queue<std::function<void()>> m_mainTasks;
     bool m_tasksClosed = false;
@@ -198,6 +202,7 @@ private:
     void shutdownImGui();
     void applyPendingAlwaysOnTop();
     void applyPendingBypassState();
+    void applyPendingDeltaState();
     void drainMainThreadTasks();
     void closeAndDrainMainThreadTasks();
     void renderToolbar(int winW, int winH);

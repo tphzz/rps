@@ -101,6 +101,14 @@ class _NodeGuiSignals(QObject):
     preset_loaded = Signal(str, str)
 
 
+class _GraphHealthSignals(QObject):
+    slice_crashed = Signal(str, str, int, int, str, list)
+    slice_restarting = Signal(str, str, int, int, int, int)
+    slice_restarted = Signal(str, str, int, int, int)
+    slice_failed_permanently = Signal(str, str, int, str)
+    graph_deactivated = Signal(str)
+
+
 class GraphWorkbenchTab(QWidget):
     """Main developer node-graph workbench tab."""
 
@@ -121,6 +129,8 @@ class GraphWorkbenchTab(QWidget):
         self._poll_in_flight = False
         self._pending_bypass_ops = 0
         self._preserve_positions_once: dict[str, tuple[float, float]] | None = None
+        self._health_stream_gid: str | None = None
+        self._health_stream_call = None
 
         self._gui_signals = _NodeGuiSignals(self)
         self._gui_signals.gui_opened.connect(self._on_node_gui_opened)
@@ -130,6 +140,13 @@ class GraphWorkbenchTab(QWidget):
         self._gui_signals.param_updates_received.connect(self._on_node_param_updates)
         self._gui_signals.presets_received.connect(self._on_node_presets_received)
         self._gui_signals.preset_loaded.connect(self._on_node_preset_loaded)
+
+        self._health_signals = _GraphHealthSignals(self)
+        self._health_signals.slice_crashed.connect(self._on_slice_crashed)
+        self._health_signals.slice_restarting.connect(self._on_slice_restarting)
+        self._health_signals.slice_restarted.connect(self._on_slice_restarted)
+        self._health_signals.slice_failed_permanently.connect(self._on_slice_failed_permanently)
+        self._health_signals.graph_deactivated.connect(self._on_graph_health_deactivated)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(1200)
@@ -187,6 +204,13 @@ class GraphWorkbenchTab(QWidget):
         self.strategy_combo.addItems(["performance", "default", "crash_isolation"])
         self.strategy_combo.currentTextChanged.connect(self._on_strategy_preview_changed)
         bar1.addWidget(self.strategy_combo)
+
+        self.auto_restart_cb = QCheckBox("Auto-Restart")
+        self.auto_restart_cb.setChecked(False)
+        self.auto_restart_cb.setToolTip(
+            "Opt-in crash recovery: automatically restart crashed worker slices with exponential backoff"
+        )
+        bar1.addWidget(self.auto_restart_cb)
 
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.VLine)
@@ -369,6 +393,10 @@ class GraphWorkbenchTab(QWidget):
         self.inspector.load_preset_clicked.connect(self._load_node_preset)
         self.inspector.gain_changed.connect(self._set_node_gain)
         self.inspector.node_bypass_toggled.connect(self._set_node_bypass)
+        self.inspector.node_delta_toggled.connect(self._set_node_delta)
+        self.inspector.delay_changed.connect(self._set_node_delay)
+        self.inspector.mixer_gains_changed.connect(self._set_node_mixer_gains)
+        self.inspector.restart_slice_clicked.connect(self._restart_graph_slice)
         self.inspector.remove_node_clicked.connect(lambda nid: self._on_delete_requested([nid], [], True))
         self.inspector.disconnect_edge_clicked.connect(lambda eid: self._on_delete_requested([], [eid], False))
 
@@ -391,6 +419,7 @@ class GraphWorkbenchTab(QWidget):
 
     def shutdown_cleanup(self) -> None:
         self._poll_timer.stop()
+        self._stop_health_watcher()
         self.audio_bar.stop()
 
     def add_plugin_from_catalog(self, plugin: PluginEntry) -> None:
@@ -452,6 +481,7 @@ class GraphWorkbenchTab(QWidget):
 
         self.audio_bar.stop()
         self._poll_timer.stop()
+        self._stop_health_watcher()
         old_gid = d.graph_id
         was_active = d.state == "active"
         strategy = d.strategy or self.strategy_combo.currentText()
@@ -639,6 +669,7 @@ class GraphWorkbenchTab(QWidget):
             return
         gid = self.graph_combo.itemData(idx)
         if gid != self._current_graph_id:
+            self._stop_health_watcher()
             self._current_graph_id = gid
             self._clear_open_gui_tracking()
             self.val_banner.setVisible(False)
@@ -686,10 +717,12 @@ class GraphWorkbenchTab(QWidget):
                 self.strategy_combo.blockSignals(False)
                 if not self._poll_timer.isActive():
                     self._poll_timer.start()
+                self._start_health_watcher(detail.graph_id)
             else:
                 self.activate_btn.setText("Activate")
                 self.activate_btn.setProperty("accent", "success")
                 self._poll_timer.stop()
+                self._stop_health_watcher()
             self.activate_btn.style().unpolish(self.activate_btn)
             self.activate_btn.style().polish(self.activate_btn)
             if fit_if_new or is_new:
@@ -737,7 +770,7 @@ class GraphWorkbenchTab(QWidget):
             d.block_size,
             d.telemetry_generation,
             d.total_output_latency_samples,
-            tuple((s.slice_index, s.state, s.pid, s.recent_stderr) for s in d.slices),
+            tuple((s.slice_index, s.state, s.pid, s.restart_count, s.recent_stderr) for s in d.slices),
             tuple(
                 (
                     n.node_id,
@@ -745,7 +778,10 @@ class GraphWorkbenchTab(QWidget):
                     n.cumulative_latency_samples,
                     n.slice_index,
                     n.bypassed,
+                    n.delta,
                     n.gain_bypass,
+                    n.delay_samples,
+                    tuple(n.mixer_input_gains),
                 )
                 for n in d.nodes
             ),
@@ -921,6 +957,7 @@ class GraphWorkbenchTab(QWidget):
         if not self.backend.client or not self._current_graph_id:
             return
         self.audio_bar.stop()
+        self._stop_health_watcher()
         gid = self._current_graph_id
 
         def _work():
@@ -964,6 +1001,7 @@ class GraphWorkbenchTab(QWidget):
         gid = self._current_graph_id
         if self._current_detail.state == "active":
             self.audio_bar.stop()
+            self._stop_health_watcher()
 
             def _deact():
                 assert self.backend.client is not None
@@ -977,10 +1015,13 @@ class GraphWorkbenchTab(QWidget):
             self.backend.run_async(_deact, _done_deact)
         else:
             strat = self.strategy_combo.currentText()
+            auto_restart = self.auto_restart_cb.isChecked()
 
             def _act():
                 assert self.backend.client is not None
-                return self.backend.client.activate_graph(gid, strategy=strat)
+                return self.backend.client.activate_graph(
+                    gid, strategy=strat, auto_restart_on_crash=auto_restart
+                )
 
             def _done_act(resp):
                 if resp.success:
@@ -1526,16 +1567,24 @@ class GraphWorkbenchTab(QWidget):
         if nm is None or not nm.supports_bypass:
             return
         prev_bypassed = nm.bypassed
+        prev_delta = nm.delta
 
-        def _apply_local(state: bool) -> None:
+        def _apply_local(state: bool, restore_delta: bool | None = None) -> None:
             if self._current_detail and self._current_detail.graph_id == gid:
                 cur_nm = self._current_detail.node_map().get(node_id)
                 if cur_nm is not None:
                     cur_nm.bypassed = state
+                    if state:
+                        cur_nm.delta = False
+                    elif restore_delta is not None:
+                        cur_nm.delta = restore_delta
                     if cur_nm.node_type == "gain":
                         cur_nm.gain_bypass = state
             self.scene.set_node_bypass_visual(node_id, state)
             self.inspector.set_node_bypass_ui(node_id, state)
+            if restore_delta:
+                self.scene.set_node_delta_visual(node_id, True)
+                self.inspector.set_node_delta_ui(node_id, True)
 
         # Optimistic instant canvas + inspector update
         _apply_local(bypassed)
@@ -1552,15 +1601,287 @@ class GraphWorkbenchTab(QWidget):
                 state_word = "Bypassed" if bypassed else "Enabled"
                 self.backend.log_message.emit("info", f"{state_word} node '{node_id}'")
             else:
-                _apply_local(prev_bypassed)
+                _apply_local(prev_bypassed, prev_delta)
                 self._show_live_edit_error(resp.error or f"SetNodeBypass failed for '{node_id}'")
 
         def _err(msg: str) -> None:
             self._pending_bypass_ops = max(0, self._pending_bypass_ops - 1)
-            _apply_local(prev_bypassed)
+            _apply_local(prev_bypassed, prev_delta)
             self._show_live_edit_error(msg)
 
         self.backend.run_async(_work, _done, on_error=_err)
+
+    def _set_node_delta(self, node_id: str, delta: bool) -> None:
+        if not self.backend.client or not self._current_graph_id or not self._current_detail:
+            return
+        gid = self._current_graph_id
+        nm = self._current_detail.node_map().get(node_id)
+        if nm is None or not nm.supports_delta:
+            return
+        prev_delta = nm.delta
+        prev_bypassed = nm.bypassed
+
+        def _apply_local(state: bool, restore_bypassed: bool | None = None) -> None:
+            if self._current_detail and self._current_detail.graph_id == gid:
+                cur_nm = self._current_detail.node_map().get(node_id)
+                if cur_nm is not None:
+                    cur_nm.delta = state
+                    if state:
+                        cur_nm.bypassed = False
+                    elif restore_bypassed is not None:
+                        cur_nm.bypassed = restore_bypassed
+            self.scene.set_node_delta_visual(node_id, state)
+            self.inspector.set_node_delta_ui(node_id, state)
+            if restore_bypassed:
+                self.scene.set_node_bypass_visual(node_id, True)
+                self.inspector.set_node_bypass_ui(node_id, True)
+
+        _apply_local(delta)
+        self._pending_bypass_ops += 1
+
+        def _work():
+            assert self.backend.client is not None
+            return self.backend.client.set_node_delta(gid, node_id, delta)
+
+        def _done(resp) -> None:
+            self._pending_bypass_ops = max(0, self._pending_bypass_ops - 1)
+            if resp.success:
+                self.val_banner.setVisible(False)
+                mode = "Delta (wet − dry) enabled" if delta else "Delta disabled"
+                self.backend.log_message.emit("info", f"{mode} on '{node_id}'")
+            else:
+                _apply_local(prev_delta, prev_bypassed)
+                self._show_live_edit_error(resp.error or f"SetNodeDelta failed for '{node_id}'")
+
+        def _err(msg: str) -> None:
+            self._pending_bypass_ops = max(0, self._pending_bypass_ops - 1)
+            _apply_local(prev_delta, prev_bypassed)
+            self._show_live_edit_error(msg)
+
+        self.backend.run_async(_work, _done, on_error=_err)
+
+    def _set_node_delay(self, node_id: str, delay_samples: int) -> None:
+        if not self.backend.client or not self._current_graph_id:
+            return
+        gid = self._current_graph_id
+
+        def _work():
+            assert self.backend.client is not None
+            return self.backend.client.set_node_delay(gid, node_id, delay_samples)
+
+        def _done(resp) -> None:
+            if resp.success:
+                self.val_banner.setVisible(False)
+                self.backend.log_message.emit(
+                    "ok", f"Updated DelayNode '{node_id}' → {delay_samples} smp"
+                )
+                self.refresh_current_graph()
+            else:
+                self._show_live_edit_error(resp.error or f"SetNodeDelay failed for '{node_id}'")
+
+        self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
+
+    def _set_node_mixer_gains(self, node_id: str, input_gains: list[float]) -> None:
+        if not self.backend.client or not self._current_graph_id:
+            return
+        gid = self._current_graph_id
+
+        def _work():
+            assert self.backend.client is not None
+            return self.backend.client.set_node_mixer_gains(gid, node_id, input_gains)
+
+        def _done(resp) -> None:
+            if resp.success:
+                if self._current_detail and self._current_detail.graph_id == gid:
+                    nm = self._current_detail.node_map().get(node_id)
+                    if nm is not None:
+                        nm.mixer_input_gains = list(input_gains)
+                        item = self.scene.node_items.get(node_id)
+                        if item:
+                            item.update_model(nm, self._current_detail.sample_rate)
+            else:
+                self._show_live_edit_error(
+                    resp.error or f"SetNodeMixerGains failed for '{node_id}'"
+                )
+
+        self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
+
+    def _restart_graph_slice(self, slice_id: str) -> None:
+        if not self.backend.client or not self._current_graph_id:
+            return
+        gid = self._current_graph_id
+        self.backend.log_message.emit("info", f"Restarting slice '{slice_id}'…")
+
+        def _work():
+            assert self.backend.client is not None
+            return self.backend.client.restart_graph_slice(gid, slice_id)
+
+        def _done(resp) -> None:
+            if resp.success:
+                self.val_banner.setVisible(False)
+                self.backend.log_message.emit(
+                    "ok",
+                    f"Restarted slice '{slice_id}' (PID {resp.new_pid}, "
+                    f"{resp.restored_plugin_states} plugin state(s) restored)",
+                )
+                self.refresh_current_graph()
+            else:
+                self._show_live_edit_error(resp.error or f"RestartGraphSlice failed for '{slice_id}'")
+
+        self.backend.run_async(_work, _done, on_error=self._show_live_edit_error)
+
+    # --- Slice health event streaming (WatchGraphEvents) ---
+
+    def _start_health_watcher(self, graph_id: str) -> None:
+        if not self.backend.client or not graph_id:
+            return
+        if self._health_stream_gid == graph_id and self._health_stream_call is not None:
+            return
+        self._stop_health_watcher()
+        self._health_stream_gid = graph_id
+        client = self.backend.client
+        call = client.watch_graph_events(graph_id)
+        self._health_stream_call = call
+
+        def _watch() -> None:
+            try:
+                for evt in call:
+                    which = evt.WhichOneof("event")
+                    if which == "slice_crashed":
+                        c = evt.slice_crashed
+                        self._health_signals.slice_crashed.emit(
+                            evt.graph_id,
+                            c.slice_id,
+                            int(c.slice_index),
+                            int(c.exit_code),
+                            c.stderr_summary,
+                            list(c.affected_node_ids),
+                        )
+                    elif which == "slice_restarting":
+                        r = evt.slice_restarting
+                        self._health_signals.slice_restarting.emit(
+                            evt.graph_id,
+                            r.slice_id,
+                            int(r.slice_index),
+                            int(r.attempt),
+                            int(r.max_attempts),
+                            int(r.backoff_ms),
+                        )
+                    elif which == "slice_restarted":
+                        r = evt.slice_restarted
+                        self._health_signals.slice_restarted.emit(
+                            evt.graph_id,
+                            r.slice_id,
+                            int(r.slice_index),
+                            int(r.new_pid),
+                            int(r.restored_plugin_states),
+                        )
+                    elif which == "slice_failed_permanently":
+                        f = evt.slice_failed_permanently
+                        self._health_signals.slice_failed_permanently.emit(
+                            evt.graph_id,
+                            f.slice_id,
+                            int(f.slice_index),
+                            f.reason,
+                        )
+                    elif which == "graph_deactivated":
+                        self._health_signals.graph_deactivated.emit(evt.graph_id)
+                        break
+            except grpc.RpcError as exc:
+                if exc.code() != grpc.StatusCode.CANCELLED:
+                    logger.debug("WatchGraphEvents stream ended for %s: %s", graph_id, exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("WatchGraphEvents watcher exited for %s: %s", graph_id, exc)
+
+        threading.Thread(target=_watch, daemon=True).start()
+
+    def _stop_health_watcher(self) -> None:
+        call = self._health_stream_call
+        self._health_stream_call = None
+        self._health_stream_gid = None
+        if call is not None:
+            try:
+                call.cancel()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ignored WatchGraphEvents cancel error: %s", exc)
+
+    def _on_slice_crashed(
+        self,
+        graph_id: str,
+        slice_id: str,
+        slice_idx: int,
+        exit_code: int,
+        stderr_summary: str,
+        affected_nodes: list,
+    ) -> None:
+        if graph_id != self._current_graph_id:
+            return
+        nodes_str = ", ".join(affected_nodes) if affected_nodes else "none"
+        msg = (
+            f"Slice S{slice_idx} ('{slice_id}') crashed (exit={exit_code}, nodes: {nodes_str})"
+            + (f" — {stderr_summary}" if stderr_summary else "")
+        )
+        self.val_banner.setText(msg)
+        self.val_banner.setVisible(True)
+        self.backend.log_message.emit("err", msg)
+        self.refresh_current_graph()
+
+    def _on_slice_restarting(
+        self,
+        graph_id: str,
+        slice_id: str,
+        slice_idx: int,
+        attempt: int,
+        max_attempts: int,
+        backoff_ms: int,
+    ) -> None:
+        if graph_id != self._current_graph_id:
+            return
+        msg = (
+            f"Auto-restarting slice S{slice_idx} ('{slice_id}'): "
+            f"attempt {attempt}/{max_attempts} after {backoff_ms} ms…"
+        )
+        self.val_banner.setText(msg)
+        self.val_banner.setVisible(True)
+        self.backend.log_message.emit("warn", msg)
+
+    def _on_slice_restarted(
+        self,
+        graph_id: str,
+        slice_id: str,
+        slice_idx: int,
+        new_pid: int,
+        restored_states: int,
+    ) -> None:
+        if graph_id != self._current_graph_id:
+            return
+        self.val_banner.setVisible(False)
+        self.backend.log_message.emit(
+            "ok",
+            f"Slice S{slice_idx} ('{slice_id}') recovered (new PID {new_pid}, "
+            f"{restored_states} plugin state(s) restored)",
+        )
+        self.refresh_current_graph()
+
+    def _on_slice_failed_permanently(
+        self,
+        graph_id: str,
+        slice_id: str,
+        slice_idx: int,
+        reason: str,
+    ) -> None:
+        if graph_id != self._current_graph_id:
+            return
+        msg = f"Slice S{slice_idx} ('{slice_id}') failed permanently: {reason}"
+        self.val_banner.setText(msg)
+        self.val_banner.setVisible(True)
+        self.backend.log_message.emit("err", msg)
+        self.refresh_current_graph()
+
+    def _on_graph_health_deactivated(self, graph_id: str) -> None:
+        if graph_id == self._health_stream_gid:
+            self._health_stream_call = None
+            self._health_stream_gid = None
 
     # --- Developer PDC Impulse Alignment Measurement ---
 

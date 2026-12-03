@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -31,6 +32,7 @@ from rps_client_gui.models import (
     NodeModel,
     SliceModel,
     format_latency,
+    samples_to_ms,
 )
 from rps_client_gui.theme import mono_font
 
@@ -47,6 +49,10 @@ class InspectorWidget(QWidget):
     load_preset_clicked = Signal(str, str)   # (node_id, preset_id)
     gain_changed = Signal(str, float, bool, bool)  # (node_id, linear_gain, mute, bypass)
     node_bypass_toggled = Signal(str, bool)  # (node_id, bypassed)
+    node_delta_toggled = Signal(str, bool)   # (node_id, delta)
+    delay_changed = Signal(str, int)         # (node_id, delay_samples)
+    mixer_gains_changed = Signal(str, list)  # (node_id, list[float])
+    restart_slice_clicked = Signal(str)      # slice_id
     remove_node_clicked = Signal(str)        # node_id
     disconnect_edge_clicked = Signal(str)    # edge_id
 
@@ -58,6 +64,10 @@ class InspectorWidget(QWidget):
         self._selected_slice: SliceModel | None = None
         self._updating_gain_ui = False
         self._updating_bypass_ui = False
+        self._updating_delta_ui = False
+        self._updating_delay_ui = False
+        self._updating_mixer_ui = False
+        self._mixer_rows: list[tuple[QSlider, QDoubleSpinBox, QLabel]] = []
         self._node_params_cache: dict[str, list[dict]] = {}
         self._node_params_by_id: dict[str, dict[str, dict]] = {}
         self._param_row_map: dict[str, int] = {}
@@ -93,15 +103,23 @@ class InspectorWidget(QWidget):
         self.page_gain = self._build_gain_page()
         self.stack.addWidget(self.page_gain)
 
-        # Page 3: Generic DSP / Delay / IO / PDC Node Inspector
+        # Page 3: Delay Node Inspector (user DelayNode live editor)
+        self.page_delay = self._build_delay_page()
+        self.stack.addWidget(self.page_delay)
+
+        # Page 4: Mixer Node Inspector (multi-input gain sliders)
+        self.page_mixer = self._build_mixer_page()
+        self.stack.addWidget(self.page_mixer)
+
+        # Page 5: Generic DSP / IO / Synthetic PDC Node Inspector
         self.page_generic = self._build_generic_node_page()
         self.stack.addWidget(self.page_generic)
 
-        # Page 4: Edge Inspector
+        # Page 6: Edge Inspector
         self.page_edge = self._build_edge_page()
         self.stack.addWidget(self.page_edge)
 
-        # Page 5: Slice Inspector
+        # Page 7: Slice Inspector
         self.page_slice = self._build_slice_page()
         self.stack.addWidget(self.page_slice)
 
@@ -177,6 +195,12 @@ class InspectorWidget(QWidget):
         self.p_bypass_btn.setCheckable(True)
         self.p_bypass_btn.setToolTip("Toggle latency-compensated live bypass (B)")
         self.p_bypass_btn.toggled.connect(self._on_inspector_bypass_toggled)
+        self.p_delta_btn = QPushButton("Δ Delta")
+        self.p_delta_btn.setCheckable(True)
+        self.p_delta_btn.setToolTip(
+            "Toggle session-only Delta monitoring (wet minus latency-compensated dry)"
+        )
+        self.p_delta_btn.toggled.connect(self._on_inspector_delta_toggled)
         self.p_open_gui_btn = QPushButton("Open Native GUI")
         self.p_open_gui_btn.setProperty("accent", "primary")
         self.p_open_gui_btn.clicked.connect(
@@ -187,6 +211,7 @@ class InspectorWidget(QWidget):
             lambda: self._selected_node and self.close_gui_clicked.emit(self._selected_node.node_id)
         )
         btn_row1.addWidget(self.p_bypass_btn)
+        btn_row1.addWidget(self.p_delta_btn)
         btn_row1.addWidget(self.p_open_gui_btn)
         btn_row1.addWidget(self.p_close_gui_btn)
         layout.addLayout(btn_row1)
@@ -338,6 +363,91 @@ class InspectorWidget(QWidget):
         layout.addStretch()
         return w
 
+    def _build_delay_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        box = QGroupBox("Delay Node (Live PDC Editor)")
+        form = QFormLayout(box)
+
+        self.dl_id_lbl = QLabel("—")
+        self.dl_id_lbl.setFont(mono_font(9.0))
+        self.dl_cum_lat_lbl = QLabel("—")
+        self.dl_cum_lat_lbl.setStyleSheet("color: #93C5FD;")
+
+        self.dl_spin = QSpinBox()
+        self.dl_spin.setRange(0, 480000)
+        self.dl_spin.setSingleStep(16)
+        self.dl_spin.setSuffix(" smp")
+        self.dl_spin.valueChanged.connect(self._update_delay_ms_label)
+
+        self.dl_ms_lbl = QLabel("0.00 ms")
+        self.dl_ms_lbl.setFont(mono_font(9.0))
+        self.dl_ms_lbl.setStyleSheet("color: #FDE68A; font-weight: 600;")
+
+        form.addRow("Node ID:", self.dl_id_lbl)
+        form.addRow("Cumulative Lat:", self.dl_cum_lat_lbl)
+        form.addRow("Delay (samples):", self.dl_spin)
+        form.addRow("Delay (ms):", self.dl_ms_lbl)
+        layout.addWidget(box)
+
+        btn_row = QHBoxLayout()
+        self.dl_apply_btn = QPushButton("Apply Delay")
+        self.dl_apply_btn.setProperty("accent", "primary")
+        self.dl_apply_btn.clicked.connect(self._emit_delay_update)
+        self.dl_bypass_btn = QPushButton("Bypass (B)")
+        self.dl_bypass_btn.setCheckable(True)
+        self.dl_bypass_btn.setToolTip("Toggle live bypass (B)")
+        self.dl_bypass_btn.toggled.connect(self._on_inspector_bypass_toggled)
+        btn_row.addWidget(self.dl_apply_btn)
+        btn_row.addWidget(self.dl_bypass_btn)
+        layout.addLayout(btn_row)
+
+        rm_btn = QPushButton("Remove Node")
+        rm_btn.setProperty("accent", "danger")
+        rm_btn.clicked.connect(
+            lambda: self._selected_node and self.remove_node_clicked.emit(self._selected_node.node_id)
+        )
+        layout.addWidget(rm_btn)
+        layout.addStretch()
+        return w
+
+    def _build_mixer_page(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        box = QGroupBox("Mixer Node (Per-Input Gains)")
+        form = QFormLayout(box)
+
+        self.mx_id_lbl = QLabel("—")
+        self.mx_id_lbl.setFont(mono_font(9.0))
+        self.mx_layout_lbl = QLabel("—")
+        self.mx_cum_lat_lbl = QLabel("—")
+        self.mx_cum_lat_lbl.setStyleSheet("color: #93C5FD;")
+
+        form.addRow("Node ID:", self.mx_id_lbl)
+        form.addRow("Layout:", self.mx_layout_lbl)
+        form.addRow("Cumulative Lat:", self.mx_cum_lat_lbl)
+        layout.addWidget(box)
+
+        gains_box = QGroupBox("Input Channel Weights")
+        self.mx_inputs_layout = QVBoxLayout(gains_box)
+        self.mx_inputs_layout.setSpacing(6)
+        layout.addWidget(gains_box)
+
+        btn_row = QHBoxLayout()
+        self.mx_reset_btn = QPushButton("Reset Unity (0 dB)")
+        self.mx_reset_btn.clicked.connect(self._reset_mixer_unity)
+        btn_row.addWidget(self.mx_reset_btn)
+        layout.addLayout(btn_row)
+
+        rm_btn = QPushButton("Remove Node")
+        rm_btn.setProperty("accent", "danger")
+        rm_btn.clicked.connect(
+            lambda: self._selected_node and self.remove_node_clicked.emit(self._selected_node.node_id)
+        )
+        layout.addWidget(rm_btn)
+        layout.addStretch()
+        return w
+
     def _build_generic_node_page(self) -> QWidget:
         w = QWidget()
         layout = QVBoxLayout(w)
@@ -421,14 +531,26 @@ class InspectorWidget(QWidget):
         self.s_id_lbl = QLabel("—")
         self.s_state_lbl = QLabel("—")
         self.s_pid_lbl = QLabel("—")
+        self.s_restarts_lbl = QLabel("0")
         self.s_nodes_lbl = QLabel("—")
         self.s_nodes_lbl.setWordWrap(True)
         form.addRow("Slice Index:", self.s_idx_lbl)
         form.addRow("Slice ID:", self.s_id_lbl)
         form.addRow("State:", self.s_state_lbl)
         form.addRow("Worker PID:", self.s_pid_lbl)
+        form.addRow("Restarts:", self.s_restarts_lbl)
         form.addRow("Owned Nodes:", self.s_nodes_lbl)
         layout.addWidget(box)
+
+        self.s_restart_btn = QPushButton("Restart Slice")
+        self.s_restart_btn.setProperty("accent", "warn")
+        self.s_restart_btn.setToolTip(
+            "Restart this worker slice process and restore cached plugin states"
+        )
+        self.s_restart_btn.clicked.connect(
+            lambda: self._selected_slice and self.restart_slice_clicked.emit(self._selected_slice.slice_id)
+        )
+        layout.addWidget(self.s_restart_btn)
 
         layout.addWidget(QLabel("Recent Worker stderr:"))
         self.s_stderr_edit = QPlainTextEdit()
@@ -444,8 +566,8 @@ class InspectorWidget(QWidget):
         layout.setSpacing(6)
 
         layout.addWidget(QLabel("Process Slices"))
-        self.slices_table = QTableWidget(0, 5)
-        self.slices_table.setHorizontalHeaderLabels(["#", "Slice ID", "State", "PID", "Nodes"])
+        self.slices_table = QTableWidget(0, 6)
+        self.slices_table.setHorizontalHeaderLabels(["#", "Slice ID", "State", "PID", "Restarts", "Nodes"])
         self.slices_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.slices_table.verticalHeader().setVisible(False)
         self.slices_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
@@ -455,11 +577,13 @@ class InspectorWidget(QWidget):
         s_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         s_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         s_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        s_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.slices_table.setColumnWidth(0, 36)
-        self.slices_table.setColumnWidth(1, 90)
-        self.slices_table.setColumnWidth(2, 74)
-        self.slices_table.setColumnWidth(3, 64)
+        s_hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        s_hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.slices_table.setColumnWidth(0, 34)
+        self.slices_table.setColumnWidth(1, 86)
+        self.slices_table.setColumnWidth(2, 72)
+        self.slices_table.setColumnWidth(3, 60)
+        self.slices_table.setColumnWidth(4, 56)
         self.slices_table.itemSelectionChanged.connect(self._on_diag_slice_selected)
         layout.addWidget(self.slices_table)
 
@@ -557,7 +681,8 @@ class InspectorWidget(QWidget):
                 self.slices_table.setItem(row, 1, QTableWidgetItem(s.slice_id))
                 self.slices_table.setItem(row, 2, QTableWidgetItem(s.state.upper()))
                 self.slices_table.setItem(row, 3, QTableWidgetItem(str(s.pid) if s.pid > 0 else "—"))
-                self.slices_table.setItem(row, 4, QTableWidgetItem(", ".join(s.node_ids)))
+                self.slices_table.setItem(row, 4, QTableWidgetItem(str(s.restart_count)))
+                self.slices_table.setItem(row, 5, QTableWidgetItem(", ".join(s.node_ids)))
         finally:
             self.slices_table.setUpdatesEnabled(True)
 
@@ -602,6 +727,15 @@ class InspectorWidget(QWidget):
                 self.inspect_edge(updated_e)
             else:
                 self.inspect_node(None)
+        elif self._selected_slice is not None:
+            updated_s = next(
+                (s for s in graph.slices if s.slice_id == self._selected_slice.slice_id),
+                None,
+            )
+            if updated_s:
+                self.inspect_slice(updated_s)
+            else:
+                self.inspect_node(None)
 
     def inspect_node(self, node: NodeModel | None) -> None:
         self._selected_node = node
@@ -626,9 +760,15 @@ class InspectorWidget(QWidget):
             self.p_uid_lbl.setText(node.plugin_uid or "—")
             is_active = bool(self._graph and self._graph.state == "active")
             self._updating_bypass_ui = True
+            self._updating_delta_ui = True
             self.p_bypass_btn.setVisible(node.supports_bypass)
             self.p_bypass_btn.setChecked(node.bypassed)
             self._apply_bypass_btn_style(self.p_bypass_btn, node.bypassed)
+            self.p_delta_btn.setVisible(node.supports_delta)
+            is_delta = bool(node.delta and node.supports_delta and not node.bypassed)
+            self.p_delta_btn.setChecked(is_delta)
+            self._apply_delta_btn_style(self.p_delta_btn, is_delta)
+            self._updating_delta_ui = False
             self._updating_bypass_ui = False
             self.p_open_gui_btn.setEnabled(is_active)
             self.p_close_gui_btn.setEnabled(is_active)
@@ -654,6 +794,30 @@ class InspectorWidget(QWidget):
             self._updating_bypass_ui = False
             self._updating_gain_ui = False
             self.stack.setCurrentWidget(self.page_gain)
+        elif node.node_type == "delay" and not node.is_pdc_node and not node.node_id.startswith("__pdc_"):
+            self._updating_delay_ui = True
+            self._updating_bypass_ui = True
+            self.dl_id_lbl.setText(node.node_id)
+            self.dl_cum_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
+            self.dl_spin.setValue(max(0, min(480000, node.delay_samples)))
+            self._update_delay_ms_label(self.dl_spin.value())
+            self.dl_bypass_btn.setVisible(node.supports_bypass)
+            self.dl_bypass_btn.setChecked(node.bypassed)
+            self._apply_bypass_btn_style(self.dl_bypass_btn, node.bypassed)
+            self._updating_bypass_ui = False
+            self._updating_delay_ui = False
+            self.stack.setCurrentWidget(self.page_delay)
+        elif node.node_type == "mixer":
+            self._updating_mixer_ui = True
+            self.mx_id_lbl.setText(node.node_id)
+            self.mx_layout_lbl.setText(
+                f"{node.channel_format} ({node.input_port_count} in → {node.output_channels}ch)"
+            )
+            self.mx_cum_lat_lbl.setText(format_latency(node.cumulative_latency_samples, sr))
+            gains = list(node.mixer_input_gains) if node.mixer_input_gains else [1.0] * max(node.input_port_count, 2)
+            self._rebuild_mixer_rows(gains)
+            self._updating_mixer_ui = False
+            self.stack.setCurrentWidget(self.page_mixer)
         else:
             self.gen_id_lbl.setText(node.node_id)
             self.gen_type_lbl.setText("synthetic PDC delay" if node.is_pdc_node else node.node_type)
@@ -710,8 +874,11 @@ class InspectorWidget(QWidget):
         self.s_id_lbl.setText(s.slice_id)
         self.s_state_lbl.setText(s.state.upper())
         self.s_pid_lbl.setText(str(s.pid) if s.pid > 0 else "—")
+        self.s_restarts_lbl.setText(str(s.restart_count))
         self.s_nodes_lbl.setText(", ".join(s.node_ids) or "—")
         self.s_stderr_edit.setPlainText(s.recent_stderr or "(no stderr captured)")
+        is_active = bool(self._graph and self._graph.state == "active")
+        self.s_restart_btn.setEnabled(is_active and s.state not in ("preview", "in_process"))
         self.stack.setCurrentWidget(self.page_slice)
 
     # --- Parameter & Preset caches for PluginNodes ---
@@ -844,27 +1011,74 @@ class InspectorWidget(QWidget):
             btn.setText("Bypass (B)")
             btn.setStyleSheet("")
 
+    @staticmethod
+    def _apply_delta_btn_style(btn: QPushButton, delta: bool) -> None:
+        if delta:
+            btn.setText("Δ Active")
+            btn.setStyleSheet(
+                "QPushButton { background-color: #D97706; color: #FFFFFF; "
+                "border: 1px solid #FDE68A; font-weight: 600; }"
+                "QPushButton:hover { background-color: #F59E0B; border: 1px solid #FEF3C7; }"
+            )
+        else:
+            btn.setText("Δ Delta")
+            btn.setStyleSheet("")
+
     def set_node_bypass_ui(self, node_id: str, bypassed: bool) -> None:
         """Sync Inspector bypass controls immediately when toggled from the canvas or toolbar."""
         if self._selected_node is None or self._selected_node.node_id != node_id:
             return
         self._selected_node.bypassed = bypassed
+        if bypassed:
+            self._selected_node.delta = False
         if self._selected_node.node_type == "gain":
             self._selected_node.gain_bypass = bypassed
         self._updating_bypass_ui = True
+        self._updating_delta_ui = True
         self._updating_gain_ui = True
         try:
             if self._selected_node.node_type == "plugin":
                 self.p_bypass_btn.setChecked(bypassed)
                 self._apply_bypass_btn_style(self.p_bypass_btn, bypassed)
+                if bypassed:
+                    self.p_delta_btn.setChecked(False)
+                    self._apply_delta_btn_style(self.p_delta_btn, False)
             elif self._selected_node.node_type == "gain":
                 self.gn_bypass_cb.setChecked(bypassed)
+            elif (
+                self._selected_node.node_type == "delay"
+                and not self._selected_node.is_pdc_node
+                and not self._selected_node.node_id.startswith("__pdc_")
+            ):
+                self.dl_bypass_btn.setChecked(bypassed)
+                self._apply_bypass_btn_style(self.dl_bypass_btn, bypassed)
             else:
                 self.gen_bypass_btn.setChecked(bypassed)
                 self._apply_bypass_btn_style(self.gen_bypass_btn, bypassed)
         finally:
             self._updating_bypass_ui = False
+            self._updating_delta_ui = False
             self._updating_gain_ui = False
+
+    def set_node_delta_ui(self, node_id: str, delta: bool) -> None:
+        """Sync Inspector Delta control immediately (and clear Bypass if mutually excluded)."""
+        if self._selected_node is None or self._selected_node.node_id != node_id:
+            return
+        self._selected_node.delta = delta
+        if delta:
+            self._selected_node.bypassed = False
+        self._updating_delta_ui = True
+        self._updating_bypass_ui = True
+        try:
+            if self._selected_node.node_type == "plugin":
+                self.p_delta_btn.setChecked(delta)
+                self._apply_delta_btn_style(self.p_delta_btn, delta)
+                if delta:
+                    self.p_bypass_btn.setChecked(False)
+                    self._apply_bypass_btn_style(self.p_bypass_btn, False)
+        finally:
+            self._updating_delta_ui = False
+            self._updating_bypass_ui = False
 
     def _on_inspector_bypass_toggled(self, checked: bool) -> None:
         if self._updating_bypass_ui or not self._selected_node or not self._selected_node.supports_bypass:
@@ -872,9 +1086,139 @@ class InspectorWidget(QWidget):
         bypassed = bool(checked)
         if self._selected_node.node_type == "plugin":
             self._apply_bypass_btn_style(self.p_bypass_btn, bypassed)
+            if bypassed:
+                self._updating_delta_ui = True
+                self.p_delta_btn.setChecked(False)
+                self._apply_delta_btn_style(self.p_delta_btn, False)
+                self._updating_delta_ui = False
+        elif (
+            self._selected_node.node_type == "delay"
+            and not self._selected_node.is_pdc_node
+            and not self._selected_node.node_id.startswith("__pdc_")
+        ):
+            self._apply_bypass_btn_style(self.dl_bypass_btn, bypassed)
         elif self._selected_node.node_type != "gain":
             self._apply_bypass_btn_style(self.gen_bypass_btn, bypassed)
         self.node_bypass_toggled.emit(self._selected_node.node_id, bypassed)
+
+    def _on_inspector_delta_toggled(self, checked: bool) -> None:
+        if self._updating_delta_ui or not self._selected_node or not self._selected_node.supports_delta:
+            return
+        delta = bool(checked)
+        self._apply_delta_btn_style(self.p_delta_btn, delta)
+        if delta:
+            self._updating_bypass_ui = True
+            self.p_bypass_btn.setChecked(False)
+            self._apply_bypass_btn_style(self.p_bypass_btn, False)
+            self._updating_bypass_ui = False
+        self.node_delta_toggled.emit(self._selected_node.node_id, delta)
+
+    def _update_delay_ms_label(self, samples: int) -> None:
+        sr = self._graph.sample_rate if self._graph else 48000
+        self.dl_ms_lbl.setText(f"{samples_to_ms(samples, sr):.2f} ms")
+
+    def _emit_delay_update(self) -> None:
+        if self._updating_delay_ui or not self._selected_node or self._selected_node.node_type != "delay":
+            return
+        self.delay_changed.emit(self._selected_node.node_id, int(self.dl_spin.value()))
+
+    def _clear_mixer_rows(self) -> None:
+        self._mixer_rows.clear()
+        while self.mx_inputs_layout.count():
+            item = self.mx_inputs_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _rebuild_mixer_rows(self, gains: list[float]) -> None:
+        if len(self._mixer_rows) == len(gains):
+            for (slider, spin, db_lbl), lin in zip(self._mixer_rows, gains, strict=True):
+                lin_clamped = max(0.0, float(lin))
+                db = -60.0 if lin_clamped <= 1e-3 else max(-60.0, min(12.0, 20.0 * math.log10(lin_clamped)))
+                slider.setValue(round(db * 10))
+                spin.setValue(lin_clamped)
+                db_lbl.setText("-inf" if lin_clamped <= 1e-6 else f"{db:+.1f} dB")
+            return
+
+        self._clear_mixer_rows()
+        for idx, lin in enumerate(gains):
+            row_w = QWidget()
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(6)
+
+            in_lbl = QLabel(f"In {idx}")
+            in_lbl.setFont(mono_font(8.5))
+            in_lbl.setFixedWidth(34)
+
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(-600, 120)  # -60.0 dB to +12.0 dB
+
+            spin = QDoubleSpinBox()
+            spin.setRange(0.0, 4.0)
+            spin.setDecimals(3)
+            spin.setSingleStep(0.05)
+            spin.setFixedWidth(72)
+
+            db_lbl = QLabel("0.0 dB")
+            db_lbl.setFont(mono_font(8.0))
+            db_lbl.setFixedWidth(54)
+
+            lin_clamped = max(0.0, float(lin))
+            db = -60.0 if lin_clamped <= 1e-3 else max(-60.0, min(12.0, 20.0 * math.log10(lin_clamped)))
+            slider.setValue(round(db * 10))
+            spin.setValue(lin_clamped)
+            db_lbl.setText("-inf" if lin_clamped <= 1e-6 else f"{db:+.1f} dB")
+
+            slider.valueChanged.connect(lambda val, i=idx: self._on_mixer_slider(i, val))
+            spin.valueChanged.connect(lambda val, i=idx: self._on_mixer_spin(i, val))
+
+            row_l.addWidget(in_lbl)
+            row_l.addWidget(slider, stretch=1)
+            row_l.addWidget(spin)
+            row_l.addWidget(db_lbl)
+            self.mx_inputs_layout.addWidget(row_w)
+            self._mixer_rows.append((slider, spin, db_lbl))
+
+    def _on_mixer_slider(self, idx: int, val: int) -> None:
+        if self._updating_mixer_ui or not (0 <= idx < len(self._mixer_rows)):
+            return
+        self._updating_mixer_ui = True
+        _, spin, db_lbl = self._mixer_rows[idx]
+        db = val / 10.0
+        lin = 0.0 if val <= -600 else 10.0 ** (db / 20.0)
+        db_lbl.setText("-inf" if val <= -600 else f"{db:+.1f} dB")
+        spin.setValue(lin)
+        self._updating_mixer_ui = False
+        self._emit_mixer_update()
+
+    def _on_mixer_spin(self, idx: int, lin: float) -> None:
+        if self._updating_mixer_ui or not (0 <= idx < len(self._mixer_rows)):
+            return
+        self._updating_mixer_ui = True
+        slider, _, db_lbl = self._mixer_rows[idx]
+        db = -60.0 if lin <= 1e-3 else max(-60.0, min(12.0, 20.0 * math.log10(lin)))
+        db_lbl.setText("-inf" if lin <= 1e-6 else f"{db:+.1f} dB")
+        slider.setValue(round(db * 10))
+        self._updating_mixer_ui = False
+        self._emit_mixer_update()
+
+    def _reset_mixer_unity(self) -> None:
+        if not self._mixer_rows:
+            return
+        self._updating_mixer_ui = True
+        for slider, spin, db_lbl in self._mixer_rows:
+            slider.setValue(0)
+            spin.setValue(1.0)
+            db_lbl.setText("+0.0 dB")
+        self._updating_mixer_ui = False
+        self._emit_mixer_update()
+
+    def _emit_mixer_update(self) -> None:
+        if self._updating_mixer_ui or not self._selected_node or self._selected_node.node_type != "mixer":
+            return
+        gains = [float(spin.value()) for _, spin, _ in self._mixer_rows]
+        self.mixer_gains_changed.emit(self._selected_node.node_id, gains)
 
     def _emit_gain_update(self) -> None:
         if self._updating_gain_ui or not self._selected_node or self._selected_node.node_type != "gain":

@@ -198,11 +198,12 @@ class GraphNodeItem(QGraphicsItem):
     def _subtitle_text(self) -> str:
         m = self.model
         byp_prefix = "[BYPASSED] " if (m.bypassed and m.supports_bypass) else ""
+        delta_prefix = "[Δ] " if (m.delta and m.supports_delta and not m.bypassed) else ""
         if m.is_pdc_node:
             ms = samples_to_ms(m.delay_samples, self.sample_rate)
             return f"Compensating delay • +{ms:.2f} ms"
         if m.node_type == "plugin":
-            return f"{byp_prefix}{m.node_id}  [{m.plugin_format.upper()}]"
+            return f"{byp_prefix}{delta_prefix}{m.node_id}  [{m.plugin_format.upper()}]"
         if m.node_type == "gain":
             db = "-inf" if m.gain_value <= 1e-6 else f"{20.0 * math.log10(m.gain_value):+.1f} dB"
             flags = []
@@ -290,6 +291,8 @@ class GraphNodeItem(QGraphicsItem):
                 lines.append("Status: BYPASSED (latency-compensated dry pass-through)")
             else:
                 lines.append("Status: BYPASSED (dry pass-through)")
+        elif m.delta and m.supports_delta:
+            lines.append("Status: DELTA (wet − latency-compensated dry monitoring)")
         if self._dormant:
             lines.append("Status: UNWIRED (dormant — connect input port to process audio)")
         if self._validation_error:
@@ -329,6 +332,7 @@ class GraphNodeItem(QGraphicsItem):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         m = self.model
         is_bypassed = bool(m.bypassed and m.supports_bypass)
+        is_delta = bool(m.delta and m.supports_delta and not is_bypassed)
         rect = QRectF(0.0, 0.0, self.WIDTH, self._height)
 
         # Card shadow + background
@@ -431,6 +435,8 @@ class GraphNodeItem(QGraphicsItem):
                 sub_col = QColor(COLOR_PDC_TEXT)
             elif is_bypassed:
                 sub_col = QColor("#FCA5A5")
+            elif is_delta:
+                sub_col = QColor("#FBBF24")
             else:
                 sub_col = QColor(COLOR_TEXT_DIM)
             painter.setPen(sub_col)
@@ -521,6 +527,8 @@ class GraphNodeItem(QGraphicsItem):
             pen = QPen(QColor("#F59E0B"), 1.8, Qt.PenStyle.DashLine)
         elif is_bypassed:
             pen = QPen(QColor("#F59E0B"), 1.6, Qt.PenStyle.DashLine)
+        elif is_delta:
+            pen = QPen(QColor("#F59E0B"), 1.8)
         elif self._dormant:
             pen = QPen(QColor("#64748B"), 1.6, Qt.PenStyle.DashLine)
         else:

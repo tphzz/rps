@@ -97,6 +97,15 @@ public:
     /// Query the current target bypass state of @p nodeId (lock-free).
     bool isNodeBypassed(const std::string& nodeId) const;
 
+    /// Toggle live Delta (wet - dry_delayed) monitoring for a PluginNode lock-free
+    /// (safe to call from control thread while processBlock() runs on the RT thread).
+    /// Applies a smooth 64-sample linear crossfade and mutually clears bypass when enabled.
+    /// Returns false if @p nodeId is not prepared or does not support Delta monitoring.
+    bool setNodeDelta(const std::string& nodeId, bool delta);
+
+    /// Query the current target Delta monitoring state of @p nodeId (lock-free).
+    bool isNodeDelta(const std::string& nodeId) const;
+
 private:
     bool m_prepared = false;
     const Graph* m_graph = nullptr;
@@ -138,7 +147,10 @@ private:
     struct BypassState {
         static constexpr uint32_t kFadeSamples = 64;
         std::atomic<bool> targetBypassed{false};
-        float wetMix = 1.0f; ///< 1.0 = wet active, 0.0 = dry bypassed
+        std::atomic<bool> targetDelta{false};
+        bool supportsDelta = false;
+        float wetMix = 1.0f;   ///< 1.0 = wet active, 0.0 = dry bypassed
+        float deltaMix = 0.0f; ///< 0.0 = normal wet, 1.0 = wet - dry_delayed
         uint32_t delaySamples = 0; ///< Plugin latency compensation delay (0 for non-plugins)
         uint32_t writePos = 0;
         std::vector<std::vector<float>> dryDelayRings; ///< [ch][delaySamples]

@@ -20,6 +20,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <future>
 #include <stdexcept>
@@ -28,6 +29,13 @@
 namespace rps::coordinator {
 
 namespace {
+
+constexpr uint32_t kMaxDelaySamples = 480000;
+
+int64_t nowEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 /// Build a compact, collision-resistant SHM prefix so POSIX semaphore names
 /// ("/rps-audio-<prefix>_io-output", "/rps-audio-<prefix>_b999-output") stay
@@ -338,6 +346,7 @@ const Coordinator::ManagedGraph& Coordinator::findGraph(const std::string& graph
 }
 
 void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
+    ++mg.activationEpoch;
     mg.executor.reset();
     mg.pluginCallback = nullptr;
     for (auto& slice : mg.slices) {
@@ -346,6 +355,7 @@ void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
     mg.slices.clear();
     mg.slicesByKey.clear();
     mg.sliceJsonByKey.clear();
+    mg.sliceHealthByKey.clear();
     mg.nodeToSlice.clear();
 
     mg.audioRing.reset();
@@ -378,6 +388,17 @@ void Coordinator::teardownManagedGraph(ManagedGraph& mg) {
 // ---------------------------------------------------------------------------
 
 Coordinator::~Coordinator() {
+    // Stop and join watchdog BEFORE tearing down graphs so it never accesses torn-down state
+    {
+        std::lock_guard lk(m_watchdogMutex);
+        m_watchdogStop = true;
+        ++m_watchdogWakeEpoch;
+    }
+    m_watchdogCv.notify_all();
+    if (m_watchdogThread.joinable()) {
+        m_watchdogThread.join();
+    }
+
     // Deactivate all active graphs
     std::lock_guard lock(m_mutex);
     for (auto& [id, mg] : m_graphs) {
@@ -403,18 +424,34 @@ std::string Coordinator::createGraph(const Graph::Config& config) {
 void Coordinator::destroyGraph(const std::string& graphId) {
     auto mutMtx = getMutationMutex(graphId);
     std::lock_guard mutLock(*mutMtx);
-    std::lock_guard lock(m_mutex);
-    auto it = m_graphs.find(graphId);
-    if (it == m_graphs.end()) {
-        throw std::runtime_error(std::format("Graph '{}' not found", graphId));
-    }
+    bool wasActive = false;
+    {
+        std::lock_guard lock(m_mutex);
+        auto it = m_graphs.find(graphId);
+        if (it == m_graphs.end()) {
+            throw std::runtime_error(std::format("Graph '{}' not found", graphId));
+        }
 
-    // Deactivate first if active
-    if (it->second.state == GraphState::Active) {
-        teardownManagedGraph(it->second);
-    }
+        // Deactivate first if active
+        if (it->second.state == GraphState::Active) {
+            wasActive = true;
+            teardownManagedGraph(it->second);
+        }
 
-    m_graphs.erase(it);
+        m_graphs.erase(it);
+    }
+    if (wasActive) {
+        notifyWatchdogWake();
+        GraphHealthEvent ev;
+        ev.type = GraphHealthEventType::GraphDeactivated;
+        ev.graphId = graphId;
+        ev.timestampMs = nowEpochMs();
+        emitGraphEvent(ev);
+    }
+    {
+        std::lock_guard evLock(m_eventMutex);
+        m_eventSubscribers.erase(graphId);
+    }
     spdlog::info("Coordinator: destroyed graph '{}'", graphId);
 }
 
@@ -583,6 +620,8 @@ void Coordinator::activateGraph(const std::string& graphId,
     }
 
     mg.strategy = strategy;
+    ++mg.activationEpoch;
+    const uint64_t currentEpoch = mg.activationEpoch;
     mg.shmPrefix = makeCompactShmPrefix(graphId);
     mg.nextBridgeIndex = 0;
     mg.nextSliceSeq = 0;
@@ -679,7 +718,11 @@ void Coordinator::activateGraph(const std::string& graphId,
             }
         }
 
+        // Ensure background watchdog is running for out-of-process crash monitoring
+        ensureWatchdogStarted();
+
         // Spawn a ProcessSlice for each subgraph
+        const auto launchTime = std::chrono::steady_clock::now();
         for (size_t i = 0; i < mg.sliceResult.slices.size(); ++i) {
             const auto& slice = mg.sliceResult.slices[i];
             const std::string sliceKey = (i < mg.sliceResult.sliceKeys.size())
@@ -689,6 +732,7 @@ void Coordinator::activateGraph(const std::string& graphId,
 
             auto ps = std::make_shared<ProcessSlice>();
             ps->setSliceId(std::format("{}_{}", graphId, mg.nextSliceSeq++));
+            attachCrashWatcher(ps, graphId, currentEpoch, sliceKey);
             if (!ps->launch(m_hostBinaryPath, sliceJson, {}, /*enableControlPlane=*/true)) {
                 auto diag = ps->recentStderrSummary();
                 spdlog::error("  Failed to launch slice {} ('{}'): {}", i, sliceKey, diag);
@@ -701,11 +745,19 @@ void Coordinator::activateGraph(const std::string& graphId,
                     "Failed to launch process for slice {}", i));
             }
 
-            for (const auto& [nid, _] : slice.nodes()) {
+            // Re-apply session-only delta flags if configured while inactive
+            for (const auto& [nid, snode] : slice.nodes()) {
                 mg.nodeToSlice[nid] = i;
+                if (const auto* orig = mg.graph.findNode(nid); orig && orig->delta && nodeSupportsDelta(*orig)) {
+                    rps::host::HostCommand dcmd;
+                    dcmd.set_node_id(nid);
+                    dcmd.mutable_set_node_delta()->set_delta(true);
+                    (void)ps->sendRequest(std::move(dcmd), 3000);
+                }
             }
             mg.slicesByKey[sliceKey] = ps;
             mg.sliceJsonByKey[sliceKey] = std::move(sliceJson);
+            mg.sliceHealthByKey[sliceKey] = SliceHealthTracker{0, 0, launchTime};
             mg.slices.push_back(std::move(ps));
         }
 
@@ -720,15 +772,23 @@ void Coordinator::activateGraph(const std::string& graphId,
 void Coordinator::deactivateGraph(const std::string& graphId) {
     auto mutMtx = getMutationMutex(graphId);
     std::lock_guard mutLock(*mutMtx);
-    std::lock_guard lock(m_mutex);
-    auto& mg = findGraph(graphId);
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
 
-    if (mg.state != GraphState::Active) {
-        throw std::runtime_error("Graph is not active");
+        if (mg.state != GraphState::Active) {
+            throw std::runtime_error("Graph is not active");
+        }
+
+        // Tear down executor, slices, and shared memory rings
+        teardownManagedGraph(mg);
     }
-
-    // Tear down executor, slices, and shared memory rings
-    teardownManagedGraph(mg);
+    notifyWatchdogWake();
+    GraphHealthEvent ev;
+    ev.type = GraphHealthEventType::GraphDeactivated;
+    ev.graphId = graphId;
+    ev.timestampMs = nowEpochMs();
+    emitGraphEvent(ev);
     spdlog::info("Coordinator: graph '{}' deactivated", graphId);
 }
 
@@ -786,6 +846,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
     bool hasPublishedOutputLat = false;
     uint32_t publishedOutputLat = 0;
     std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> bridgeRingInfo; // shm -> {lat, ch}
+    std::unordered_map<std::string, uint32_t> sliceRestartCounts;
 
     {
         std::lock_guard lock(m_mutex);
@@ -797,6 +858,9 @@ GraphTelemetry Coordinator::getGraphTelemetry(
         slicesCopy = mg.slices;
         nodeToSliceCopy = mg.nodeToSlice;
         audioShmName = mg.audioShmName;
+        for (const auto& [sKey, tr] : mg.sliceHealthByKey) {
+            sliceRestartCounts[sKey] = tr.totalRestarts;
+        }
 
         if (mg.state == GraphState::Active && mg.audioRing) {
             uint32_t lat = 0;
@@ -831,7 +895,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
         return {};
     };
 
-    // Seed baseline own latencies and bypass states from graph definitions
+    // Seed baseline own latencies, bypass, and session-only delta states from graph definitions
     for (const auto& [nid, node] : graphCopy.nodes()) {
         uint32_t own = node.latencySamples;
         if (node.type == NodeType::Delay && node.delayConfig) {
@@ -841,6 +905,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
         telemetry.nodeSliceIndex[nid] = -1;
         telemetry.nodeBypassed[nid] = node.bypassed ||
             (node.type == NodeType::Gain && node.gainConfig && node.gainConfig->bypass);
+        telemetry.nodeDelta[nid] = node.delta && !telemetry.nodeBypassed[nid];
     }
 
     // Helper: inspect SliceResult bridges to build BridgeTelemetry & logical-endpoint maps
@@ -913,6 +978,12 @@ GraphTelemetry Coordinator::getGraphTelemetry(
         for (size_t i = 0; i < slicesCopy.size(); ++i) {
             auto& st = telemetry.slices[i];
             st.sliceIndex = static_cast<uint32_t>(i);
+            if (i < sliceResultCopy.sliceKeys.size()) {
+                if (auto rit = sliceRestartCounts.find(sliceResultCopy.sliceKeys[i]);
+                    rit != sliceRestartCounts.end()) {
+                    st.restartCount = rit->second;
+                }
+            }
             const auto& ps = slicesCopy[i];
             if (ps) {
                 st.sliceId = ps->sliceId();
@@ -958,6 +1029,7 @@ GraphTelemetry Coordinator::getGraphTelemetry(
                 telemetry.nodeOwnLatency[nm.node_id()] = nm.own_latency_samples();
                 telemetry.nodeCumulativeLatency[nm.node_id()] = nm.cumulative_latency_samples();
                 telemetry.nodeBypassed[nm.node_id()] = nm.bypassed();
+                telemetry.nodeDelta[nm.node_id()] = nm.delta();
                 if (const auto* gNode = graphCopy.findNode(nm.node_id());
                     gNode && gNode->type == NodeType::Output) {
                     maxOutputCum = std::max(maxOutputCum, nm.cumulative_latency_samples());
@@ -1303,6 +1375,7 @@ void Coordinator::swapActiveGraphWithMutationLock(const std::string& graphId, Gr
     }
 
     SlicingStrategy strategy = SlicingStrategy::Performance;
+    uint64_t currentEpoch = 0;
     std::string shmPrefix;
     std::string ioShmName;
     std::string hostBin;
@@ -1346,6 +1419,7 @@ void Coordinator::swapActiveGraphWithMutationLock(const std::string& graphId, Gr
         }
 
         strategy = mg.strategy;
+        currentEpoch = mg.activationEpoch;
         shmPrefix = mg.shmPrefix;
         ioShmName = mg.audioShmName;
         hostBin = m_hostBinaryPath;
@@ -1476,6 +1550,7 @@ void Coordinator::swapActiveGraphWithMutationLock(const std::string& graphId, Gr
 
             auto ps = std::make_shared<ProcessSlice>();
             ps->setSliceId(std::format("{}_{}", graphId, nextSliceSeq++));
+            attachCrashWatcher(ps, graphId, currentEpoch, key);
             if (!ps->launch(hostBin, launchJson, {}, /*enableControlPlane=*/true)) {
                 auto diag = ps->recentStderrSummary();
                 throw std::runtime_error(std::format(
@@ -1584,6 +1659,7 @@ void Coordinator::swapActiveGraphWithMutationLock(const std::string& graphId, Gr
             const auto& key = newSr.sliceKeys[i];
             auto ps = std::make_shared<ProcessSlice>();
             ps->setSliceId(std::format("{}_{}", graphId, nextSliceSeq++));
+            attachCrashWatcher(ps, graphId, currentEpoch, key);
             if (!ps->launch(hostBin, newSliceJsonByKey.at(key), {}, /*enableControlPlane=*/true)) {
                 auto diag = ps->recentStderrSummary();
                 throw std::runtime_error(std::format(
@@ -1689,6 +1765,14 @@ void Coordinator::swapActiveGraphWithMutationLock(const std::string& graphId, Gr
         mg.slicesByKey = std::move(nextSlicesByKey);
         mg.sliceJsonByKey = std::move(newSliceJsonByKey);
         mg.nodeToSlice = std::move(nextNodeToSlice);
+
+        const auto swapNow = std::chrono::steady_clock::now();
+        for (const auto& [k, _] : launchedSlices) {
+            mg.sliceHealthByKey[k] = SliceHealthTracker{0, 0, swapNow};
+        }
+        for (const auto& oldKey : removedSliceKeys) {
+            mg.sliceHealthByKey.erase(oldKey);
+        }
     }
 
     // Step 5: Gracefully terminate retired workers & unlink retired bridge SHMs off-lock
@@ -1726,6 +1810,7 @@ void Coordinator::setNodeBypass(const std::string& graphId,
 
         if (mg.state == GraphState::Inactive) {
             node->bypassed = bypassed;
+            if (bypassed) node->delta = false;
             if (node->type == NodeType::Gain && node->gainConfig) {
                 node->gainConfig->bypass = bypassed;
             }
@@ -1734,6 +1819,7 @@ void Coordinator::setNodeBypass(const std::string& graphId,
 
         if (mg.executor) {
             node->bypassed = bypassed;
+            if (bypassed) node->delta = false;
             if (node->type == NodeType::Gain && node->gainConfig) {
                 node->gainConfig->bypass = bypassed;
             }
@@ -1767,6 +1853,7 @@ void Coordinator::setNodeBypass(const std::string& graphId,
         auto& mg = it->second;
         if (auto* node = mg.graph.findNodeMut(nodeId)) {
             node->bypassed = bypassed;
+            if (bypassed) node->delta = false;
             if (node->type == NodeType::Gain && node->gainConfig) {
                 node->gainConfig->bypass = bypassed;
             }
@@ -1776,6 +1863,7 @@ void Coordinator::setNodeBypass(const std::string& graphId,
             const size_t idx = sit->second;
             if (auto* snode = mg.sliceResult.slices[idx].findNodeMut(nodeId)) {
                 snode->bypassed = bypassed;
+                if (bypassed) snode->delta = false;
                 if (snode->type == NodeType::Gain && snode->gainConfig) {
                     snode->gainConfig->bypass = bypassed;
                 }
@@ -1787,6 +1875,680 @@ void Coordinator::setNodeBypass(const std::string& graphId,
         }
     }
     spdlog::info("Coordinator: set node '{}' bypass={} in graph '{}'", nodeId, bypassed, graphId);
+}
+
+void Coordinator::setNodeDelta(const std::string& graphId,
+                                const std::string& nodeId,
+                                bool delta) {
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
+
+    std::shared_ptr<ProcessSlice> targetSlice;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        auto* node = mg.graph.findNodeMut(nodeId);
+        if (!node) {
+            throw std::invalid_argument(std::format("Node '{}' not found in graph '{}'", nodeId, graphId));
+        }
+        if (!nodeSupportsDelta(*node)) {
+            throw std::invalid_argument(std::format(
+                "Node '{}' ({}) does not support delta monitoring",
+                nodeId, nodeTypeToString(node->type)));
+        }
+
+        if (mg.state == GraphState::Inactive) {
+            node->delta = delta;
+            if (delta) node->bypassed = false;
+            return;
+        }
+
+        if (mg.executor) {
+            node->delta = delta;
+            if (delta) node->bypassed = false;
+            mg.executor->setNodeDelta(nodeId, delta);
+            return;
+        }
+
+        auto mapIt = mg.nodeToSlice.find(nodeId);
+        if (mapIt == mg.nodeToSlice.end() || mapIt->second >= mg.slices.size() || !mg.slices[mapIt->second]) {
+            throw std::runtime_error(std::format("Owning slice for node '{}' not found", nodeId));
+        }
+        targetSlice = mg.slices[mapIt->second];
+    }
+
+    // Out-of-process fast-path: lock-free RT atomic toggle on the owning worker slice
+    rps::host::HostCommand cmd;
+    cmd.set_node_id(nodeId);
+    cmd.mutable_set_node_delta()->set_delta(delta);
+    auto reply = targetSlice->sendRequest(std::move(cmd), 5000);
+    if (!reply || !reply->has_set_node_delta_result() || !reply->set_node_delta_result().success()) {
+        std::string err = (reply && reply->has_set_node_delta_result())
+            ? reply->set_node_delta_result().error()
+            : "worker did not respond to delta request";
+        throw std::runtime_error(std::format("SetNodeDelta failed: {}", err));
+    }
+
+    // Commit session-only delta state (and clear bypass if mutually excluded)
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it != m_graphs.end()) {
+        auto& mg = it->second;
+        bool clearedBypass = false;
+        if (auto* node = mg.graph.findNodeMut(nodeId)) {
+            node->delta = delta;
+            if (delta && node->bypassed) {
+                node->bypassed = false;
+                clearedBypass = true;
+            }
+        }
+        if (auto sit = mg.nodeToSlice.find(nodeId);
+            sit != mg.nodeToSlice.end() && sit->second < mg.sliceResult.slices.size()) {
+            const size_t idx = sit->second;
+            if (auto* snode = mg.sliceResult.slices[idx].findNodeMut(nodeId)) {
+                snode->delta = delta;
+                if (delta) snode->bypassed = false;
+            }
+            if (clearedBypass && idx < mg.sliceResult.sliceKeys.size()) {
+                mg.sliceJsonByKey[mg.sliceResult.sliceKeys[idx]] =
+                    GraphSerializer::toJson(mg.sliceResult.slices[idx]);
+            }
+        }
+    }
+    spdlog::info("Coordinator: set node '{}' delta={} in graph '{}'", nodeId, delta, graphId);
+}
+
+void Coordinator::setNodeDelay(const std::string& graphId,
+                                const std::string& nodeId,
+                                uint32_t delaySamples) {
+    if (delaySamples > kMaxDelaySamples) {
+        throw std::invalid_argument(std::format(
+            "Delay {} samples exceeds maximum allowed ({} samples)", delaySamples, kMaxDelaySamples));
+    }
+
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
+
+    Graph candidate;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        auto* node = mg.graph.findNodeMut(nodeId);
+        if (!node) {
+            throw std::invalid_argument(std::format("Node '{}' not found in graph '{}'", nodeId, graphId));
+        }
+        if (node->type != NodeType::Delay || !node->delayConfig || nodeId.starts_with("__pdc_")) {
+            throw std::invalid_argument(std::format(
+                "Node '{}' is not an editable user DelayNode", nodeId));
+        }
+
+        if (mg.state == GraphState::Inactive) {
+            node->delayConfig->delaySamples = delaySamples;
+            node->latencySamples = delaySamples;
+            spdlog::info("Coordinator: set DelayNode '{}' delay={} in inactive graph '{}'",
+                         nodeId, delaySamples, graphId);
+            return;
+        }
+        candidate = mg.graph;
+    }
+
+    auto* cNode = candidate.findNodeMut(nodeId);
+    if (!cNode || !cNode->delayConfig) {
+        throw std::invalid_argument(std::format(
+            "Node '{}' is not an editable user DelayNode", nodeId));
+    }
+    cNode->delayConfig->delaySamples = delaySamples;
+    cNode->latencySamples = delaySamples;
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
+    spdlog::info("Coordinator: live-updated DelayNode '{}' delay={} in active graph '{}'",
+                 nodeId, delaySamples, graphId);
+}
+
+void Coordinator::setNodeMixerGains(const std::string& graphId,
+                                     const std::string& nodeId,
+                                     const std::vector<float>& inputGains) {
+    if (inputGains.empty()) {
+        throw std::invalid_argument("Mixer inputGains cannot be empty");
+    }
+    for (float g : inputGains) {
+        if (!std::isfinite(g)) {
+            throw std::invalid_argument("Mixer inputGains must contain only finite values");
+        }
+    }
+
+    auto mutMtx = getMutationMutex(graphId);
+    std::lock_guard mutLock(*mutMtx);
+
+    Graph candidate;
+    {
+        std::lock_guard lock(m_mutex);
+        auto& mg = findGraph(graphId);
+        auto* node = mg.graph.findNodeMut(nodeId);
+        if (!node) {
+            throw std::invalid_argument(std::format("Node '{}' not found in graph '{}'", nodeId, graphId));
+        }
+        if (node->type != NodeType::Mixer || !node->mixerConfig) {
+            throw std::invalid_argument(std::format("Node '{}' is not a MixerNode", nodeId));
+        }
+        if (inputGains.size() != node->mixerConfig->numInputs) {
+            throw std::invalid_argument(std::format(
+                "MixerNode '{}' expects {} input gains, got {}",
+                nodeId, node->mixerConfig->numInputs, inputGains.size()));
+        }
+
+        if (mg.state == GraphState::Inactive) {
+            node->mixerConfig->inputGains = inputGains;
+            spdlog::info("Coordinator: set MixerNode '{}' gains ({} inputs) in inactive graph '{}'",
+                         nodeId, inputGains.size(), graphId);
+            return;
+        }
+        candidate = mg.graph;
+    }
+
+    auto* cNode = candidate.findNodeMut(nodeId);
+    if (!cNode || !cNode->mixerConfig) {
+        throw std::invalid_argument(std::format("Node '{}' is not a MixerNode", nodeId));
+    }
+    cNode->mixerConfig->inputGains = inputGains;
+    swapActiveGraphWithMutationLock(graphId, std::move(candidate));
+    spdlog::info("Coordinator: live-updated MixerNode '{}' gains ({} inputs) in active graph '{}'",
+                 nodeId, inputGains.size(), graphId);
+}
+
+// ---------------------------------------------------------------------------
+// Slice health monitoring, event subscription, and crash recovery
+// ---------------------------------------------------------------------------
+
+void Coordinator::setSliceRecoveryPolicy(const std::string& graphId,
+                                         const SliceRecoveryPolicy& policy) {
+    std::lock_guard lock(m_mutex);
+    auto& mg = findGraph(graphId);
+    mg.recoveryPolicy = policy;
+    if (mg.recoveryPolicy.maxRestarts == 0) {
+        mg.recoveryPolicy.maxRestarts = 3;
+    }
+    if (mg.recoveryPolicy.initialBackoffMs == 0) {
+        mg.recoveryPolicy.initialBackoffMs = 250;
+    }
+    if (mg.recoveryPolicy.maxBackoffMs < mg.recoveryPolicy.initialBackoffMs) {
+        mg.recoveryPolicy.maxBackoffMs = mg.recoveryPolicy.initialBackoffMs;
+    }
+}
+
+SliceRecoveryPolicy Coordinator::getSliceRecoveryPolicy(const std::string& graphId) const {
+    std::lock_guard lock(m_mutex);
+    return findGraph(graphId).recoveryPolicy;
+}
+
+uint64_t Coordinator::subscribeGraphEvents(const std::string& graphId, GraphEventCallback cb) {
+    {
+        std::lock_guard lock(m_mutex);
+        (void)findGraph(graphId); // Throws if graphId does not exist
+    }
+    std::lock_guard evLock(m_eventMutex);
+    const uint64_t id = m_nextEventSubId++;
+    m_eventSubscribers[graphId].emplace(id, std::move(cb));
+    return id;
+}
+
+void Coordinator::unsubscribeGraphEvents(const std::string& graphId, uint64_t subscriptionId) {
+    std::lock_guard evLock(m_eventMutex);
+    auto it = m_eventSubscribers.find(graphId);
+    if (it != m_eventSubscribers.end()) {
+        it->second.erase(subscriptionId);
+        if (it->second.empty()) {
+            m_eventSubscribers.erase(it);
+        }
+    }
+}
+
+void Coordinator::cacheNodePluginState(const std::string& graphId,
+                                       const std::string& nodeId,
+                                       std::string stateData) {
+    std::lock_guard lock(m_mutex);
+    auto it = m_graphs.find(graphId);
+    if (it == m_graphs.end()) return;
+    if (stateData.empty()) {
+        it->second.cachedPluginStates.erase(nodeId);
+    } else {
+        it->second.cachedPluginStates[nodeId] = std::move(stateData);
+    }
+}
+
+void Coordinator::emitGraphEvent(const GraphHealthEvent& event) {
+    std::vector<GraphEventCallback> callbacks;
+    {
+        std::lock_guard evLock(m_eventMutex);
+        auto it = m_eventSubscribers.find(event.graphId);
+        if (it == m_eventSubscribers.end()) return;
+        callbacks.reserve(it->second.size());
+        for (const auto& [_, cb] : it->second) {
+            if (cb) callbacks.push_back(cb);
+        }
+    }
+    for (const auto& cb : callbacks) {
+        try {
+            cb(event);
+        } catch (const std::exception& e) {
+            spdlog::warn("Coordinator: graph event subscriber threw: {}", e.what());
+        }
+    }
+}
+
+void Coordinator::notifyWatchdogWake() {
+    {
+        std::lock_guard lk(m_watchdogMutex);
+        ++m_watchdogWakeEpoch;
+    }
+    m_watchdogCv.notify_all();
+}
+
+void Coordinator::ensureWatchdogStarted() {
+    std::lock_guard lk(m_watchdogMutex);
+    if (!m_watchdogStarted && !m_watchdogStop) {
+        m_watchdogStarted = true;
+        m_watchdogThread = std::thread([this]() { watchdogLoop(); });
+    }
+}
+
+void Coordinator::attachCrashWatcher(const std::shared_ptr<ProcessSlice>& ps,
+                                     const std::string& graphId,
+                                     uint64_t activationEpoch,
+                                     const std::string& sliceKey) {
+    if (!ps) return;
+    std::weak_ptr<ProcessSlice> weakPs = ps;
+    ps->setUnexpectedExitCallback(
+        [this, graphId, activationEpoch, sliceKey, weakPs](
+            const std::string& sliceId, int exitCode, const std::string& stderrSummary) {
+            PendingCrash crash;
+            crash.graphId = graphId;
+            crash.activationEpoch = activationEpoch;
+            crash.sliceKey = sliceKey;
+            crash.sliceId = sliceId;
+            crash.crashedSlice = weakPs;
+            crash.exitCode = exitCode;
+            crash.stderrSummary = stderrSummary;
+            enqueueSliceCrash(std::move(crash));
+        });
+}
+
+void Coordinator::enqueueSliceCrash(PendingCrash crash) {
+    {
+        std::lock_guard lk(m_watchdogMutex);
+        if (m_watchdogStop) return;
+        m_pendingCrashes.push_back(std::move(crash));
+    }
+    m_watchdogCv.notify_all();
+}
+
+bool Coordinator::tryRelaunchSlice(const std::string& graphId,
+                                   uint64_t expectedEpoch,
+                                   const std::string& sliceKey,
+                                   const std::shared_ptr<ProcessSlice>& expectedOldSlice,
+                                   bool isAutoRestart,
+                                   RestartSliceResult& outResult,
+                                   std::string& outError) {
+    std::shared_ptr<std::mutex> mutMtx;
+    try {
+        mutMtx = getMutationMutex(graphId);
+    } catch (const std::exception& e) {
+        outError = e.what();
+        return false;
+    }
+
+    std::lock_guard mutLock(*mutMtx);
+
+    std::string sliceJson;
+    std::string sliceId;
+    std::string hostBin;
+    uint32_t sliceIndex = 0;
+    uint64_t actualEpoch = 0;
+    std::shared_ptr<ProcessSlice> oldSlice;
+    std::vector<std::pair<std::string, std::string>> statesToRestore;
+    std::vector<std::string> deltaNodesToRestore;
+
+    {
+        std::lock_guard lock(m_mutex);
+        auto git = m_graphs.find(graphId);
+        if (git == m_graphs.end() || git->second.state != GraphState::Active) {
+            outError = "Graph is no longer active";
+            return false;
+        }
+        auto& mg = git->second;
+        if (expectedEpoch != 0 && mg.activationEpoch != expectedEpoch) {
+            outError = "Graph activation epoch changed";
+            return false;
+        }
+        auto sit = mg.slicesByKey.find(sliceKey);
+        if (sit == mg.slicesByKey.end() || !sit->second) {
+            outError = std::format("Slice '{}' no longer exists in graph", sliceKey);
+            return false;
+        }
+        if (expectedOldSlice && sit->second != expectedOldSlice) {
+            outError = "Slice was already replaced";
+            return false;
+        }
+        auto jit = mg.sliceJsonByKey.find(sliceKey);
+        if (jit == mg.sliceJsonByKey.end()) {
+            outError = std::format("Serialized snapshot missing for slice '{}'", sliceKey);
+            return false;
+        }
+
+        oldSlice = sit->second;
+        sliceId = oldSlice->sliceId();
+        sliceJson = jit->second;
+        hostBin = m_hostBinaryPath;
+        actualEpoch = mg.activationEpoch;
+
+        bool foundIdx = false;
+        for (size_t i = 0; i < mg.sliceResult.sliceKeys.size(); ++i) {
+            if (mg.sliceResult.sliceKeys[i] == sliceKey) {
+                sliceIndex = static_cast<uint32_t>(i);
+                foundIdx = true;
+                break;
+            }
+        }
+        if (!foundIdx || sliceIndex >= mg.slices.size()) {
+            outError = std::format("Slice index missing for key '{}'", sliceKey);
+            return false;
+        }
+
+        for (const auto& [nid, _] : mg.sliceResult.slices[sliceIndex].nodes()) {
+            const auto* gNode = mg.graph.findNode(nid);
+            if (!gNode) continue;
+            if (gNode->type == NodeType::Plugin) {
+                if (auto cit = mg.cachedPluginStates.find(nid);
+                    cit != mg.cachedPluginStates.end() && !cit->second.empty()) {
+                    statesToRestore.emplace_back(nid, cit->second);
+                }
+                if (gNode->delta && !gNode->bypassed && nodeSupportsDelta(*gNode)) {
+                    deltaNodesToRestore.push_back(nid);
+                }
+            }
+        }
+    }
+
+    // Terminate old slice BEFORE launching replacement so SPSC shared memory ring
+    // endpoints are never concurrently held by two processes.
+    if (oldSlice) {
+        oldSlice->terminate();
+    }
+
+    auto newSlice = std::make_shared<ProcessSlice>();
+    newSlice->setSliceId(sliceId);
+    attachCrashWatcher(newSlice, graphId, actualEpoch, sliceKey);
+    if (!newSlice->launch(hostBin, sliceJson, {}, /*enableControlPlane=*/true)) {
+        auto diag = newSlice->recentStderrSummary();
+        outError = diag.empty()
+            ? std::format("Failed to relaunch slice '{}'", sliceId)
+            : std::format("Failed to relaunch slice '{}': {}", sliceId, diag);
+        return false;
+    }
+
+    // Restore cached plugin state blobs
+    uint32_t restoredStates = 0;
+    for (const auto& [nid, blob] : statesToRestore) {
+        rps::host::HostCommand scmd;
+        scmd.set_node_id(nid);
+        scmd.mutable_set_state()->set_state_data(blob);
+        auto reply = newSlice->sendRequest(std::move(scmd), 5000);
+        if (reply && reply->has_set_state_result() && reply->set_state_result().success()) {
+            ++restoredStates;
+        } else {
+            spdlog::warn("Coordinator: failed to restore cached state for node '{}' on restarted slice '{}'",
+                         nid, sliceId);
+        }
+    }
+
+    // Re-apply session-only delta toggles (not persisted in sliceJson)
+    for (const auto& nid : deltaNodesToRestore) {
+        rps::host::HostCommand dcmd;
+        dcmd.set_node_id(nid);
+        dcmd.mutable_set_node_delta()->set_delta(true);
+        (void)newSlice->sendRequest(std::move(dcmd), 3000);
+    }
+
+    const int64_t newPid = newSlice->pid();
+    {
+        std::lock_guard lock(m_mutex);
+        auto git = m_graphs.find(graphId);
+        if (git == m_graphs.end() ||
+            git->second.state != GraphState::Active ||
+            git->second.activationEpoch != actualEpoch ||
+            sliceIndex >= git->second.slices.size()) {
+            newSlice->terminate();
+            outError = "Graph deactivated during slice restart";
+            return false;
+        }
+        auto& mg = git->second;
+        mg.slices[sliceIndex] = newSlice;
+        mg.slicesByKey[sliceKey] = newSlice;
+        auto& tracker = mg.sliceHealthByKey[sliceKey];
+        ++tracker.totalRestarts;
+        if (isAutoRestart) {
+            ++tracker.consecutiveRestarts;
+        } else {
+            tracker.consecutiveRestarts = 0;
+        }
+        tracker.lastLaunchTime = std::chrono::steady_clock::now();
+    }
+
+    outResult.newPid = newPid;
+    outResult.restoredPluginStates = restoredStates;
+
+    GraphHealthEvent ev;
+    ev.type = GraphHealthEventType::SliceRestarted;
+    ev.graphId = graphId;
+    ev.timestampMs = nowEpochMs();
+    ev.sliceId = sliceId;
+    ev.sliceIndex = sliceIndex;
+    ev.newPid = newPid;
+    ev.restoredPluginStates = restoredStates;
+    emitGraphEvent(ev);
+
+    spdlog::info("Coordinator: restarted slice '{}' (idx={}, new_pid={}, restored_states={}, auto={})",
+                 sliceId, sliceIndex, newPid, restoredStates, isAutoRestart);
+    return true;
+}
+
+RestartSliceResult Coordinator::restartSlice(const std::string& graphId,
+                                             const std::string& sliceId) {
+    std::string matchedKey;
+    uint64_t epoch = 0;
+    {
+        std::lock_guard lock(m_mutex);
+        const auto& mg = findGraph(graphId);
+        if (mg.state != GraphState::Active) {
+            throw std::runtime_error("Cannot restart slice on an inactive graph");
+        }
+        if (mg.slices.empty()) {
+            throw std::runtime_error("Graph is running in-process without worker slices");
+        }
+        epoch = mg.activationEpoch;
+        for (size_t i = 0; i < mg.slices.size() && i < mg.sliceResult.sliceKeys.size(); ++i) {
+            const auto& ps = mg.slices[i];
+            const auto& key = mg.sliceResult.sliceKeys[i];
+            if ((ps && ps->sliceId() == sliceId) || key == sliceId) {
+                matchedKey = key;
+                break;
+            }
+        }
+    }
+
+    if (matchedKey.empty()) {
+        throw std::invalid_argument(std::format(
+            "Slice '{}' not found in graph '{}'", sliceId, graphId));
+    }
+
+    RestartSliceResult res;
+    std::string err;
+    if (!tryRelaunchSlice(graphId, epoch, matchedKey, nullptr, /*isAutoRestart=*/false, res, err)) {
+        throw std::runtime_error(err.empty() ? "Slice restart failed" : err);
+    }
+    return res;
+}
+
+void Coordinator::watchdogLoop() {
+    while (true) {
+        PendingCrash crash;
+        {
+            std::unique_lock lk(m_watchdogMutex);
+            m_watchdogCv.wait(lk, [this]() {
+                return m_watchdogStop || !m_pendingCrashes.empty();
+            });
+            if (m_watchdogStop) return;
+            crash = std::move(m_pendingCrashes.front());
+            m_pendingCrashes.pop_front();
+        }
+
+        auto crashedPtr = crash.crashedSlice.lock();
+        if (!crashedPtr) continue;
+
+        SliceRecoveryPolicy policy;
+        uint32_t sliceIndex = 0;
+        uint32_t consecutiveRestarts = 0;
+        std::vector<std::string> affectedNodes;
+        bool stillMatches = false;
+
+        {
+            std::lock_guard lock(m_mutex);
+            auto git = m_graphs.find(crash.graphId);
+            if (git != m_graphs.end() &&
+                git->second.state == GraphState::Active &&
+                git->second.activationEpoch == crash.activationEpoch) {
+                auto& mg = git->second;
+                auto sit = mg.slicesByKey.find(crash.sliceKey);
+                if (sit != mg.slicesByKey.end() && sit->second == crashedPtr) {
+                    stillMatches = true;
+                    policy = mg.recoveryPolicy;
+                    for (size_t i = 0; i < mg.sliceResult.sliceKeys.size(); ++i) {
+                        if (mg.sliceResult.sliceKeys[i] == crash.sliceKey) {
+                            sliceIndex = static_cast<uint32_t>(i);
+                            for (const auto& [nid, _] : mg.sliceResult.slices[i].nodes()) {
+                                if (mg.graph.findNode(nid)) {
+                                    affectedNodes.push_back(nid);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    std::sort(affectedNodes.begin(), affectedNodes.end());
+
+                    auto& tracker = mg.sliceHealthByKey[crash.sliceKey];
+                    const auto now = std::chrono::steady_clock::now();
+                    if (tracker.lastLaunchTime.time_since_epoch().count() > 0) {
+                        const auto uptimeSec = std::chrono::duration_cast<std::chrono::seconds>(
+                            now - tracker.lastLaunchTime).count();
+                        if (uptimeSec >= static_cast<int64_t>(policy.healthyResetSeconds)) {
+                            tracker.consecutiveRestarts = 0;
+                        }
+                    }
+                    consecutiveRestarts = tracker.consecutiveRestarts;
+                }
+            }
+        }
+
+        if (!stillMatches) continue;
+
+        // 1. Always emit SliceCrashed event
+        {
+            GraphHealthEvent ev;
+            ev.type = GraphHealthEventType::SliceCrashed;
+            ev.graphId = crash.graphId;
+            ev.timestampMs = nowEpochMs();
+            ev.sliceId = crash.sliceId;
+            ev.sliceIndex = sliceIndex;
+            ev.exitCode = crash.exitCode;
+            ev.stderrSummary = crash.stderrSummary;
+            ev.affectedNodeIds = affectedNodes;
+            emitGraphEvent(ev);
+        }
+
+        // 2. If auto-restart is not enabled, stop here (manual RestartGraphSlice remains available)
+        if (!policy.autoRestartOnCrash) {
+            continue;
+        }
+
+        // 3. Auto-restart loop with exponential backoff up to policy.maxRestarts
+        while (true) {
+            if (consecutiveRestarts >= policy.maxRestarts) {
+                GraphHealthEvent ev;
+                ev.type = GraphHealthEventType::SliceFailedPermanently;
+                ev.graphId = crash.graphId;
+                ev.timestampMs = nowEpochMs();
+                ev.sliceId = crash.sliceId;
+                ev.sliceIndex = sliceIndex;
+                ev.reason = std::format(
+                    "Exceeded maximum consecutive restart attempts ({}/{})",
+                    consecutiveRestarts, policy.maxRestarts);
+                emitGraphEvent(ev);
+                spdlog::error("Coordinator: slice '{}' in graph '{}' failed permanently ({})",
+                              crash.sliceId, crash.graphId, ev.reason);
+                break;
+            }
+
+            const uint32_t attempt = consecutiveRestarts + 1;
+            const uint32_t shift = std::min(consecutiveRestarts, 10u);
+            const uint32_t backoffMs = std::min(
+                policy.maxBackoffMs,
+                static_cast<uint32_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(policy.initialBackoffMs) << shift,
+                    policy.maxBackoffMs)));
+
+            {
+                GraphHealthEvent ev;
+                ev.type = GraphHealthEventType::SliceRestarting;
+                ev.graphId = crash.graphId;
+                ev.timestampMs = nowEpochMs();
+                ev.sliceId = crash.sliceId;
+                ev.sliceIndex = sliceIndex;
+                ev.attempt = attempt;
+                ev.maxAttempts = policy.maxRestarts;
+                ev.backoffMs = backoffMs;
+                emitGraphEvent(ev);
+            }
+
+            // Interruptible backoff wait
+            {
+                std::unique_lock lk(m_watchdogMutex);
+                const uint64_t wakeEpoch = m_watchdogWakeEpoch;
+                m_watchdogCv.wait_for(lk, std::chrono::milliseconds(backoffMs), [this, wakeEpoch]() {
+                    return m_watchdogStop || m_watchdogWakeEpoch != wakeEpoch;
+                });
+                if (m_watchdogStop) return;
+            }
+
+            RestartSliceResult res;
+            std::string err;
+            if (tryRelaunchSlice(crash.graphId, crash.activationEpoch, crash.sliceKey,
+                                 crashedPtr, /*isAutoRestart=*/true, res, err)) {
+                break; // Successfully restarted!
+            }
+
+            // Verify whether graph was deactivated or slice was already replaced
+            bool graphStillMatches = false;
+            {
+                std::lock_guard lock(m_mutex);
+                auto git = m_graphs.find(crash.graphId);
+                if (git != m_graphs.end() &&
+                    git->second.state == GraphState::Active &&
+                    git->second.activationEpoch == crash.activationEpoch) {
+                    auto sit = git->second.slicesByKey.find(crash.sliceKey);
+                    if (sit != git->second.slicesByKey.end() && sit->second == crashedPtr) {
+                        graphStillMatches = true;
+                        auto& tracker = git->second.sliceHealthByKey[crash.sliceKey];
+                        ++tracker.consecutiveRestarts;
+                        consecutiveRestarts = tracker.consecutiveRestarts;
+                    }
+                }
+            }
+            if (!graphStillMatches) {
+                break; // Deactivated or superseded by live swap / manual restart
+            }
+            spdlog::warn("Coordinator: auto-restart attempt {}/{} failed for slice '{}': {}",
+                         attempt, policy.maxRestarts, crash.sliceId, err);
+        }
+    }
 }
 
 } // namespace rps::coordinator

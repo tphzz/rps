@@ -6,10 +6,15 @@
 #include <rps/coordinator/ProcessSlice.hpp>
 #include <rps/audio/SharedAudioRing.hpp>
 
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +50,7 @@ struct SliceTelemetry {
     int64_t                  pid = 0;
     std::vector<std::string> nodeIds;     ///< Logical nodes owned by this slice
     std::string              recentStderr;
+    uint32_t                 restartCount = 0;
 };
 
 struct BridgeTelemetry {
@@ -88,11 +94,56 @@ struct GraphTelemetry {
     std::unordered_map<std::string, uint32_t> nodeCumulativeLatency;
     std::unordered_map<std::string, int32_t>  nodeSliceIndex;
     std::unordered_map<std::string, bool>     nodeBypassed;
+    std::unordered_map<std::string, bool>     nodeDelta;
     std::unordered_map<std::string, EdgeTelemetry> edgeTelemetry;
 
     std::vector<SliceTelemetry>   slices;
     std::vector<BridgeTelemetry>  bridges;
     std::vector<PdcNodeTelemetry> pdcNodes;
+};
+
+// ---------------------------------------------------------------------------
+// Slice health monitoring & crash recovery policy
+// ---------------------------------------------------------------------------
+
+struct SliceRecoveryPolicy {
+    bool     autoRestartOnCrash = false;  ///< Opt-in auto-restart (default false)
+    uint32_t maxRestarts = 3;             ///< Max consecutive crash restarts before failing permanently
+    uint32_t initialBackoffMs = 250;      ///< Initial exponential backoff delay in ms
+    uint32_t maxBackoffMs = 5000;         ///< Maximum exponential backoff delay in ms
+    uint32_t healthyResetSeconds = 30;    ///< Healthy uptime after which consecutive restart count resets
+};
+
+enum class GraphHealthEventType : uint8_t {
+    SliceCrashed,
+    SliceRestarting,
+    SliceRestarted,
+    SliceFailedPermanently,
+    GraphDeactivated,
+};
+
+struct GraphHealthEvent {
+    GraphHealthEventType     type = GraphHealthEventType::SliceCrashed;
+    std::string              graphId;
+    int64_t                  timestampMs = 0;
+    std::string              sliceId;
+    uint32_t                 sliceIndex = 0;
+    int32_t                  exitCode = 0;
+    std::string              stderrSummary;
+    std::vector<std::string> affectedNodeIds;
+    uint32_t                 attempt = 0;
+    uint32_t                 maxAttempts = 0;
+    uint32_t                 backoffMs = 0;
+    int64_t                  newPid = 0;
+    uint32_t                 restoredPluginStates = 0;
+    std::string              reason;
+};
+
+using GraphEventCallback = std::function<void(const GraphHealthEvent&)>;
+
+struct RestartSliceResult {
+    int64_t  newPid = 0;
+    uint32_t restoredPluginStates = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -272,12 +323,67 @@ public:
     /// without rebuilding or swapping the graph.
     void setNodeBypass(const std::string& graphId, const std::string& nodeId, bool bypassed);
 
+    /// Toggle session-only Delta (wet minus latency-compensated dry) monitoring for a PluginNode.
+    /// Mutually exclusive with bypass. On active graphs, routes a lock-free SetNodeDeltaCommand
+    /// directly to the owning slice without rebuilding or swapping the graph.
+    void setNodeDelta(const std::string& graphId, const std::string& nodeId, bool delta);
+
+    /// Update a user DelayNode's delay in samples (inactive or live active with automatic PDC
+    /// recomputation across the active graph). Rejects synthetic __pdc_* nodes.
+    void setNodeDelay(const std::string& graphId, const std::string& nodeId, uint32_t delaySamples);
+
+    /// Update a MixerNode's per-input linear gain weights (inactive or live active).
+    void setNodeMixerGains(const std::string& graphId,
+                           const std::string& nodeId,
+                           const std::vector<float>& inputGains);
+
+    // -- Slice health monitoring & crash recovery --
+
+    /// Configure crash recovery policy for a graph (effective before or during active state).
+    void setSliceRecoveryPolicy(const std::string& graphId, const SliceRecoveryPolicy& policy);
+
+    /// Query the current slice recovery policy for a graph.
+    SliceRecoveryPolicy getSliceRecoveryPolicy(const std::string& graphId) const;
+
+    /// Subscribe to graph health / slice lifecycle events. Returns a subscription ID.
+    uint64_t subscribeGraphEvents(const std::string& graphId, GraphEventCallback cb);
+
+    /// Unsubscribe from graph health events.
+    void unsubscribeGraphEvents(const std::string& graphId, uint64_t subscriptionId);
+
+    /// Cache a plugin node's raw state blob in memory so slice restarts can automatically restore it.
+    void cacheNodePluginState(const std::string& graphId,
+                              const std::string& nodeId,
+                              std::string stateData);
+
+    /// Manually restart a specific worker slice (crashed or running), restoring cached plugin states
+    /// and live bypass/delta toggles.
+    RestartSliceResult restartSlice(const std::string& graphId, const std::string& sliceId);
+
 private:
+    struct SliceHealthTracker {
+        uint32_t totalRestarts = 0;
+        uint32_t consecutiveRestarts = 0;
+        std::chrono::steady_clock::time_point lastLaunchTime{};
+    };
+
+    struct PendingCrash {
+        std::string graphId;
+        uint64_t activationEpoch = 0;
+        std::string sliceKey;
+        std::string sliceId;
+        std::weak_ptr<ProcessSlice> crashedSlice;
+        int exitCode = 0;
+        std::string stderrSummary;
+    };
+
     struct ManagedGraph {
         Graph                       graph;
         std::string                 name;              ///< User-assigned name
         GraphState                  state = GraphState::Inactive;
         SlicingStrategy             strategy = SlicingStrategy::Performance;
+        SliceRecoveryPolicy         recoveryPolicy;    ///< Crash recovery policy
+        uint64_t                    activationEpoch = 0; ///< Monotonic epoch incremented on activate/teardown
         PluginProcessCallback       pluginCallback;    ///< Retained for live in-process swaps
         std::shared_ptr<std::mutex> mutationMutex;     ///< Serializes live topology mutations per graph
         std::unique_ptr<GraphExecutor> executor;       // In-process executor (pure-DSP / callback tests)
@@ -290,6 +396,8 @@ private:
         std::vector<std::shared_ptr<ProcessSlice>> slices;       // Child rps-pluginhost processes
         std::unordered_map<std::string, std::shared_ptr<ProcessSlice>> slicesByKey;
         std::unordered_map<std::string, std::string> sliceJsonByKey;
+        std::unordered_map<std::string, SliceHealthTracker> sliceHealthByKey;
+        std::unordered_map<std::string, std::string> cachedPluginStates; // nodeId -> raw state bytes
         std::unordered_map<std::string, size_t> nodeToSlice;     // nodeId -> index into slices
         std::unordered_map<std::string, std::unique_ptr<rps::audio::SharedAudioRing>> bridgeRingsByName;
     };
@@ -300,10 +408,41 @@ private:
     ManagedGraph& findGraph(const std::string& graphId);
     const ManagedGraph& findGraph(const std::string& graphId) const;
 
+    void ensureWatchdogStarted();
+    void attachCrashWatcher(const std::shared_ptr<ProcessSlice>& ps,
+                            const std::string& graphId,
+                            uint64_t activationEpoch,
+                            const std::string& sliceKey);
+    void enqueueSliceCrash(PendingCrash crash);
+    void watchdogLoop();
+    void emitGraphEvent(const GraphHealthEvent& event);
+    void notifyWatchdogWake();
+    bool tryRelaunchSlice(const std::string& graphId,
+                          uint64_t expectedEpoch,
+                          const std::string& sliceKey,
+                          const std::shared_ptr<ProcessSlice>& expectedOldSlice,
+                          bool isAutoRestart,
+                          RestartSliceResult& outResult,
+                          std::string& outError);
+
     mutable std::mutex m_mutex;
     std::unordered_map<std::string, ManagedGraph> m_graphs;
     uint32_t m_nextGraphId = 0;
     std::string m_hostBinaryPath;
+
+    // Event subscribers (separate lock to avoid deadlocks if callbacks inspect Coordinator)
+    mutable std::mutex m_eventMutex;
+    std::unordered_map<std::string, std::unordered_map<uint64_t, GraphEventCallback>> m_eventSubscribers;
+    uint64_t m_nextEventSubId = 1;
+
+    // Background slice health watchdog
+    std::mutex m_watchdogMutex;
+    std::condition_variable m_watchdogCv;
+    std::deque<PendingCrash> m_pendingCrashes;
+    uint64_t m_watchdogWakeEpoch = 0;
+    bool m_watchdogStop = false;
+    bool m_watchdogStarted = false;
+    std::thread m_watchdogThread;
 };
 
 } // namespace rps::coordinator

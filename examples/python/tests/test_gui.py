@@ -377,6 +377,9 @@ class TestGraphSceneAndMainWindow(unittest.TestCase):
         self.assertEqual(win.graph_tab.inspector.stack.currentWidget(), win.graph_tab.inspector.page_gain)
 
         win.graph_tab.inspector.inspect_node(graph.node_map()["mix"])
+        self.assertEqual(win.graph_tab.inspector.stack.currentWidget(), win.graph_tab.inspector.page_mixer)
+
+        win.graph_tab.inspector.inspect_node(graph.node_map()["in"])
         self.assertEqual(win.graph_tab.inspector.stack.currentWidget(), win.graph_tab.inspector.page_generic)
 
         win.graph_tab.inspector.inspect_edge(graph.edge_map()["e4"])
@@ -1707,6 +1710,365 @@ class TestLiveGrpcTelemetryE2E(unittest.TestCase):
             self.assertAlmostEqual(last2[20 * ch], 0.0, places=3)
 
             client.destroy_graph(gid)
+
+    def test_inspector_delta_delay_mixer_slice_and_quick_chain_dialog(self) -> None:
+        from rps_client_gui.graph.dialogs import QuickChainDialog
+        from rps_client_gui.models import (
+            EdgeModel,
+            GraphDetailModel,
+            NodeModel,
+            PluginEntry,
+            SliceModel,
+        )
+        from rps_client_gui.widgets.inspector_dock import InspectorWidget
+
+        detail = GraphDetailModel(
+            graph_id="graph_99",
+            name="Inspector Suite",
+            state="active",
+            strategy="default",
+            sample_rate=48000,
+            block_size=128,
+            nodes=[
+                NodeModel(
+                    node_id="plug_0",
+                    node_type="plugin",
+                    plugin_path="fake.vst3",
+                    plugin_format="vst3",
+                    plugin_name="FakeComp",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=1,
+                    output_port_count=1,
+                    latency_samples=32,
+                    slice_index=0,
+                ),
+                NodeModel(
+                    node_id="dly_0",
+                    node_type="delay",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=1,
+                    output_port_count=1,
+                    latency_samples=16,
+                    delay_samples=16,
+                    slice_index=0,
+                ),
+                NodeModel(
+                    node_id="mix_0",
+                    node_type="mixer",
+                    input_channels=2,
+                    output_channels=2,
+                    input_port_count=3,
+                    output_port_count=1,
+                    mixer_input_gains=[1.0, 0.5, 0.25],
+                    slice_index=0,
+                ),
+            ],
+            edges=[
+                EdgeModel("e0", "plug_0", 0, "mix_0", 0),
+                EdgeModel("e1", "dly_0", 0, "mix_0", 1),
+            ],
+            slices=[
+                SliceModel(
+                    slice_index=0,
+                    slice_id="graph_99_0",
+                    state="running",
+                    pid=4321,
+                    node_ids=["plug_0", "dly_0", "mix_0"],
+                    recent_stderr="",
+                    restart_count=2,
+                )
+            ],
+        )
+
+        # 1. Canvas visual sync for Delta vs Bypass
+        scene = GraphScene()
+        scene.load_graph(detail, reset_positions=True)
+        p_item = scene.node_items["plug_0"]
+        scene.set_node_delta_visual("plug_0", True)
+        self.assertTrue(p_item.model.delta)
+        self.assertFalse(p_item.model.bypassed)
+        self.assertIn("[Δ]", p_item._subtitle_text())
+        scene.set_node_bypass_visual("plug_0", True)
+        self.assertTrue(p_item.model.bypassed)
+        self.assertFalse(p_item.model.delta)
+        self.assertIn("[BYPASSED]", p_item._subtitle_text())
+
+        # 2. Inspector controls: Delta, Delay, Synthetic PDC, Mixer, Slice Restart
+        insp = InspectorWidget()
+        insp.set_graph(detail)
+
+        delta_events: list[tuple[str, bool]] = []
+        delay_events: list[tuple[str, int]] = []
+        mixer_events: list[tuple[str, list[float]]] = []
+        restart_events: list[str] = []
+        insp.node_delta_toggled.connect(lambda nid, d: delta_events.append((nid, d)))
+        insp.delay_changed.connect(lambda nid, smp: delay_events.append((nid, smp)))
+        insp.mixer_gains_changed.connect(lambda nid, gs: mixer_events.append((nid, gs)))
+        insp.restart_slice_clicked.connect(lambda sid: restart_events.append(sid))
+
+        insp.inspect_node(detail.node_map()["plug_0"])
+        self.assertIs(insp.stack.currentWidget(), insp.page_plugin)
+        self.assertFalse(insp.p_delta_btn.isHidden())
+        insp.p_delta_btn.setChecked(True)
+        self.assertEqual(delta_events[-1], ("plug_0", True))
+        self.assertFalse(insp.p_bypass_btn.isChecked())
+        insp.set_node_bypass_ui("plug_0", True)
+        self.assertFalse(insp.p_delta_btn.isChecked())
+        insp.set_node_delta_ui("plug_0", True)
+        self.assertTrue(insp.p_delta_btn.isChecked())
+        self.assertFalse(insp.p_bypass_btn.isChecked())
+
+        insp.inspect_node(detail.node_map()["dly_0"])
+        self.assertIs(insp.stack.currentWidget(), insp.page_delay)
+        insp.dl_spin.setValue(48)
+        self.assertIn("1.00 ms", insp.dl_ms_lbl.text())
+        insp.dl_apply_btn.click()
+        self.assertEqual(delay_events, [("dly_0", 48)])
+
+        pdc_node = NodeModel(
+            node_id="__pdc_0",
+            node_type="delay",
+            input_channels=2,
+            output_channels=2,
+            input_port_count=1,
+            output_port_count=1,
+            delay_samples=16,
+            is_pdc_node=True,
+        )
+        insp.inspect_node(pdc_node)
+        self.assertIs(insp.stack.currentWidget(), insp.page_generic)
+
+        insp.inspect_node(detail.node_map()["mix_0"])
+        self.assertIs(insp.stack.currentWidget(), insp.page_mixer)
+        self.assertEqual(len(insp._mixer_rows), 3)
+        insp._mixer_rows[1][1].setValue(0.75)
+        self.assertEqual(mixer_events[-1][0], "mix_0")
+        self.assertAlmostEqual(mixer_events[-1][1][1], 0.75, places=3)
+        insp.mx_reset_btn.click()
+        self.assertEqual(mixer_events[-1], ("mix_0", [1.0, 1.0, 1.0]))
+
+        insp.inspect_slice(detail.slices[0])
+        self.assertIs(insp.stack.currentWidget(), insp.page_slice)
+        self.assertEqual(insp.s_restarts_lbl.text(), "2")
+        self.assertTrue(insp.s_restart_btn.isEnabled())
+        insp.s_restart_btn.click()
+        self.assertEqual(restart_events, ["graph_99_0"])
+
+        # 3. QuickChainDialog "Activate immediately" checkbox
+        sample_plugin = PluginEntry(
+            id=1,
+            format="vst3",
+            path="/plugins/Test.vst3",
+            name="Test",
+            uid="uid1",
+            vendor="Vendor",
+            version="1.0",
+            category="Effect",
+            num_inputs=2,
+            num_outputs=2,
+        )
+        dlg = QuickChainDialog([sample_plugin])
+        self.assertTrue(dlg.auto_activate_cb.isChecked())
+        self.assertTrue(dlg.result_payload()["auto_activate"])
+        dlg.auto_activate_cb.setChecked(False)
+        self.assertFalse(dlg.result_payload()["auto_activate"])
+
+    def test_live_server_delay_mixer_create_chain_and_slice_recovery(self) -> None:
+        server_bin = find_server_bin()
+        if not server_bin:
+            self.skipTest("rps-server binary not found")
+
+        import ctypes
+        import signal
+        import sys
+        import threading
+
+        import grpc
+
+        def _kill_pid_hard(pid: int) -> None:
+            if sys.platform == "win32":
+                PROCESS_TERMINATE = 0x0001
+                handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+                self.assertTrue(bool(handle), f"OpenProcess failed for PID {pid}")
+                try:
+                    ok = ctypes.windll.kernel32.TerminateProcess(handle, 42)
+                    self.assertTrue(bool(ok), f"TerminateProcess failed for PID {pid}")
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+            else:
+                os.kill(pid, signal.SIGKILL)
+
+        port = 50282
+        bs, ch = 64, 2
+        with (
+            ServerManager(server_bin=server_bin, port=port, db=None) as mgr,
+            RpsClient(mgr.uds_address) as client,
+        ):
+            # 1. CreateChain(auto_activate=False) creates an inactive chain without launching workers
+            chain_resp = client.create_chain(
+                [{"plugin_path": "inactive_only_placeholder.vst3", "format": "vst3"}],
+                name="Inactive Chain",
+                auto_activate=False,
+            )
+            self.assertTrue(chain_resp.success, chain_resp.error)
+            chain_detail = GraphDetailModel.from_proto(client.get_graph_detail(chain_resp.graph_id))
+            self.assertEqual(chain_detail.state, "inactive")
+            self.assertEqual(len(chain_detail.nodes), 3)
+            client.destroy_chain(chain_resp.graph_id)
+
+            # 2. Live SetNodeDelay (with live PDC re-compensation) & SetNodeMixerGains
+            cg = client.create_graph(sample_rate=48000, block_size=bs, name="Live Delay+Mixer E2E")
+            gid = cg.graph_id
+            stereo = rps_pb2.ChannelLayoutMsg(format="stereo", channel_count=ch)
+            client.add_node(gid, "in", "input", io_layout=stereo)
+            client.add_node(gid, "dly", "delay", delay_layout=stereo, delay_samples=16)
+            client.add_node(gid, "dry", "gain", gain_layout=stereo, gain_value=1.0)
+            client.add_node(
+                gid, "mix", "mixer",
+                mixer_output_layout=stereo, mixer_num_inputs=2, mixer_input_gains=[1.0, 1.0],
+            )
+            client.add_node(gid, "out", "output", io_layout=stereo)
+            client.connect_nodes(gid, "in", 0, "dly", 0)
+            client.connect_nodes(gid, "in", 0, "dry", 0)
+            client.connect_nodes(gid, "dly", 0, "mix", 0)
+            client.connect_nodes(gid, "dry", 0, "mix", 1)
+            client.connect_nodes(gid, "mix", 0, "out", 0)
+            act = client.activate_graph(gid, strategy="performance")
+            self.assertTrue(act.success, act.error)
+
+            def _measure_impulse(target_gid: str) -> array.array:
+                zero = array.array("f", [0.0] * (bs * ch)).tobytes()
+                imp = array.array("f", [0.0] * (bs * ch))
+                imp[4 * ch] = 1.0
+                imp[4 * ch + 1] = 1.0
+                imp_bytes = imp.tobytes()
+
+                def _gen():
+                    yield zero
+                    yield zero
+                    yield imp_bytes
+
+                last = array.array("f")
+                for blk in client.stream_graph_audio(target_gid, _gen(), audio_device=""):
+                    chunk = array.array("f")
+                    chunk.frombytes(blk.audio_data)
+                    last = chunk
+                return last
+
+            r0 = _measure_impulse(gid)
+            self.assertAlmostEqual(r0[20 * ch], 2.0, places=3)
+
+            d_resp = client.set_node_delay(gid, "dly", 32)
+            self.assertTrue(d_resp.success, d_resp.error)
+            r1 = _measure_impulse(gid)
+            self.assertAlmostEqual(r1[36 * ch], 2.0, places=3)
+            self.assertAlmostEqual(r1[20 * ch], 0.0, places=3)
+
+            m_resp = client.set_node_mixer_gains(gid, "mix", [0.25, 0.50])
+            self.assertTrue(m_resp.success, m_resp.error)
+            r2 = _measure_impulse(gid)
+            self.assertAlmostEqual(r2[36 * ch], 0.75, places=3)
+            client.destroy_graph(gid)
+
+            # 3. WatchGraphEvents + Auto-Restart on Slice Crash + Manual RestartGraphSlice
+            cg2 = client.create_graph(sample_rate=48000, block_size=bs, name="Slice Recovery E2E")
+            gid2 = cg2.graph_id
+            client.add_node(gid2, "in", "input", io_layout=stereo, slice_hint="sliceA")
+            client.add_node(gid2, "g1", "gain", gain_layout=stereo, gain_value=0.5, slice_hint="sliceA")
+            client.add_node(gid2, "g2", "gain", gain_layout=stereo, gain_value=0.5, slice_hint="sliceB")
+            client.add_node(gid2, "out", "output", io_layout=stereo, slice_hint="sliceB")
+            client.connect_nodes(gid2, "in", 0, "g1", 0)
+            client.connect_nodes(gid2, "g1", 0, "g2", 0)
+            client.connect_nodes(gid2, "g2", 0, "out", 0)
+
+            act2 = client.activate_graph(
+                gid2, strategy="default", auto_restart_on_crash=True, max_restarts=2
+            )
+            self.assertTrue(act2.success, act2.error)
+            self.assertEqual(act2.slice_count, 2)
+
+            seen_events: list[str] = []
+            ev_cond = threading.Condition()
+            watch_call = client.watch_graph_events(gid2)
+
+            def _watch_worker() -> None:
+                try:
+                    for ev in watch_call:
+                        which = ev.WhichOneof("event")
+                        with ev_cond:
+                            if which:
+                                seen_events.append(which)
+                                ev_cond.notify_all()
+                        if which == "graph_deactivated":
+                            break
+                except grpc.RpcError:
+                    return
+
+            watch_thread = threading.Thread(target=_watch_worker, daemon=True)
+            watch_thread.start()
+            time.sleep(0.15)  # Allow WatchGraphEvents RPC to register subscription on server
+
+            def _wait_for_event(name: str, min_count: int = 1, timeout: float = 10.0) -> None:
+                end = time.monotonic() + timeout
+                with ev_cond:
+                    while seen_events.count(name) < min_count:
+                        rem = end - time.monotonic()
+                        if rem <= 0:
+                            self.fail(f"Timed out waiting for '{name}' (seen={seen_events})")
+                        ev_cond.wait(rem)
+
+            def _measure_steady(target_gid: str) -> float:
+                ones = array.array("f", [1.0] * (bs * ch)).tobytes()
+
+                def _gen():
+                    for _ in range(4):
+                        yield ones
+
+                last = array.array("f")
+                for blk in client.stream_graph_audio(target_gid, _gen(), audio_device=""):
+                    chunk = array.array("f")
+                    chunk.frombytes(blk.audio_data)
+                    last = chunk
+                self.assertGreater(len(last), 0)
+                return float(last[-ch])
+
+            self.assertAlmostEqual(_measure_steady(gid2), 0.25, places=3)
+
+            d_before = GraphDetailModel.from_proto(client.get_graph_detail(gid2))
+            slice_a = next(s for s in d_before.slices if "g1" in s.node_ids)
+            slice_b = next(s for s in d_before.slices if "g2" in s.node_ids)
+            self.assertGreater(slice_a.pid, 0)
+            self.assertGreater(slice_b.pid, 0)
+
+            # Kill sliceB externally -> auto-restart recovers sliceB while keeping sliceA intact
+            _kill_pid_hard(slice_b.pid)
+            _wait_for_event("slice_crashed", 1)
+            _wait_for_event("slice_restarting", 1)
+            _wait_for_event("slice_restarted", 1)
+
+            d_after = GraphDetailModel.from_proto(client.get_graph_detail(gid2))
+            slice_a_after = next(s for s in d_after.slices if s.slice_id == slice_a.slice_id)
+            slice_b_after = next(s for s in d_after.slices if s.slice_id == slice_b.slice_id)
+            self.assertEqual(slice_a_after.pid, slice_a.pid)
+            self.assertGreater(slice_b_after.pid, 0)
+            self.assertNotEqual(slice_b_after.pid, slice_b.pid)
+            self.assertEqual(slice_b_after.restart_count, 1)
+            self.assertAlmostEqual(_measure_steady(gid2), 0.25, places=3)
+
+            # Manual RestartGraphSlice
+            rst = client.restart_graph_slice(gid2, slice_b.slice_id)
+            self.assertTrue(rst.success, rst.error)
+            self.assertGreater(rst.new_pid, 0)
+            self.assertNotEqual(rst.new_pid, slice_b_after.pid)
+            _wait_for_event("slice_restarted", 2)
+            self.assertAlmostEqual(_measure_steady(gid2), 0.25, places=3)
+
+            client.deactivate_graph(gid2)
+            _wait_for_event("graph_deactivated", 1)
+            watch_thread.join(timeout=3.0)
+            client.destroy_graph(gid2)
 
 
 if __name__ == "__main__":

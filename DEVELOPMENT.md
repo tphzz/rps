@@ -117,7 +117,7 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 ### 3.1 Project Structure
 
 #### Libraries
-- `libs/rps-core/`: Format traits, registry, filesystem discovery logic, shared database path resolution (`AppPaths.hpp/.cpp`: `--db` > `RPS_DB_PATH` > platform user data dir), logging (`initLogging`), and CPU topology discovery (`CpuTopology.hpp/.cpp`).
+- `libs/rps-core/`: Format traits, registry, filesystem discovery logic, shared database path resolution (`AppPaths.hpp/.cpp`: `--db` > `RPS_DB_PATH` > platform user data dir), pure-C++ cross-platform AudioUnit metadata utilities (`AuMetadataUtils.hpp`: MacRoman-safe FourCC parsing with numeric/hex fallbacks, version & category mapping, scoped parameter naming), logging (`initLogging`), and CPU topology discovery (`CpuTopology.hpp/.cpp`).
 - `libs/rps-ipc/`: Shared IPC transport layer (engine ↔ scanner/host). Provides two transport implementations:
   - `Connection.hpp/.cpp` (`MessageQueueConnection`): Boost.Interprocess message queues with Protobuf serialization. Used by the scanner path.
   - `StdioPipeConnection.hpp/.cpp`: Length-prefixed Protobuf over stdin/stdout pipes. Used by the pluginhost path.
@@ -128,7 +128,7 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
   - `ProcessPool.hpp/.cpp`: Worker process lifecycle, IPC message loop, retry logic, watchdog.
   - `ScanObserver.hpp`: Abstract observer interface for scan progress events.
   - `ConsoleScanObserver.hpp/.cpp`: Console-based observer for CLI use.
-  - `db/DatabaseManager.hpp/.cpp`: SQLite database layer — schema (including per-file and per-class `latency_samples` / `latency_sample_rate` on `plugins`, `vst3_classes`, and `clap_plugins`), upserts (preserving known per-UID latencies across metadata rescans), runtime latency updates, per-class latency-probe target queries, incremental cache, skipped/blocked management.
+  - `db/DatabaseManager.hpp/.cpp`: SQLite database layer — schema (including per-file and per-class/component `latency_samples` / `latency_sample_rate` on `plugins`, `vst3_classes`, `clap_plugins`, and `au_plugins`), upserts (preserving known per-UID latencies across metadata rescans), runtime latency updates, per-class/component latency-probe target queries, incremental cache, skipped/blocked management.
 - `libs/rps-gui/`: **Shared GUI hosting library** used by both plugin host processes:
   - `IPluginGuiHost.hpp`: Abstract interface for format-specific GUI hosts (open, event loop, main-thread task posting, params, state, presets, audio processing).
   - `SdlWindow.hpp/.cpp` & `ToolbarLayout.hpp`: SDL3 window management with Dear ImGui integration. Implements the collapsible preset browser sidebar (search filter, multi-column sortable table), "Stationary Content" window expansion pattern, 4-tier responsive single-row toolbar (`Full`/`Compact`/`IconOnly`/`Overflow`) with procedural `ImDrawList` vector symbols and airspace-safe floating tooltips/popups (`ImGuiViewportFlags_NoAutoMerge`), thread-safe `postMainThreadTask()` marshaling for live graph swaps while GUIs are open, and child HWND positioning to solve the Windows Airspace Problem.
@@ -138,15 +138,16 @@ We have successfully completed **Phase 1 (IPC Foundation)**, **Phase 2 (Process 
 - `libs/rps-coordinator/`: **Graph-based audio engine**:
   - `Graph.hpp/.cpp`: Graph model with typed nodes, edges, ports, channel layouts, topological sort, wavefront computation, and multi-mode validation (`ValidationMode::Strict`, `Live`, `LiveSlice`) supporting dormant/unwired nodes during live editing.
   - `GraphExecutor.hpp/.cpp`: Parallel wavefront executor with generation-counter thread pool. Zero-allocation hot path via pre-computed O(1) buffer lookups.
-  - `Coordinator.hpp/.cpp`, `GraphSlicer.hpp/.cpp`, & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager, deterministic multi-process slicer with stable slice keys and bridge SHM reuse, and per-slice protobuf control plane. Supports `Performance`, `Default` (`sliceHint`-grouped), and `CrashIsolation` (one process per `PluginNode`) strategies, rejecting cyclic slice assignments before spawn. Supports full live topology editing (`addNode`, `removeNode(healBypass)`, `connectNodes(replaceExisting)`, `disconnectNodes`, `insertNodeOnEdge`, `swapActiveGraph`) across both single-slice and multi-slice active graphs with off-RT worker staging, SPSC-safe external I/O handoffs, concurrent slice swaps, untouched process/bridge preservation, and graceful retirement of removed workers/rings.
+  - `Coordinator.hpp/.cpp`, `GraphSlicer.hpp/.cpp`, & `ProcessSlice.hpp/.cpp`: Graph lifecycle manager, deterministic multi-process slicer with stable slice keys and bridge SHM reuse, and per-slice protobuf control plane with unexpected-exit crash detection. Supports `Performance`, `Default` (`sliceHint`-grouped), and `CrashIsolation` (one process per `PluginNode`) strategies, rejecting cyclic slice assignments before spawn. Supports full live topology & DSP editing (`addNode`, `removeNode(healBypass)`, `connectNodes(replaceExisting)`, `disconnectNodes`, `insertNodeOnEdge`, `setNodeBypass`, `setNodeDelta`, `setNodeDelay`, `setNodeMixerGains`, `swapActiveGraph`) across single-slice and multi-slice active graphs, plus slice health streaming (`subscribeGraphEvents`), manual slice restart (`restartSlice`), and opt-in exponential-backoff crash auto-restart (`SliceRecoveryPolicy`) with cached plugin state restoration.
   - `GraphWorkerMain.hpp/.cpp`: Graph mode entry point for `rps-pluginhost`. Loads plugins with SEH protection, runs `PdcInserter` for automatic parallel-branch delay compensation, runs the zero-allocation multi-endpoint audio loop on a dedicated P-core RT thread (with atomic block-boundary crossfaded live swaps, dormant slice idling, deadlock-free read/write wait loops, and retired ring handle cleanup), and marshals live swaps onto the E-core main thread when native plugin GUIs are open.
   - `LatencyCalculator.hpp/.cpp` & `PdcInserter.hpp/.cpp`: Per-output cumulative latency tracking and automatic circular-buffer `DelayNode` insertion for phase-aligned mixing.
 
 #### Applications
 - `apps/rps-standalone/`: Standalone CLI wrapper. A thin `main.cpp` (~100 lines) that parses CLI args into `ScanConfig` and calls `ScanEngine::runScan()`.
-- `apps/rps-pluginscanner/`: The worker application. Loads the plugin DLL natively. Supports `--probe-latency`, `--latency-sample-rate`, and `--plugin-uid` for crash-isolated 48 kHz single-block latency probing on VST3 and CLAP plugins (including individual sub-plugins inside multi-class shells).
+- `apps/rps-pluginscanner/`: The worker application. Loads the plugin natively. Supports `--probe-latency`, `--latency-sample-rate`, and `--plugin-uid` for crash-isolated 48 kHz latency probing on VST3, CLAP, and macOS AU plugins (including individual sub-plugins/components inside multi-plugin bundles).
   - `src/scanners/Vst3Scanner.cpp`: VST3 scanning via `moduleinfo.json` or native COM/module loading, plus 48 kHz `IAudioProcessor` latency probing targeting a specific class CID (`pluginUid`) when provided.
   - `src/scanners/ClapScanner.cpp`: CLAP scanning via the CLAP C API (capturing all descriptors in multi-plugin `.clap` bundles into `clap_p{i}_*` extraData), plus 48 kHz `CLAP_EXT_LATENCY` probing targeting a specific `desc->id` (`pluginUid`).
+  - `src/scanners/AuScanner.mm`: macOS AudioUnit scanner supporting multi-component `.component` bundles and AUv3 `.appex` extensions, MacRoman-safe & numeric/hex FourCC parsing (`AuMetadataUtils.hpp`), dynamic in-process `AudioComponentRegister()` for unregistered paths, `SupportedNumChannels` I/O fallback, exhaustive Global/Input/Output bus parameter extraction, and 48 kHz `kAudioUnitProperty_Latency` probing (`probeLatency`).
   - `src/scanners/Vst2Scanner.cpp`: VST2 scanning (compile-time opt-in).
   - `src/scanners/AaxScanner.cpp`: AAX scanning via Pro Tools cache file parsing.
 - `apps/rps-server/`: **gRPC server** exposing the scan engine and GUI hosting to any language.
@@ -269,7 +270,7 @@ FourCC codes containing non-ASCII bytes (invalid UTF-8) are sanitized to hex rep
 | `vst3_classes` | VST3 multi-class entries per plugin (1:N with `plugins`): `class_index`, `name`, `uid`, `category`, `vendor`, `version`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate` |
 | `vst3_compat_uids` | VST3 compatibility UIDs for class migration (1:N with `vst3_classes`) |
 | `clap_plugins` | CLAP multi-plugin bundle entries (1:N with `plugins`): `plugin_index`, `name`, `uid`, `vendor`, `version`, `category`, `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate` |
-| `au_plugins` | Audio Unit type/subtype/manufacturer data (1:N with `plugins`) |
+| `au_plugins` | macOS AudioUnit multi-component entries (1:N with `plugins`): `component_index`, `name`, `uid`, `vendor`, `version`, `category`, `au_type`/`au_subtype`/`au_manufacturer` (string & numeric), `num_inputs`, `num_outputs`, `latency_samples`, `latency_sample_rate`, `scan_method`, `registration_mode` |
 | `plugins_skipped` | Non-scannable plugins (empty bundles, no binary) — checked during incremental scan |
 | `plugins_blocked` | Plugins that exhausted retries or timed out — checked during incremental scan |
 | `plugins_fts` | FTS5 virtual table for full-text search over `name`, `vendor`, `category`, `format` (see §3.10b) |
@@ -295,6 +296,7 @@ SQLite does **not** auto-create indexes for `FOREIGN KEY` columns (unlike Postgr
 | `idx_clap_plugins_plugin_id` | `clap_plugins` | `(plugin_id)` | FK join — cascading deletes |
 | `idx_clap_plugins_plugin_uid` | `clap_plugins` | `(plugin_id, uid COLLATE NOCASE)` | Per-plugin latency update & multi-plugin CLAP lookup |
 | `idx_au_plugins_plugin_id` | `au_plugins` | `(plugin_id)` | FK join — cascading deletes |
+| `idx_au_plugins_plugin_uid` | `au_plugins` | `(plugin_id, uid COLLATE NOCASE)` | Per-component latency update & multi-component AU lookup |
 | `idx_plugins_skipped_format` | `plugins_skipped` | `(format)` | Incremental cache loading |
 | `idx_plugins_blocked_format` | `plugins_blocked` | `(format)` | Incremental cache loading |
 

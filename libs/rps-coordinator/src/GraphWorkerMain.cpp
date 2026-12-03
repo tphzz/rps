@@ -608,6 +608,7 @@ std::shared_ptr<LiveAudioPlan> buildAudioPlan(
             nm->set_is_pdc_node(isPdc);
             nm->set_bypassed(node->bypassed ||
                              (node->type == NodeType::Gain && node->gainConfig && node->gainConfig->bypass));
+            nm->set_delta(node->delta);
 
             if (isPdc && node->delayConfig) {
                 const auto inEdges = plan->graph.edgesTo(nid);
@@ -1242,6 +1243,9 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                                targetNodeId, nodeTypeToString(node->type));
         }
         node->bypassed = bypassed;
+        if (bypassed) {
+            node->delta = false;
+        }
         if (node->type == NodeType::Gain && node->gainConfig) {
             node->gainConfig->bypass = bypassed;
         }
@@ -1252,6 +1256,41 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             auto* nm = latestMetrics.mutable_nodes(i);
             if (nm->node_id() == targetNodeId) {
                 nm->set_bypassed(bypassed);
+                if (bypassed) {
+                    nm->set_delta(false);
+                }
+                break;
+            }
+        }
+        latestMetrics.set_plan_generation(latestMetrics.plan_generation() + 1);
+        return {};
+    };
+
+    // Helper: lock-free instant RT Delta (wet - dry_delayed) toggle for a PluginNode.
+    // Must be called with controlOpMutex held. Returns empty string on success, or error message.
+    auto applyNodeDeltaLocked = [&](const std::string& targetNodeId, bool delta) -> std::string {
+        auto* node = baseGraph.findNodeMut(targetNodeId);
+        if (!node) {
+            return fmt::format("Node '{}' not found in slice", targetNodeId);
+        }
+        if (!nodeSupportsDelta(*node)) {
+            return fmt::format("Node '{}' ({}) does not support Delta monitoring",
+                               targetNodeId, nodeTypeToString(node->type));
+        }
+        node->delta = delta;
+        if (delta) {
+            node->bypassed = false;
+        }
+        if (activePlan) {
+            activePlan->executor.setNodeDelta(targetNodeId, delta);
+        }
+        for (int i = 0; i < latestMetrics.nodes_size(); ++i) {
+            auto* nm = latestMetrics.mutable_nodes(i);
+            if (nm->node_id() == targetNodeId) {
+                nm->set_delta(delta);
+                if (delta) {
+                    nm->set_bypassed(false);
+                }
                 break;
             }
         }
@@ -1278,6 +1317,16 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
 
             PdcInserter::stripPdcNodes(newGraph);
             Graph nextBase = std::move(newGraph);
+
+            // Preserve session-only Delta flags across live topology swaps for surviving PluginNodes
+            for (const auto& [nid, prevNode] : baseGraph.nodes()) {
+                if (prevNode.delta && !prevNode.bypassed) {
+                    if (auto* nextNode = nextBase.findNodeMut(nid);
+                        nextNode && nodeSupportsDelta(*nextNode) && !nextNode->bypassed) {
+                        nextNode->delta = true;
+                    }
+                }
+            }
 
             // Stage any newly added or replaced PluginNodes off the audio thread (rollback-safe)
             std::unordered_set<std::string> keepPlugins;
@@ -1621,6 +1670,24 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             return true;
         }
 
+        if (cmd.has_set_node_delta()) {
+            const bool delta = cmd.set_node_delta().delta();
+            const std::string err = applyNodeDeltaLocked(nodeId, delta);
+            if (err.empty() && activeGuiHost != nullptr && activeGuiNodeId == nodeId) {
+                activeGuiHost->setDeltaState(delta);
+            }
+            rps::host::HostEvent evt;
+            evt.set_node_id(nodeId);
+            evt.set_request_id(reqId);
+            auto* r = evt.mutable_set_node_delta_result();
+            r->set_success(err.empty());
+            if (!err.empty()) {
+                r->set_error(err);
+            }
+            sendEvent(evt);
+            return true;
+        }
+
         if (cmd.has_get_presets()) {
             rps::host::HostEvent evt;
             evt.set_node_id(nodeId);
@@ -1673,7 +1740,7 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
             }
 
             if (cmd.has_show_gui()) {
-                const std::string nodeId = cmd.node_id();
+                const std::string& nodeId = cmd.node_id();
                 auto hostIt = pluginHosts.find(nodeId);
                 auto pathIt = pluginPaths.find(nodeId);
                 if (hostIt == pluginHosts.end() || pathIt == pluginPaths.end()) {
@@ -1709,16 +1776,19 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                     report(spdlog::level::info, "Node '{}' GUI opened: '{}' ({}x{})",
                            nodeId, openRes.name, openRes.width, openRes.height);
 
-                    // Sync initial toolbar bypass visual state & wire toolbar bypass callback two-way
+                    // Sync initial toolbar bypass & delta visual states & wire callbacks two-way
                     {
                         bool initBypassed = false;
+                        bool initDelta = false;
                         {
                             std::lock_guard<std::mutex> opLock(controlOpMutex);
                             if (const auto* n = baseGraph.findNode(nodeId)) {
                                 initBypassed = n->bypassed;
+                                initDelta = n->delta && !n->bypassed;
                             }
                         }
                         guiHost->setBypassState(initBypassed);
+                        guiHost->setDeltaState(initDelta);
                         guiHost->setToolbarCallbacks(rps::gui::ToolbarCallbacks{
                             .onBypassChanged = [&, nodeId](bool active) {
                                 std::lock_guard<std::mutex> opLock(controlOpMutex);
@@ -1726,7 +1796,12 @@ int GraphWorkerMain::run(int argc, char* argv[], HostFactory factory) {
                                 report(spdlog::level::info, "Node '{}' toolbar bypass {}",
                                        nodeId, active ? "ON" : "OFF");
                             },
-                            .onDeltaChanged = nullptr,
+                            .onDeltaChanged = [&, nodeId](bool active) {
+                                std::lock_guard<std::mutex> opLock(controlOpMutex);
+                                (void)applyNodeDeltaLocked(nodeId, active);
+                                report(spdlog::level::info, "Node '{}' toolbar delta {}",
+                                       nodeId, active ? "ON" : "OFF");
+                            },
                         });
                     }
 

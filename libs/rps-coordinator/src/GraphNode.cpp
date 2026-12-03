@@ -69,6 +69,10 @@ bool nodeSupportsBypass(const GraphNode& node) {
     }
 }
 
+bool nodeSupportsDelta(const GraphNode& node) {
+    return node.type == NodeType::Plugin && nodeSupportsBypass(node);
+}
+
 // ---------------------------------------------------------------------------
 // Factory functions
 // ---------------------------------------------------------------------------

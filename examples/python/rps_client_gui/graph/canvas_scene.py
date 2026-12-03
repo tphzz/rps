@@ -347,8 +347,21 @@ class GraphScene(QGraphicsScene):
         if item is None or item.model.is_pdc_node:
             return
         item.model.bypassed = bypassed
+        if bypassed:
+            item.model.delta = False
         if item.model.node_type == "gain":
             item.model.gain_bypass = bypassed
+        item._update_tooltip()
+        item.update()
+
+    def set_node_delta_visual(self, node_id: str, delta: bool) -> None:
+        """Update a plugin node card's session-only delta state immediately."""
+        item = self._node_items.get(node_id)
+        if item is None or item.model.is_pdc_node:
+            return
+        item.model.delta = delta
+        if delta:
+            item.model.bypassed = False
         item._update_tooltip()
         item.update()
 

@@ -191,7 +191,9 @@ void SdlWindow::destroy() {
     m_closeRequested.store(false, std::memory_order_relaxed);
     m_pendingAlwaysOnTop.store(-1, std::memory_order_relaxed);
     m_pendingBypassState.store(-1, std::memory_order_relaxed);
+    m_pendingDeltaState.store(-1, std::memory_order_relaxed);
     m_bypassActive = false;
+    m_deltaActive = false;
     closeAndDrainMainThreadTasks();
     m_lastRenderTime = {};
     // Flush any stale quit/close events so they don't affect the next window
@@ -266,6 +268,27 @@ void SdlWindow::applyPendingBypassState() {
     const int pending = m_pendingBypassState.exchange(-1, std::memory_order_acq_rel);
     if (pending != -1) {
         m_bypassActive = (pending != 0);
+        if (m_bypassActive) {
+            m_deltaActive = false;
+        }
+    }
+}
+
+void SdlWindow::setDeltaState(bool delta) {
+    m_pendingDeltaState.store(delta ? 1 : 0, std::memory_order_release);
+    SDL_Event event{};
+    event.type = SDL_EVENT_USER;
+    event.user.code = 4;
+    SDL_PushEvent(&event);
+}
+
+void SdlWindow::applyPendingDeltaState() {
+    const int pending = m_pendingDeltaState.exchange(-1, std::memory_order_acq_rel);
+    if (pending != -1) {
+        m_deltaActive = (pending != 0);
+        if (m_deltaActive) {
+            m_bypassActive = false;
+        }
     }
 }
 
@@ -326,7 +349,9 @@ void SdlWindow::create(const std::string& title, uint32_t width, uint32_t height
     m_closeRequested.store(false, std::memory_order_relaxed);
     m_pendingAlwaysOnTop.store(-1, std::memory_order_relaxed);
     m_pendingBypassState.store(-1, std::memory_order_relaxed);
+    m_pendingDeltaState.store(-1, std::memory_order_relaxed);
     m_bypassActive = false;
+    m_deltaActive = false;
     {
         std::lock_guard<std::mutex> lock(m_taskMutex);
         m_tasksClosed = false;
@@ -588,6 +613,7 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
 
     applyPendingAlwaysOnTop();
     applyPendingBypassState();
+    applyPendingDeltaState();
     drainMainThreadTasks();
 
     // Block on the OS message queue for up to 16ms (~60Hz).
@@ -644,6 +670,7 @@ bool SdlWindow::pollEvents(ResizeCallback /*resizeCb*/) {
 
     applyPendingAlwaysOnTop();
     applyPendingBypassState();
+    applyPendingDeltaState();
     drainMainThreadTasks();
 
     // Render toolbar/sidebar if ImGui active and plugin container exists,
@@ -773,6 +800,9 @@ void SdlWindow::renderToolbar(int winW, int winH) {
                             drawDeltaIcon(dl, c, iconSize, textCol, wasActive);
                         })) {
                     m_deltaActive = !m_deltaActive;
+                    if (m_deltaActive) {
+                        m_bypassActive = false;
+                    }
                     if (m_toolbarCallbacks.onDeltaChanged) {
                         m_toolbarCallbacks.onDeltaChanged(m_deltaActive);
                     }
@@ -796,6 +826,9 @@ void SdlWindow::renderToolbar(int winW, int winH) {
                             drawBypassIcon(dl, c, iconSize, textCol, wasActive);
                         })) {
                     m_bypassActive = !m_bypassActive;
+                    if (m_bypassActive) {
+                        m_deltaActive = false;
+                    }
                     if (m_toolbarCallbacks.onBypassChanged) {
                         m_toolbarCallbacks.onBypassChanged(m_bypassActive);
                     }
@@ -856,6 +889,9 @@ void SdlWindow::renderToolbar(int winW, int winH) {
             if (plan.overflowDelta) {
                 if (ImGui::MenuItem("Delta", nullptr, m_deltaActive)) {
                     m_deltaActive = !m_deltaActive;
+                    if (m_deltaActive) {
+                        m_bypassActive = false;
+                    }
                     if (m_toolbarCallbacks.onDeltaChanged) {
                         m_toolbarCallbacks.onDeltaChanged(m_deltaActive);
                     }
@@ -864,6 +900,9 @@ void SdlWindow::renderToolbar(int winW, int winH) {
             if (plan.overflowBypass) {
                 if (ImGui::MenuItem("Bypass", nullptr, m_bypassActive)) {
                     m_bypassActive = !m_bypassActive;
+                    if (m_bypassActive) {
+                        m_deltaActive = false;
+                    }
                     if (m_toolbarCallbacks.onBypassChanged) {
                         m_toolbarCallbacks.onBypassChanged(m_bypassActive);
                     }

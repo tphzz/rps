@@ -190,9 +190,29 @@ public:
                                const rps::v1::SetNodeBypassRequest* request,
                                rps::v1::SetNodeBypassResponse* response) override;
 
+    grpc::Status SetNodeDelta(grpc::ServerContext* context,
+                              const rps::v1::SetNodeDeltaRequest* request,
+                              rps::v1::SetNodeDeltaResponse* response) override;
+
+    grpc::Status SetNodeDelay(grpc::ServerContext* context,
+                              const rps::v1::SetNodeDelayRequest* request,
+                              rps::v1::SetNodeDelayResponse* response) override;
+
+    grpc::Status SetNodeMixerGains(grpc::ServerContext* context,
+                                   const rps::v1::SetNodeMixerGainsRequest* request,
+                                   rps::v1::SetNodeMixerGainsResponse* response) override;
+
     grpc::Status InsertNodeOnEdge(grpc::ServerContext* context,
                                   const rps::v1::InsertNodeOnEdgeRequest* request,
                                   rps::v1::InsertNodeOnEdgeResponse* response) override;
+
+    grpc::Status WatchGraphEvents(grpc::ServerContext* context,
+                                  const rps::v1::WatchGraphEventsRequest* request,
+                                  grpc::ServerWriter<rps::v1::GraphEvent>* writer) override;
+
+    grpc::Status RestartGraphSlice(grpc::ServerContext* context,
+                                   const rps::v1::RestartGraphSliceRequest* request,
+                                   rps::v1::RestartGraphSliceResponse* response) override;
 
     // Called by main to set the server pointer for shutdown
     void setServer(grpc::Server* server);

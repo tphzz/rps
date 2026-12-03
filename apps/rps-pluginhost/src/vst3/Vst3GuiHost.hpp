@@ -87,6 +87,9 @@ public:
     void setBypassState(bool bypassed) override {
         m_window.setBypassState(bypassed);
     }
+    void setDeltaState(bool delta) override {
+        m_window.setDeltaState(delta);
+    }
 
     /// Called by our IPlugFrame implementation when the plugin requests a resize.
     void onPluginRequestResize(Steinberg::ViewRect* newSize);

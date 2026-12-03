@@ -167,11 +167,19 @@ struct GraphNode {
     // Universal node bypass flag (true = pass-through dry signal, phase-aligned for plugins).
     // For GainNode, mirrored with gainConfig->bypass for backward compatibility.
     bool bypassed = false;
+
+    // Session-only Delta monitoring flag for PluginNodes (true = wet - dry_delayed).
+    // Intentionally NOT persisted in SaveGraph JSON so loaded sessions always open normal.
+    bool delta = false;
 };
 
 /// Returns true if @p node supports live bypass (1-in/1-out equal-channel processing node,
 /// excluding synthetic __pdc_* delay nodes).
 bool nodeSupportsBypass(const GraphNode& node);
+
+/// Returns true if @p node supports live Delta (wet - dry_delayed) monitoring
+/// (1-in/1-out equal-channel PluginNode).
+bool nodeSupportsDelta(const GraphNode& node);
 
 /// Create a fully configured GraphNode with correct port descriptors.
 /// Throws std::invalid_argument if config is missing or invalid for the type.

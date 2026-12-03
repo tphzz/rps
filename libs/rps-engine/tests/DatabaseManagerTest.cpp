@@ -1,4 +1,5 @@
 #include <rps/core/AppPaths.hpp>
+#include <rps/core/AuMetadataUtils.hpp>
 #include <rps/engine/db/DatabaseManager.hpp>
 
 #include <boost/filesystem.hpp>
@@ -386,6 +387,161 @@ void testMultiClassVst3AndClapLatencyPersistence() {
     CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM clap_plugins WHERE uid = 'com.bundle.synth';") == -1);
 }
 
+void testAuMetadataUtils() {
+    namespace au = rps::core::au;
+
+    // Standard 4-char ASCII FourCCs
+    CHECK(au::parseAuFourCC("aufx") == 0x61756678u);
+    CHECK(au::parseAuFourCC("aumu") == 0x61756D75u);
+    CHECK(au::parseAuFourCC("LPX ") == 0x4C505820u);
+    CHECK(au::formatAuFourCC(0x61756678u) == "aufx");
+    CHECK(au::makeAuComponentUid(0x61756678u, 0x64656C79u, 0x6170706Cu) == "aufx-dely-appl");
+
+    // Non-ASCII MacRoman byte (0xA9 copyright sign): must NOT sign-extend!
+    const std::string macRoman = std::string(1, static_cast<char>(0xA9)) + "123";
+    auto macParsed = au::parseAuFourCC(macRoman);
+    CHECK(macParsed.has_value());
+    CHECK(*macParsed == 0xA9313233u);
+    CHECK(au::formatAuFourCC(*macParsed) == "0xA9313233");
+
+    // Numeric base-10 and 0x-hex fallbacks (TODO #5)
+    CHECK(au::parseAuFourCC("1635083896") == 0x61756678u);
+    CHECK(au::parseAuFourCC("0x61756D75") == 0x61756D75u);
+    CHECK(au::parseAuFourCC("0X4150504C") == 0x4150504Cu);
+    // preferNumeric distinguishes NSNumber(1234) from NSString("1234")
+    CHECK(au::parseAuFourCC("1234", /*preferNumeric=*/false) == 0x31323334u);
+    CHECK(au::parseAuFourCC("1234", /*preferNumeric=*/true) == 1234u);
+    // Signed 32-bit negative representation (e.g. high-bit FourCC stored as signed int)
+    CHECK(au::parseAuFourCC("-1456393677", /*preferNumeric=*/true) == 0xA9313233u);
+    // Invalid strings return nullopt
+    CHECK(!au::parseAuFourCC("").has_value());
+    CHECK(!au::parseAuFourCC("abc").has_value());
+    CHECK(!au::parseAuFourCC("0x1FFFFFFFF").has_value());
+    CHECK(!au::parseAuFourCC("not_a_number").has_value());
+
+    // Version parsing & formatting
+    CHECK(au::parseAuVersion("65536") == 0x00010000u);
+    CHECK(au::parseAuVersion("0x00020304") == 0x00020304u);
+    CHECK(au::parseAuVersion("1.2.3") == 0x00010203u);
+    CHECK(au::parseAuVersion("v2.10") == 0x00020A00u);
+    CHECK(au::formatAuVersion(0x00010203u) == "1.2.3");
+
+    // Category mapping & non-audio view filtering
+    CHECK(au::auCategoryFromType(au::kAuTypeMusicDevice) == "Instrument");
+    CHECK(au::auCategoryFromType(au::kAuTypeEffect) == "Effect");
+    CHECK(au::auCategoryFromType(au::kAuTypeMusicEffect) == "Effect|Instrument");
+    CHECK(au::auCategoryFromType(au::kAuTypeGenerator) == "Generator");
+    CHECK(au::auCategoryFromType(au::kAuTypeMixer) == "Mixer");
+    CHECK(au::auCategoryFromType(au::kAuTypeMidiProcessor) == "MIDI Processor");
+    CHECK(au::isAuScanRelevantType(au::kAuTypeEffect));
+    CHECK(!au::isAuScanRelevantType(au::kAuTypeCocoaView));
+    CHECK(!au::isAuScanRelevantType(0));
+
+    // Name splitting
+    auto sp1 = au::splitAuComponentName("Apple: AUDynamicsProcessor", "Fallback");
+    CHECK(sp1.vendor == "Apple" && sp1.name == "AUDynamicsProcessor");
+    auto sp2 = au::splitAuComponentName("Acme:Reverb", "Fallback");
+    CHECK(sp2.vendor == "Acme" && sp2.name == "Reverb");
+    auto sp3 = au::splitAuComponentName("StandaloneUnit", "Fallback");
+    CHECK(sp3.vendor == "Unknown Vendor" && sp3.name == "StandaloneUnit");
+
+    // Scoped parameter formatting (TODO #3)
+    CHECK(au::formatScopedAuParamName(au::AuParamScope::Global, 0, 1, "Cutoff") == "Cutoff");
+    CHECK(au::formatScopedAuParamName(au::AuParamScope::Input, 0, 1, "Gain") == "[Input] Gain");
+    CHECK(au::formatScopedAuParamName(au::AuParamScope::Input, 1, 2, "Gain") == "[Input 1] Gain");
+    CHECK(au::formatScopedAuParamName(au::AuParamScope::Output, 0, 1, "Pan") == "[Output] Pan");
+    CHECK(au::formatScopedAuParamName(au::AuParamScope::Output, 2, 4, "Pan") == "[Output 2] Pan");
+}
+
+void testMultiComponentAuPersistenceAndLatency() {
+    TempDb tmp("au_multicomp");
+    rps::engine::db::DatabaseManager db(tmp.path);
+    db.initializeSchema();
+
+    // Multi-component AU bundle (e.g. synth + effect inside one .component)
+    rps::ipc::ScanResult multiAu;
+    multiAu.name = "ProSynth";
+    multiAu.vendor = "AudioCo";
+    multiAu.format = "au";
+    multiAu.version = "2.1.0";
+    multiAu.uid = "aumu-psyn-auco";
+    multiAu.category = "Instrument";
+    multiAu.numInputs = 0;
+    multiAu.numOutputs = 2;
+    multiAu.latencySamples = 64;
+    multiAu.latencySampleRate = 48000;
+    multiAu.scanMethod = "audiounit";
+    multiAu.extraData["au_component_count"] = "2";
+
+    multiAu.extraData["au_c0_name"] = "ProSynth";
+    multiAu.extraData["au_c0_uid"] = "aumu-psyn-auco";
+    multiAu.extraData["au_c0_vendor"] = "AudioCo";
+    multiAu.extraData["au_c0_version"] = "2.1.0";
+    multiAu.extraData["au_c0_category"] = "Instrument";
+    multiAu.extraData["au_c0_au_type"] = "aumu";
+    multiAu.extraData["au_c0_au_subtype"] = "psyn";
+    multiAu.extraData["au_c0_au_manufacturer"] = "auco";
+    multiAu.extraData["au_c0_au_type_num"] = "1635085685";
+    multiAu.extraData["au_c0_num_inputs"] = "0";
+    multiAu.extraData["au_c0_num_outputs"] = "2";
+    multiAu.extraData["au_c0_latency_samples"] = "64";
+    multiAu.extraData["au_c0_latency_sample_rate"] = "48000";
+    multiAu.extraData["au_c0_scan_method"] = "audiounit";
+    multiAu.extraData["au_c0_registration_mode"] = "system";
+
+    multiAu.extraData["au_c1_name"] = "ProSynth FX";
+    multiAu.extraData["au_c1_uid"] = "aufx-psfx-auco";
+    multiAu.extraData["au_c1_vendor"] = "AudioCo";
+    multiAu.extraData["au_c1_version"] = "2.1.0";
+    multiAu.extraData["au_c1_category"] = "Effect";
+    multiAu.extraData["au_c1_au_type"] = "aufx";
+    multiAu.extraData["au_c1_au_subtype"] = "psfx";
+    multiAu.extraData["au_c1_au_manufacturer"] = "auco";
+    multiAu.extraData["au_c1_au_type_num"] = "1635083896";
+    multiAu.extraData["au_c1_num_inputs"] = "2";
+    multiAu.extraData["au_c1_num_outputs"] = "2";
+    multiAu.extraData["au_c1_latency_samples"] = "-1";
+    multiAu.extraData["au_c1_latency_sample_rate"] = "0";
+    multiAu.extraData["au_c1_scan_method"] = "audiounit";
+    multiAu.extraData["au_c1_registration_mode"] = "dynamic";
+
+    // Legacy single-component AU payload (no au_component_count)
+    rps::ipc::ScanResult legacyAu;
+    legacyAu.name = "LegacyEQ";
+    legacyAu.vendor = "OldCo";
+    legacyAu.format = "au";
+    legacyAu.version = "1.0.0";
+    legacyAu.uid = "aufx-leq1-oldc";
+    legacyAu.category = "Effect";
+    legacyAu.numInputs = 2;
+    legacyAu.numOutputs = 2;
+    legacyAu.extraData["au_type"] = "aufx";
+    legacyAu.extraData["au_subtype"] = "leq1";
+    legacyAu.extraData["au_manufacturer"] = "oldc";
+
+    db.upsertPluginResult("/Library/Audio/Plug-Ins/Components/ProSynth.component", multiAu, 30, "100", "A1");
+    db.upsertPluginResult("/Library/Audio/Plug-Ins/Components/LegacyEQ.component", legacyAu, 15, "100", "A2");
+
+    CHECK(queryInt(db.rawDb(), "SELECT COUNT(*) FROM au_plugins;") == 3);
+
+    // Only the 2 unknown-latency AU components should appear when onlyUnknown=true
+    auto unknownTargets = db.loadPluginsForLatencyProbe({"au"}, /*onlyUnknown=*/true);
+    CHECK(unknownTargets.size() == 2);
+    auto allTargets = db.loadPluginsForLatencyProbe({"au"}, /*onlyUnknown=*/false);
+    CHECK(allTargets.size() == 3);
+
+    // Update secondary AU component latency independently by UID
+    db.updatePluginLatency(
+        "/Library/Audio/Plug-Ins/Components/ProSynth.component", 256, 48000, "aufx-psfx-auco");
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM au_plugins WHERE uid = 'aufx-psfx-auco';") == 256);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM au_plugins WHERE uid = 'aumu-psyn-auco';") == 64);
+
+    // Re-running a metadata scan with latency_samples=-1 on c1 must preserve its learned latency 256
+    db.upsertPluginResult("/Library/Audio/Plug-Ins/Components/ProSynth.component", multiAu, 32, "101", "A3");
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM au_plugins WHERE uid = 'aufx-psfx-auco';") == 256);
+    CHECK(queryInt(db.rawDb(), "SELECT latency_samples FROM au_plugins WHERE uid = 'aumu-psyn-auco';") == 64);
+}
+
 } // namespace
 
 int main() {
@@ -397,6 +553,8 @@ int main() {
     runTest("DatabaseManager_CreatesParentDirectories", testCreatesParentDirectories);
     runTest("DatabaseManager_LatencyPersistenceAndProbeQuery", testLatencyPersistenceAndProbeQuery);
     runTest("DatabaseManager_MultiClassVst3AndClapLatencyPersistence", testMultiClassVst3AndClapLatencyPersistence);
+    runTest("AuMetadataUtils_FourCC_Version_Category_And_Scope", testAuMetadataUtils);
+    runTest("DatabaseManager_MultiComponentAuPersistenceAndLatency", testMultiComponentAuPersistenceAndLatency);
     std::printf("\n  Results: %d passed, %d failed, %d total\n",
                 g_passed, g_failed, g_passed + g_failed);
     return g_failed == 0 ? 0 : 1;

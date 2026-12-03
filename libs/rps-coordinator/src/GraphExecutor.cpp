@@ -174,8 +174,12 @@ void GraphExecutor::prepare(const Graph& graph, PluginProcessCallback pluginCall
         auto st = std::make_unique<BypassState>();
         const bool initBypassed = node.bypassed ||
             (node.type == NodeType::Gain && node.gainConfig && node.gainConfig->bypass);
+        st->supportsDelta = nodeSupportsDelta(node);
+        const bool initDelta = st->supportsDelta && node.delta && !initBypassed;
         st->targetBypassed.store(initBypassed, std::memory_order_relaxed);
+        st->targetDelta.store(initDelta, std::memory_order_relaxed);
         st->wetMix = initBypassed ? 0.0f : 1.0f;
+        st->deltaMix = initDelta ? 1.0f : 0.0f;
 
         uint32_t channels = node.outputPorts[0].layout.effectiveChannelCount();
         if (channels == 0) channels = 2;
@@ -386,6 +390,9 @@ bool GraphExecutor::setNodeBypass(const std::string& nodeId, bool bypassed) {
     if (it == m_bypassStates.end() || !it->second) {
         return false;
     }
+    if (bypassed) {
+        it->second->targetDelta.store(false, std::memory_order_release);
+    }
     it->second->targetBypassed.store(bypassed, std::memory_order_release);
     return true;
 }
@@ -396,6 +403,26 @@ bool GraphExecutor::isNodeBypassed(const std::string& nodeId) const {
         return false;
     }
     return it->second->targetBypassed.load(std::memory_order_acquire);
+}
+
+bool GraphExecutor::setNodeDelta(const std::string& nodeId, bool delta) {
+    auto it = m_bypassStates.find(nodeId);
+    if (it == m_bypassStates.end() || !it->second || !it->second->supportsDelta) {
+        return false;
+    }
+    if (delta) {
+        it->second->targetBypassed.store(false, std::memory_order_release);
+    }
+    it->second->targetDelta.store(delta, std::memory_order_release);
+    return true;
+}
+
+bool GraphExecutor::isNodeDelta(const std::string& nodeId) const {
+    auto it = m_bypassStates.find(nodeId);
+    if (it == m_bypassStates.end() || !it->second || !it->second->supportsDelta) {
+        return false;
+    }
+    return it->second->targetDelta.load(std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +460,48 @@ void advancePluginDryDelay(const AudioBuffer& input,
         endPos = pos;
     }
     writePos = endPos;
+}
+
+/// Apply click-free 64-sample linear Delta subtraction (out = wet - deltaMix * drySrc) in-place.
+void applyDeltaCrossfade(float& deltaMix,
+                         uint32_t fadeSamples,
+                         AudioBuffer& wetOut,
+                         const AudioBuffer& drySrc,
+                         bool wantDelta) {
+    const float targetDelta = wantDelta ? 1.0f : 0.0f;
+    if (deltaMix == 0.0f && !wantDelta) {
+        return;
+    }
+
+    const uint32_t bs = wetOut.blockSize();
+    const uint32_t chCount = std::min(wetOut.numChannels(), drySrc.numChannels());
+
+    if (deltaMix == 1.0f && wantDelta) {
+        for (uint32_t ch = 0; ch < chCount; ++ch) {
+            float* dst = wetOut.channel(ch);
+            const float* dry = drySrc.channel(ch);
+            for (uint32_t s = 0; s < bs; ++s) {
+                dst[s] -= dry[s];
+            }
+        }
+        return;
+    }
+
+    const float step = (targetDelta > deltaMix)
+        ? (1.0f / static_cast<float>(fadeSamples))
+        : (-1.0f / static_cast<float>(fadeSamples));
+
+    float mix = deltaMix;
+    for (uint32_t s = 0; s < bs; ++s) {
+        mix += step;
+        if ((step > 0.0f && mix >= 1.0f) || (step < 0.0f && mix <= 0.0f)) {
+            mix = targetDelta;
+        }
+        for (uint32_t ch = 0; ch < chCount; ++ch) {
+            wetOut.channel(ch)[s] -= drySrc.channel(ch)[s] * mix;
+        }
+    }
+    deltaMix = mix;
 }
 
 /// Apply click-free 64-sample linear wet↔dry crossfade in-place on @p wetOut.
@@ -583,8 +652,13 @@ void GraphExecutor::processPluginNode(const GraphNode& node) {
     const bool wantBypass = bypassState
         ? bypassState->targetBypassed.load(std::memory_order_acquire)
         : node.bypassed;
+    const bool wantDelta = bypassState && !wantBypass
+        && bypassState->targetDelta.load(std::memory_order_acquire);
 
     if (wantBypass && (!bypassState || bypassState->wetMix <= 0.0f)) {
+        if (bypassState) {
+            bypassState->deltaMix = 0.0f;
+        }
         // Fully bypassed steady state: feed pre-allocated silence to keep plugin alive & flush tails
         if (m_pluginCallback && bypassState) {
             (void)m_pluginCallback(node.id, bypassState->silenceBuf, *outBuf);
@@ -603,6 +677,7 @@ void GraphExecutor::processPluginNode(const GraphNode& node) {
     }
 
     if (bypassState) {
+        applyDeltaCrossfade(bypassState->deltaMix, BypassState::kFadeSamples, *outBuf, *drySrc, wantDelta);
         applyBypassCrossfade(bypassState->wetMix, BypassState::kFadeSamples, *outBuf, *drySrc, wantBypass);
     }
 }

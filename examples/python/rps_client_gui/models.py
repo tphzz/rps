@@ -502,6 +502,7 @@ class NodeModel:
     gain_mute: bool = False
     gain_bypass: bool = False
     bypassed: bool = False
+    delta: bool = False
     delay_samples: int = 0
     mixer_input_gains: list[float] = field(default_factory=list)
     is_pdc_node: bool = False
@@ -520,6 +521,10 @@ class NodeModel:
         )
 
     @property
+    def supports_delta(self) -> bool:
+        return self.node_type == "plugin" and self.supports_bypass
+
+    @property
     def display_title(self) -> str:
         if self.is_pdc_node:
             return f"PDC +{self.delay_samples} smp"
@@ -533,6 +538,7 @@ class NodeModel:
     @classmethod
     def from_proto(cls, n) -> NodeModel:
         bypassed = bool(getattr(n, "bypassed", False)) or bool(n.gain_bypass)
+        delta = bool(getattr(n, "delta", False)) and not bypassed
         return cls(
             node_id=n.node_id,
             node_type=n.type,
@@ -553,6 +559,7 @@ class NodeModel:
             gain_mute=bool(n.gain_mute),
             gain_bypass=bypassed if n.type == "gain" else bool(n.gain_bypass),
             bypassed=bypassed,
+            delta=delta,
             delay_samples=int(n.delay_samples),
             mixer_input_gains=list(n.mixer_input_gains),
         )
@@ -595,6 +602,7 @@ class SliceModel:
     pid: int
     node_ids: list[str]
     recent_stderr: str
+    restart_count: int = 0
 
     @classmethod
     def from_proto(cls, s) -> SliceModel:
@@ -605,6 +613,7 @@ class SliceModel:
             pid=int(s.pid),
             node_ids=list(s.node_ids),
             recent_stderr=s.recent_stderr,
+            restart_count=int(getattr(s, "restart_count", 0)),
         )
 
 
